@@ -166,7 +166,7 @@ export function UserCreateDialog({
         </div>
 
         <p className="text-xs text-[var(--ink-secondary)]">
-          They sign in with Google using this email address to access the event.
+          They sign in using this email address to access the event.
         </p>
       </form>
     </Dialog>

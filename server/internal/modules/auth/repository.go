@@ -17,7 +17,7 @@ var (
 
 // UserProvisioner encapsulates account provisioning and role updates owned by the users module.
 type UserProvisioner interface {
-	UpsertGoogleUser(ctx context.Context, googleID, email, name string, avatarURL *string, defaultRole string) (*User, error)
+	UpsertOIDCUser(ctx context.Context, kaelSub, email, name string, avatarURL *string, defaultRole string) (*User, error)
 	SetRole(ctx context.Context, userID, role string) error
 }
 
@@ -40,14 +40,14 @@ func (r *Repository) WithUserProvisioner(p UserProvisioner) *Repository {
 
 func (r *Repository) GetUserByEmail(ctx context.Context, email string) (*User, error) {
 	query := `
-		SELECT id, email, name, google_id, avatar_url, role, phone_number,
+		SELECT id, email, name, kael_sub, avatar_url, role, phone_number,
 		       is_active, token_version, created_at, updated_at
 		FROM users
 		WHERE LOWER(email) = LOWER($1)
 	`
 	var u User
 	err := r.db.QueryRow(ctx, query, email).Scan(
-		&u.ID, &u.Email, &u.Name, &u.GoogleID, &u.AvatarURL, &u.Role, &u.PhoneNumber,
+		&u.ID, &u.Email, &u.Name, &u.KaelSub, &u.AvatarURL, &u.Role, &u.PhoneNumber,
 		&u.IsActive, &u.TokenVersion, &u.CreatedAt, &u.UpdatedAt,
 	)
 	if err != nil {
@@ -61,14 +61,14 @@ func (r *Repository) GetUserByEmail(ctx context.Context, email string) (*User, e
 
 func (r *Repository) GetUserByID(ctx context.Context, id string) (*User, error) {
 	query := `
-		SELECT id, email, name, google_id, avatar_url, role, phone_number,
+		SELECT id, email, name, kael_sub, avatar_url, role, phone_number,
 		       is_active, token_version, created_at, updated_at
 		FROM users
 		WHERE id = $1
 	`
 	var u User
 	err := r.db.QueryRow(ctx, query, id).Scan(
-		&u.ID, &u.Email, &u.Name, &u.GoogleID, &u.AvatarURL, &u.Role, &u.PhoneNumber,
+		&u.ID, &u.Email, &u.Name, &u.KaelSub, &u.AvatarURL, &u.Role, &u.PhoneNumber,
 		&u.IsActive, &u.TokenVersion, &u.CreatedAt, &u.UpdatedAt,
 	)
 	if err != nil {
@@ -80,34 +80,34 @@ func (r *Repository) GetUserByID(ctx context.Context, id string) (*User, error) 
 	return &u, nil
 }
 
-func (r *Repository) GetUserByGoogleID(ctx context.Context, googleID string) (*User, error) {
+func (r *Repository) GetUserByKaelSub(ctx context.Context, kaelSub string) (*User, error) {
 	query := `
-		SELECT id, email, name, google_id, avatar_url, role, phone_number,
+		SELECT id, email, name, kael_sub, avatar_url, role, phone_number,
 		       is_active, token_version, created_at, updated_at
 		FROM users
-		WHERE google_id = $1
+		WHERE kael_sub = $1
 	`
 	var u User
-	err := r.db.QueryRow(ctx, query, googleID).Scan(
-		&u.ID, &u.Email, &u.Name, &u.GoogleID, &u.AvatarURL, &u.Role, &u.PhoneNumber,
+	err := r.db.QueryRow(ctx, query, kaelSub).Scan(
+		&u.ID, &u.Email, &u.Name, &u.KaelSub, &u.AvatarURL, &u.Role, &u.PhoneNumber,
 		&u.IsActive, &u.TokenVersion, &u.CreatedAt, &u.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrUserNotFound
 		}
-		return nil, fmt.Errorf("get user by google id: %w", err)
+		return nil, fmt.Errorf("get user by kael sub: %w", err)
 	}
 	return &u, nil
 }
 
-// UpsertGoogleUser delegates Google OAuth account provisioning to users.Provisioner.
+// UpsertOIDCUser delegates Kael OIDC account provisioning to users.Provisioner.
 // Never overwrites is_active = FALSE (a blacklisted or soft-deleted user remains inactive until restored by an admin/dev).
-func (r *Repository) UpsertGoogleUser(ctx context.Context, googleID, email, name string, avatarURL *string, defaultRole string) (*User, error) {
+func (r *Repository) UpsertOIDCUser(ctx context.Context, kaelSub, email, name string, avatarURL *string, defaultRole string) (*User, error) {
 	if r.provisioner == nil {
 		return nil, errors.New("user provisioner not configured")
 	}
-	return r.provisioner.UpsertGoogleUser(ctx, googleID, email, name, avatarURL, defaultRole)
+	return r.provisioner.UpsertOIDCUser(ctx, kaelSub, email, name, avatarURL, defaultRole)
 }
 
 // GetUserEvents retrieves all non-banned events and associated roles for a user.
@@ -153,12 +153,12 @@ func (r *Repository) SetRole(ctx context.Context, userID, role string) error {
 
 func (r *Repository) CreateRefreshToken(ctx context.Context, s *RefreshToken) error {
 	query := `
-		INSERT INTO refresh_tokens (user_id, device_id, token_hash, family_id, parent_id, user_agent, ip_address, expires_at)
-		VALUES ($1, $2, $3, COALESCE(NULLIF($4, '')::uuid, gen_random_uuid()), $5, $6, $7, $8)
+		INSERT INTO refresh_tokens (user_id, device_id, kael_sid, token_hash, family_id, parent_id, user_agent, ip_address, expires_at)
+		VALUES ($1, $2, $3, $4, COALESCE(NULLIF($5, '')::uuid, gen_random_uuid()), $6, $7, $8, $9)
 		RETURNING id, family_id, created_at
 	`
 	err := r.db.QueryRow(ctx, query,
-		s.UserID, s.DeviceID, s.TokenHash, s.FamilyID, s.ParentID, s.UserAgent, s.IPAddress, s.ExpiresAt,
+		s.UserID, s.DeviceID, s.KaelSID, s.TokenHash, s.FamilyID, s.ParentID, s.UserAgent, s.IPAddress, s.ExpiresAt,
 	).Scan(&s.ID, &s.FamilyID, &s.CreatedAt)
 	if err != nil {
 		return fmt.Errorf("insert refresh token: %w", err)
@@ -168,14 +168,14 @@ func (r *Repository) CreateRefreshToken(ctx context.Context, s *RefreshToken) er
 
 func (r *Repository) GetRefreshTokenByHash(ctx context.Context, tokenHash string) (*RefreshToken, error) {
 	query := `
-		SELECT id, user_id, device_id, token_hash, family_id, parent_id, user_agent, ip_address,
+		SELECT id, user_id, device_id, kael_sid, token_hash, family_id, parent_id, user_agent, ip_address,
 		       is_revoked, expires_at, created_at, revoked_at
 		FROM refresh_tokens
 		WHERE token_hash = $1
 	`
 	var s RefreshToken
 	err := r.db.QueryRow(ctx, query, tokenHash).Scan(
-		&s.ID, &s.UserID, &s.DeviceID, &s.TokenHash, &s.FamilyID, &s.ParentID, &s.UserAgent, &s.IPAddress,
+		&s.ID, &s.UserID, &s.DeviceID, &s.KaelSID, &s.TokenHash, &s.FamilyID, &s.ParentID, &s.UserAgent, &s.IPAddress,
 		&s.IsRevoked, &s.ExpiresAt, &s.CreatedAt, &s.RevokedAt,
 	)
 	if err != nil {
@@ -222,6 +222,33 @@ func (r *Repository) RevokeAllUserTokens(ctx context.Context, userID string) err
 	_, err := r.db.Exec(ctx, query, userID)
 	if err != nil {
 		return fmt.Errorf("revoke all user tokens: %w", err)
+	}
+	return nil
+}
+
+func (r *Repository) RevokeSessionsByKaelSID(ctx context.Context, sid string) error {
+	query := `
+		UPDATE refresh_tokens
+		SET is_revoked = TRUE, revoked_at = CURRENT_TIMESTAMP
+		WHERE kael_sid = $1 AND is_revoked = FALSE
+	`
+	_, err := r.db.Exec(ctx, query, sid)
+	if err != nil {
+		return fmt.Errorf("revoke sessions by kael sid: %w", err)
+	}
+	return nil
+}
+
+func (r *Repository) RevokeAllUserTokensByKaelSub(ctx context.Context, kaelSub string) error {
+	query := `
+		UPDATE refresh_tokens rt
+		SET is_revoked = TRUE, revoked_at = CURRENT_TIMESTAMP
+		FROM users u
+		WHERE rt.user_id = u.id AND u.kael_sub = $1 AND rt.is_revoked = FALSE
+	`
+	_, err := r.db.Exec(ctx, query, kaelSub)
+	if err != nil {
+		return fmt.Errorf("revoke all user tokens by kael sub: %w", err)
 	}
 	return nil
 }

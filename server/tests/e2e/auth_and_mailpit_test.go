@@ -1,8 +1,6 @@
 package e2e_test
 
 import (
-	"encoding/base64"
-	"encoding/json"
 	"net/http"
 	"net/url"
 	"testing"
@@ -96,23 +94,16 @@ func TestStage2_AuthAndMailpitJourney(t *testing.T) {
 		t.Fatalf("unexpected roles after onboarding: judge=%s volunteer=%s participant=%s", judge.Role, volunteer.Role, participant.Role)
 	}
 
-	// 4. Verify Google OAuth login redirect & callback error handling
+	// 4. Verify Kael OIDC login URL includes PKCE S256, state, and nonce
 	anon := NewActor(t, "OAuthClient", "")
 	var oauthURLResp struct {
 		URL string `json:"url"`
 	}
-	anon.DoJSON(t, http.MethodGet, "/api/v2/auth/google/login?format=json&redirect=/dashboard", nil, http.StatusOK, &oauthURLResp)
+	anon.DoJSON(t, http.MethodGet, "/api/v2/auth/login?format=json&redirect=/dashboard", nil, http.StatusOK, &oauthURLResp)
 	parsedOAuthURL, err := url.Parse(oauthURLResp.URL)
-	if err != nil || parsedOAuthURL.Query().Get("state") == "" {
-		t.Fatalf("expected valid Google OAuth URL with state param, got %q (err=%v)", oauthURLResp.URL, err)
-	}
-	stateData, err := base64.RawURLEncoding.DecodeString(parsedOAuthURL.Query().Get("state"))
-	if err != nil {
-		t.Fatalf("decode oauth state: %v", err)
-	}
-	var statePayload map[string]string
-	if err := json.Unmarshal(stateData, &statePayload); err != nil || statePayload["redirect"] != "/dashboard" {
-		t.Fatalf("unexpected oauth state payload: %+v (err=%v)", statePayload, err)
+	if err != nil || parsedOAuthURL.Query().Get("state") == "" || parsedOAuthURL.Query().Get("nonce") == "" ||
+		parsedOAuthURL.Query().Get("code_challenge") == "" || parsedOAuthURL.Query().Get("code_challenge_method") != "S256" {
+		t.Fatalf("expected valid Kael OIDC URL with PKCE S256, state, and nonce, got %q (err=%v)", oauthURLResp.URL, err)
 	}
 
 	// 5. Verify refresh token rotation and logout lifecycle

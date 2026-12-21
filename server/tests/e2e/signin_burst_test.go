@@ -58,13 +58,13 @@ func TestSignInBurst_SeededUsersSetPasswordsTogether(t *testing.T) {
 		return nil
 	}
 
-	// 1. App load: unauthenticated /auth/me (401), then each requests Google OAuth login URL.
+	// 1. App load: unauthenticated /auth/me (401), then each requests Kael OIDC login URL.
 	start := time.Now()
 	parallel(40, func(a *Actor) error {
 		if err := call(a, http.MethodGet, "/api/v2/auth/me", nil, http.StatusUnauthorized); err != nil {
 			return err
 		}
-		return call(a, http.MethodGet, "/api/v2/auth/google/login?format=json", nil, http.StatusOK)
+		return call(a, http.MethodGet, "/api/v2/auth/login?format=json", nil, http.StatusOK)
 	})
 	t.Logf("%d unauthenticated burst requests accepted in %s", n, time.Since(start).Round(time.Millisecond))
 

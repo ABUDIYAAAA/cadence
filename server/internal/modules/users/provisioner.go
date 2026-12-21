@@ -16,7 +16,7 @@ type ProvisionedUser struct {
 	ID           string
 	Email        string
 	Name         string
-	GoogleID     *string
+	KaelSub      *string
 	AvatarURL    *string
 	Role         string
 	PhoneNumber  *string
@@ -28,11 +28,11 @@ type ProvisionedUser struct {
 }
 
 // Provisioner is the cross-module seam owned by users for account provisioning,
-// soft-delete restoration, OAuth identity linking, role updates, and Redis blocklist/token-version sync.
+// soft-delete restoration, OIDC identity linking, role updates, and Redis blocklist/token-version sync.
 type Provisioner interface {
 	ProvisionByEmail(ctx context.Context, email, name string, phone *string) (*ProvisionedUser, error)
 	ProvisionByEmailTx(ctx context.Context, tx pgx.Tx, email, name string, phone *string) (*ProvisionedUser, error)
-	ProvisionOAuthUser(ctx context.Context, googleID, email, name string, avatarURL *string, defaultRole string) (*ProvisionedUser, error)
+	ProvisionOAuthUser(ctx context.Context, kaelSub, email, name string, avatarURL *string, defaultRole string) (*ProvisionedUser, error)
 	SetUserRole(ctx context.Context, userID, role string) error
 	SyncProvisionedUserRedis(ctx context.Context, u *ProvisionedUser)
 }
@@ -87,12 +87,12 @@ func provisionByEmailQuery(ctx context.Context, q rowQuerier, email, name string
 		    deleted_at = NULL,
 		    phone_number = COALESCE(users.phone_number, EXCLUDED.phone_number),
 		    updated_at = CURRENT_TIMESTAMP
-		RETURNING id, email, name, google_id, avatar_url, role, phone_number,
+		RETURNING id, email, name, kael_sub, avatar_url, role, phone_number,
 		          is_active, token_version, (xmax = 0) AS created, created_at, updated_at
 	`
 	var u ProvisionedUser
 	if err := q.QueryRow(ctx, query, email, name, phone).Scan(
-		&u.ID, &u.Email, &u.Name, &u.GoogleID, &u.AvatarURL, &u.Role, &u.PhoneNumber,
+		&u.ID, &u.Email, &u.Name, &u.KaelSub, &u.AvatarURL, &u.Role, &u.PhoneNumber,
 		&u.IsActive, &u.TokenVersion, &u.Created, &u.CreatedAt, &u.UpdatedAt,
 	); err != nil {
 		return nil, fmt.Errorf("provision user by email: %w", err)
@@ -116,31 +116,31 @@ func (r *Repository) ProvisionByEmailTx(ctx context.Context, tx pgx.Tx, email, n
 	return provisionByEmailQuery(ctx, tx, email, name, phone)
 }
 
-// ProvisionOAuthUser creates or updates a user via Google OAuth identity.
+// ProvisionOAuthUser creates or updates a user via Kael OIDC identity.
 // Never overwrites is_active = FALSE (a blacklisted or soft-deleted user remains inactive until restored).
-func (r *Repository) ProvisionOAuthUser(ctx context.Context, googleID, email, name string, avatarURL *string, defaultRole string) (*ProvisionedUser, error) {
+func (r *Repository) ProvisionOAuthUser(ctx context.Context, kaelSub, email, name string, avatarURL *string, defaultRole string) (*ProvisionedUser, error) {
 	if defaultRole == "" {
 		defaultRole = "user"
 	}
 
 	const query = `
-		INSERT INTO users (email, name, google_id, avatar_url, role, is_active)
+		INSERT INTO users (email, name, kael_sub, avatar_url, role, is_active)
 		VALUES (LOWER($1), $2, $3, $4, $5, TRUE)
 		ON CONFLICT (email) DO UPDATE
 		SET name = CASE WHEN users.name = '' THEN EXCLUDED.name ELSE users.name END,
-		    google_id = COALESCE(users.google_id, EXCLUDED.google_id),
+		    kael_sub = COALESCE(users.kael_sub, EXCLUDED.kael_sub),
 		    avatar_url = COALESCE(EXCLUDED.avatar_url, users.avatar_url),
 		    role = CASE WHEN users.role = 'dev' THEN 'dev' ELSE EXCLUDED.role END,
 		    updated_at = CURRENT_TIMESTAMP
-		RETURNING id, email, name, google_id, avatar_url, role, phone_number,
+		RETURNING id, email, name, kael_sub, avatar_url, role, phone_number,
 		          is_active, token_version, (xmax = 0) AS created, created_at, updated_at
 	`
 	var u ProvisionedUser
-	if err := r.db.QueryRow(ctx, query, email, name, googleID, avatarURL, defaultRole).Scan(
-		&u.ID, &u.Email, &u.Name, &u.GoogleID, &u.AvatarURL, &u.Role, &u.PhoneNumber,
+	if err := r.db.QueryRow(ctx, query, email, name, kaelSub, avatarURL, defaultRole).Scan(
+		&u.ID, &u.Email, &u.Name, &u.KaelSub, &u.AvatarURL, &u.Role, &u.PhoneNumber,
 		&u.IsActive, &u.TokenVersion, &u.Created, &u.CreatedAt, &u.UpdatedAt,
 	); err != nil {
-		return nil, fmt.Errorf("provision oauth user: %w", err)
+		return nil, fmt.Errorf("provision oidc user: %w", err)
 	}
 	return &u, nil
 }
@@ -191,8 +191,8 @@ func NewAuthProvisioner(p Provisioner) auth.UserProvisioner {
 	return &authProvisionerAdapter{p: p}
 }
 
-func (a *authProvisionerAdapter) UpsertGoogleUser(ctx context.Context, googleID, email, name string, avatarURL *string, defaultRole string) (*auth.User, error) {
-	u, err := a.p.ProvisionOAuthUser(ctx, googleID, email, name, avatarURL, defaultRole)
+func (a *authProvisionerAdapter) UpsertOIDCUser(ctx context.Context, kaelSub, email, name string, avatarURL *string, defaultRole string) (*auth.User, error) {
+	u, err := a.p.ProvisionOAuthUser(ctx, kaelSub, email, name, avatarURL, defaultRole)
 	if err != nil {
 		return nil, err
 	}
@@ -200,7 +200,7 @@ func (a *authProvisionerAdapter) UpsertGoogleUser(ctx context.Context, googleID,
 		ID:           u.ID,
 		Email:        u.Email,
 		Name:         u.Name,
-		GoogleID:     u.GoogleID,
+		KaelSub:      u.KaelSub,
 		AvatarURL:    u.AvatarURL,
 		Role:         u.Role,
 		PhoneNumber:  u.PhoneNumber,

@@ -9,9 +9,10 @@ import (
 // RegisterRoutes registers authentication endpoints on the provided chi router.
 func RegisterRoutes(r chi.Router, h *Handler, authMiddleware func(http.Handler) http.Handler) {
 	r.Route("/auth", func(r chi.Router) {
-		// Public Google OAuth routes
-		r.Get("/google/login", h.HandleGoogleLogin)
-		r.Get("/google/callback", h.HandleGoogleCallback)
+		// Public Kael OIDC routes
+		r.Get("/login", h.HandleOIDCLogin)
+		r.Get("/callback", h.HandleOIDCCallback)
+		r.Post("/logout/backchannel", h.HandleBackChannelLogout)
 
 		// Session management
 		r.Post("/refresh", h.HandleRefreshToken)

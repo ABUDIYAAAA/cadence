@@ -84,8 +84,7 @@ function isNonRefreshableAuthRoute(url?: string): boolean {
   if (!url) return false;
   return (
     url.includes("/auth/login") ||
-    url.includes("/auth/google/login") ||
-    url.includes("/auth/google/callback") ||
+    url.includes("/auth/callback") ||
     url.includes("/auth/refresh") ||
     url.includes("/auth/logout")
   );

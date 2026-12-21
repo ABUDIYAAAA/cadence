@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,8 @@ import (
 	"devclubxnst.com/cadence/pkg/logger"
 	"devclubxnst.com/cadence/pkg/utils"
 )
+
+const oidcStateCookieName = "oidc_state"
 
 type Handler struct {
 	service       *Service
@@ -39,7 +42,9 @@ func NewHandler(
 	}
 }
 
-type oauthStatePayload struct {
+type oidcStateCookiePayload struct {
+	State    string `json:"state"`
+	Verifier string `json:"verifier"`
 	Nonce    string `json:"nonce"`
 	Redirect string `json:"redirect"`
 }
@@ -48,100 +53,154 @@ func isSafeRelativePath(p string) bool {
 	return p != "" && strings.HasPrefix(p, "/") && !strings.HasPrefix(p, "//")
 }
 
-// HandleGoogleLogin initiates Google OAuth flow by generating a secure state and redirecting.
-func (h *Handler) HandleGoogleLogin(w http.ResponseWriter, r *http.Request) {
+// HandleOIDCLogin initiates Kael OIDC Authorization Code + PKCE S256 flow by generating
+// state, nonce, and PKCE verifier, storing them in a signed HttpOnly cookie, and redirecting to Kael.
+func (h *Handler) HandleOIDCLogin(w http.ResponseWriter, r *http.Request) {
 	returnPath := r.URL.Query().Get("redirect")
 	if !isSafeRelativePath(returnPath) {
 		returnPath = "/"
 	}
 
-	rawNonce, err := utils.GenerateRandomToken(24)
+	verifier, challenge, err := GeneratePKCE()
+	if err != nil {
+		utils.ErrorJSON(w, http.StatusInternalServerError, "failed to generate PKCE parameters")
+		return
+	}
+	state, err := GenerateURLSafeToken(24)
 	if err != nil {
 		utils.ErrorJSON(w, http.StatusInternalServerError, "failed to generate authentication state")
 		return
 	}
+	nonce, err := GenerateURLSafeToken(24)
+	if err != nil {
+		utils.ErrorJSON(w, http.StatusInternalServerError, "failed to generate authentication nonce")
+		return
+	}
 
-	statePayload := oauthStatePayload{
-		Nonce:    rawNonce,
+	cookiePayload := oidcStateCookiePayload{
+		State:    state,
+		Verifier: verifier,
+		Nonce:    nonce,
 		Redirect: returnPath,
 	}
-	stateJSON, _ := json.Marshal(statePayload)
-	encodedState := base64.RawURLEncoding.EncodeToString(stateJSON)
+	payloadJSON, err := json.Marshal(cookiePayload)
+	if err != nil {
+		utils.ErrorJSON(w, http.StatusInternalServerError, "failed to serialize authentication state")
+		return
+	}
+	encodedCookie := base64.RawURLEncoding.EncodeToString(payloadJSON)
 
-	// Store signed state cookie (10 minute expiry)
-	h.cookieManager.SetSignedCookie(w, "oauth_state", encodedState, 10*time.Minute)
+	// Store signed HttpOnly state cookie (10 minute expiry)
+	h.cookieManager.SetSignedCookie(w, oidcStateCookieName, encodedCookie, 10*time.Minute)
 
-	authURL := h.service.GetGoogleAuthURL(encodedState)
+	authURL := h.service.GetOIDCAuthURL(state, nonce, challenge)
 
 	if r.URL.Query().Get("format") == "json" || strings.Contains(r.Header.Get("Accept"), "application/json") {
-		utils.JSON(w, http.StatusOK, GoogleAuthURLResponse{URL: authURL})
+		utils.JSON(w, http.StatusOK, AuthURLResponse{URL: authURL})
 		return
 	}
 
 	http.Redirect(w, r, authURL, http.StatusTemporaryRedirect)
 }
 
-// HandleGoogleCallback processes the OAuth redirect from Google, authenticates the user, sets cookies,
-// and redirects back to the frontend with query parameters indicating success/failure and the user's events.
-func (h *Handler) HandleGoogleCallback(w http.ResponseWriter, r *http.Request) {
-	stateParam := r.URL.Query().Get("state")
+// HandleOIDCCallback processes the OIDC redirect from Kael, validates state/PKCE/nonce/JWKS,
+// authenticates the user, sets signed session cookies, and redirects back to the frontend.
+func (h *Handler) HandleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	redirectPath := "/"
-	if stateParam != "" {
-		var statePayload oauthStatePayload
-		if stateBytes, err := base64.RawURLEncoding.DecodeString(stateParam); err == nil {
-			_ = json.Unmarshal(stateBytes, &statePayload)
-		}
-		if isSafeRelativePath(statePayload.Redirect) {
-			redirectPath = statePayload.Redirect
+	var cookiePayload oidcStateCookiePayload
+	hasCookiePayload := false
+
+	if encodedCookie, err := h.cookieManager.GetSignedCookie(r, oidcStateCookieName); err == nil && encodedCookie != "" {
+		if rawBytes, decErr := base64.RawURLEncoding.DecodeString(encodedCookie); decErr == nil {
+			if unmarshalErr := json.Unmarshal(rawBytes, &cookiePayload); unmarshalErr == nil {
+				hasCookiePayload = true
+				if isSafeRelativePath(cookiePayload.Redirect) {
+					redirectPath = cookiePayload.Redirect
+				}
+			}
 		}
 	}
+	// Always clear the single-use OIDC state cookie
+	h.clearOIDCCookie(w)
 
-	// Check for Google error response (e.g. user denied consent)
+	// Check for Kael error response (e.g. user denied consent or restricted access)
 	if errParam := r.URL.Query().Get("error"); errParam != "" {
-		logger.FromContext(r.Context()).Warn("google oauth denied or returned error", slog.String("error", errParam))
-		h.clearOAuthCookie(w)
-		h.respondOrRedirectOAuth(w, r, redirectPath, false, errParam, http.StatusBadRequest, "google authentication failed: "+errParam, nil)
+		logger.FromContext(r.Context()).Warn("kael oidc denied or returned error", slog.String("error", errParam))
+		h.respondOrRedirectOAuth(w, r, redirectPath, false, errParam, http.StatusBadRequest, "authentication failed: "+errParam, nil)
 		return
 	}
 
+	stateParam := r.URL.Query().Get("state")
 	codeParam := r.URL.Query().Get("code")
 	if stateParam == "" || codeParam == "" {
-		h.clearOAuthCookie(w)
 		h.respondOrRedirectOAuth(w, r, redirectPath, false, "missing_state_or_code", http.StatusBadRequest, "missing state or code parameter", nil)
 		return
 	}
 
-	// Validate signed state cookie against parameter
-	cookieState, err := h.cookieManager.GetSignedCookie(r, "oauth_state")
-	if err != nil || cookieState != stateParam {
-		h.clearOAuthCookie(w)
-		h.respondOrRedirectOAuth(w, r, redirectPath, false, "invalid_oauth_state", http.StatusBadRequest, "invalid or expired oauth state parameter; please try logging in again", nil)
+	// Validate signed state cookie against query state parameter (constant-time)
+	if !hasCookiePayload || cookiePayload.State == "" ||
+		subtle.ConstantTimeCompare([]byte(cookiePayload.State), []byte(stateParam)) != 1 {
+		h.respondOrRedirectOAuth(w, r, redirectPath, false, "invalid_oauth_state", http.StatusBadRequest, "invalid or expired authentication state; please try signing in again", nil)
 		return
 	}
-	h.clearOAuthCookie(w)
 
 	deviceID := ratelimit.GetDeviceID(r.Context())
 	userAgent := r.UserAgent()
 	ip := getClientIP(r)
 
-	user, accessToken, refreshToken, err := h.service.HandleGoogleCallback(r.Context(), codeParam, deviceID, userAgent, ip)
+	user, accessToken, refreshToken, err := h.service.HandleOIDCCallback(
+		r.Context(),
+		codeParam,
+		cookiePayload.Verifier,
+		cookiePayload.Nonce,
+		deviceID,
+		userAgent,
+		ip,
+	)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrInactiveUser):
 			h.respondOrRedirectOAuth(w, r, redirectPath, false, "account_deactivated", http.StatusForbidden, "user account is deactivated", nil)
+		case errors.Is(err, ErrOAuthRateLimited):
+			h.respondOrRedirectOAuth(w, r, redirectPath, false, "oauth_rate_limited", http.StatusTooManyRequests, "identity provider is rate limiting requests; please retry shortly", nil)
+		case errors.Is(err, ErrOAuthProviderUnavailable):
+			h.respondOrRedirectOAuth(w, r, redirectPath, false, "oauth_provider_unavailable", http.StatusServiceUnavailable, "identity provider is temporarily unavailable; please retry shortly", nil)
+		case errors.Is(err, ErrInvalidIDToken), errors.Is(err, ErrNonceMismatch):
+			h.respondOrRedirectOAuth(w, r, redirectPath, false, "invalid_id_token", http.StatusUnauthorized, "failed to verify identity token from Kael", nil)
 		case errors.Is(err, ErrOAuthExchangeFailed):
-			h.respondOrRedirectOAuth(w, r, redirectPath, false, "oauth_exchange_failed", http.StatusBadGateway, "failed to exchange authorization token with Google", nil)
+			h.respondOrRedirectOAuth(w, r, redirectPath, false, "oauth_exchange_failed", http.StatusBadGateway, "failed to exchange authorization token with Kael", nil)
 		case errors.Is(err, ErrOAuthProfileFailed):
-			h.respondOrRedirectOAuth(w, r, redirectPath, false, "oauth_profile_failed", http.StatusBadGateway, "failed to retrieve profile from Google", nil)
+			h.respondOrRedirectOAuth(w, r, redirectPath, false, "oauth_profile_failed", http.StatusBadGateway, "failed to retrieve profile from Kael", nil)
 		default:
-			logger.FromContext(r.Context()).Error("google callback internal error", slog.Any("error", err))
+			logger.FromContext(r.Context()).Error("kael callback internal error", slog.Any("error", err))
 			h.respondOrRedirectOAuth(w, r, redirectPath, false, "authentication_failed", http.StatusInternalServerError, "authentication failed", nil)
 		}
 		return
 	}
 
 	h.setAuthCookies(w, accessToken, refreshToken)
-	h.respondOrRedirectOAuth(w, r, redirectPath, true, "", http.StatusOK, "authenticated successfully with Google", user)
+	h.respondOrRedirectOAuth(w, r, redirectPath, true, "", http.StatusOK, "authenticated successfully", user)
+}
+
+// HandleBackChannelLogout handles Kael's OIDC Back-Channel Logout webhook (application/x-www-form-urlencoded).
+func (h *Handler) HandleBackChannelLogout(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid form body")
+		return
+	}
+	logoutToken := strings.TrimSpace(r.PostFormValue("logout_token"))
+	if logoutToken == "" {
+		utils.ErrorJSON(w, http.StatusBadRequest, "missing logout_token")
+		return
+	}
+
+	if err := h.service.HandleBackChannelLogout(r.Context(), logoutToken); err != nil {
+		logger.FromContext(r.Context()).Warn("kael back-channel logout rejected", slog.Any("error", err))
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid logout_token")
+		return
+	}
+
+	utils.JSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (h *Handler) respondOrRedirectOAuth(
@@ -288,8 +347,8 @@ func (h *Handler) clearAuthCookies(w http.ResponseWriter) {
 	h.cookieManager.ClearCookie(w, "refresh_token")
 }
 
-func (h *Handler) clearOAuthCookie(w http.ResponseWriter) {
-	h.cookieManager.ClearCookie(w, "oauth_state")
+func (h *Handler) clearOIDCCookie(w http.ResponseWriter) {
+	h.cookieManager.ClearCookie(w, oidcStateCookieName)
 }
 
 func getClientIP(r *http.Request) string {

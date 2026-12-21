@@ -18,7 +18,7 @@ export interface UserResponse {
   email: string;
   name: string;
   phone_number?: string | null;
-  google_id?: string | null;
+  kael_sub?: string | null;
   avatar_url?: string | null;
   role: UserRole;
   events?: UserEventRole[];

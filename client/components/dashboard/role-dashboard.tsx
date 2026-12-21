@@ -164,7 +164,7 @@ export function RoleDashboard({
 
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 pt-3 border-t border-[var(--card-line)]">
           <p className="text-xs text-[var(--ink-secondary)]">
-            Authenticated via Google OAuth and HTTP-only session cookies.
+            Authenticated via Kael OIDC and HTTP-only session cookies.
           </p>
 
           <Button

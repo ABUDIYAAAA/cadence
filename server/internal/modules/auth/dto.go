@@ -2,8 +2,8 @@ package auth
 
 import "time"
 
-// GoogleAuthURLResponse returns the OAuth authorization URL for the client.
-type GoogleAuthURLResponse struct {
+// AuthURLResponse returns the OIDC authorization URL for the client.
+type AuthURLResponse struct {
 	URL string `json:"url"`
 }
 
@@ -13,7 +13,7 @@ type UserResponse struct {
 	Email       string          `json:"email"`
 	Name        string          `json:"name"`
 	PhoneNumber *string         `json:"phone_number,omitempty"`
-	GoogleID    *string         `json:"google_id,omitempty"`
+	KaelSub     *string         `json:"kael_sub,omitempty"`
 	AvatarURL   *string         `json:"avatar_url,omitempty"`
 	Role        string          `json:"role,omitempty"`
 	Events      []UserEventRole `json:"events,omitempty"`

@@ -13,7 +13,7 @@ describe("Seam 5: Users, Events & Audit Trail V2 Sync", () => {
     const actions = new Set(AUDIT_ACTION_OPTIONS.map((o) => o.value));
 
     const requiredV2Actions = [
-      // Auth (Google OAuth v2)
+      // Auth (Kael OIDC v2)
       "auth.login_success",
       "auth.login_failure",
       "auth.logout",

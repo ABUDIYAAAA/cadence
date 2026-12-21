@@ -167,7 +167,7 @@ func TestAuthMiddlewareAndRequireRoles(t *testing.T) {
 	})
 }
 
-func TestGoogleOAuthCallbackFrontendRedirectAndParams(t *testing.T) {
+func TestOIDCCallbackFrontendRedirectAndParams(t *testing.T) {
 	cfg := &config.Config{
 		FrontendURL:              "http://localhost:3000",
 		FrontendOAuthRedirectURL: "http://localhost:3000/auth/callback",
@@ -178,18 +178,29 @@ func TestGoogleOAuthCallbackFrontendRedirectAndParams(t *testing.T) {
 	cm := utils.NewCookieManager(cfg.CookieSecret, "", false, cfg.CookieSameSite)
 	h := NewHandler(&Service{cfg: cfg}, cm, cfg, nil, nil)
 
-	statePayload := oauthStatePayload{
+	cookiePayload := oidcStateCookiePayload{
+		State:    "test-state-123",
+		Verifier: "test-verifier-123",
 		Nonce:    "test-nonce-123",
 		Redirect: "/dashboard",
 	}
-	stateJSON, _ := json.Marshal(statePayload)
-	encodedState := base64.RawURLEncoding.EncodeToString(stateJSON)
+	payloadJSON, _ := json.Marshal(cookiePayload)
+	encodedCookie := base64.RawURLEncoding.EncodeToString(payloadJSON)
 
-	t.Run("Google error redirects to FRONTEND_OAUTH_REDIRECT_URL with success=false, error, and events=[]", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/api/v2/auth/google/callback?error=access_denied&state="+encodedState, nil)
+	setStateCookie := func(req *http.Request) {
+		tmpRec := httptest.NewRecorder()
+		cm.SetSignedCookie(tmpRec, oidcStateCookieName, encodedCookie, 10*time.Minute)
+		for _, c := range tmpRec.Result().Cookies() {
+			req.AddCookie(c)
+		}
+	}
+
+	t.Run("Kael error redirects to FRONTEND_OAUTH_REDIRECT_URL with success=false, error, and events=[]", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/v2/auth/callback?error=access_denied&state=test-state-123", nil)
+		setStateCookie(req)
 		rec := httptest.NewRecorder()
 
-		h.HandleGoogleCallback(rec, req)
+		h.HandleOIDCCallback(rec, req)
 
 		if rec.Code != http.StatusTemporaryRedirect {
 			t.Fatalf("expected 307 TemporaryRedirect, got %d", rec.Code)
@@ -216,10 +227,10 @@ func TestGoogleOAuthCallbackFrontendRedirectAndParams(t *testing.T) {
 	})
 
 	t.Run("Missing state or code redirects to frontend with success=false", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/api/v2/auth/google/callback", nil)
+		req := httptest.NewRequest(http.MethodGet, "/api/v2/auth/callback", nil)
 		rec := httptest.NewRecorder()
 
-		h.HandleGoogleCallback(rec, req)
+		h.HandleOIDCCallback(rec, req)
 
 		if rec.Code != http.StatusTemporaryRedirect {
 			t.Fatalf("expected 307 TemporaryRedirect, got %d", rec.Code)
@@ -231,7 +242,7 @@ func TestGoogleOAuthCallbackFrontendRedirectAndParams(t *testing.T) {
 	})
 
 	t.Run("Success redirect includes success=true and serialized user events in query params", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/api/v2/auth/google/callback", nil)
+		req := httptest.NewRequest(http.MethodGet, "/api/v2/auth/callback", nil)
 		rec := httptest.NewRecorder()
 
 		user := &UserResponse{

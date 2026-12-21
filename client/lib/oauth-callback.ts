@@ -21,17 +21,23 @@ const VALID_ROLES = new Set<EventRole>([
 ]);
 
 const ERROR_MESSAGES: Record<string, string> = {
-  access_denied: "Google sign-in was cancelled or denied.",
+  access_denied: "Sign-in was cancelled or access was denied.",
   missing_state_or_code:
-    "Incomplete Google sign-in response. Please try signing in again.",
+    "Incomplete sign-in response. Please try signing in again.",
   invalid_oauth_state:
     "Your sign-in session expired or became invalid. Please try again.",
   account_deactivated:
     "Your user access has been blacklisted. Contact an administrator.",
+  invalid_id_token:
+    "Could not verify your identity token. Please try signing in again.",
   oauth_exchange_failed:
-    "Could not verify your authorization token with Google. Please try again.",
+    "Could not verify your authorization code. Please try again.",
   oauth_profile_failed:
-    "Could not retrieve your user details from Google. Please try again.",
+    "Could not retrieve your user details. Please try again.",
+  oauth_rate_limited:
+    "Too many sign-in attempts right now. Please wait a moment and try again.",
+  oauth_provider_unavailable:
+    "The identity provider is temporarily unavailable. Please try again shortly.",
   authentication_failed:
     "Authentication failed due to a server error. Please try again.",
 };
@@ -65,7 +71,7 @@ export function resolvePostOAuthRedirect(
   return rawRedirect;
 }
 
-export function buildGoogleLoginUrl(
+export function buildLoginUrl(
   apiBaseUrl: string,
   redirectPath?: string | null
 ): string {
@@ -74,14 +80,14 @@ export function buildGoogleLoginUrl(
     isSafeRelativeRedirect(redirectPath) && !isAuthLoopPath(redirectPath)
       ? redirectPath
       : "/auth/callback";
-  return `${base}/auth/google/login?redirect=${encodeURIComponent(safeRedirect)}`;
+  return `${base}/auth/login?redirect=${encodeURIComponent(safeRedirect)}`;
 }
 
 export function getOAuthErrorMessage(code?: string | null): string {
   if (!code) return ERROR_MESSAGES.authentication_failed;
   return (
     ERROR_MESSAGES[code] ||
-    `Google authentication failed (${code.replace(/_/g, " ")}).`
+    `Authentication failed (${code.replace(/_/g, " ")}).`
   );
 }
 

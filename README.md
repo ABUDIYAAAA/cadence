@@ -219,7 +219,7 @@ All backend variables are defined in [`server/internal/config/config.go`](server
 | `PORT` | Backend HTTP port | `8080` (`8083` in prod Dockerfile) |
 | `APP_ENV` | Environment mode (`development` or `production`) | `development` |
 | `FRONTEND_URL` | Allowed CORS origin & frontend base URL | `http://localhost:3000` |
-| `FRONTEND_OAUTH_REDIRECT_URL` | Redirect target after Google OAuth completes | `http://localhost:3000/auth/callback` |
+| `FRONTEND_OAUTH_REDIRECT_URL` | Redirect target after Kael OIDC sign-in completes | `http://localhost:3000/auth/callback` |
 
 ### Datastores & Queues
 | Variable | Description |
@@ -235,7 +235,7 @@ All backend variables are defined in [`server/internal/config/config.go`](server
 | `JWT_ACCESS_EXPIRY`, `JWT_REFRESH_EXPIRY` | Token lifetimes (e.g. `15m`, `168h`) |
 | `COOKIE_SECRET`, `COOKIE_DOMAIN`, `COOKIE_SECURE`, `COOKIE_SAMESITE` | Signed HTTP cookie settings (`COOKIE_SECURE=true` in HTTPS production) |
 | `ACCESS_COOKIE_EXPIRY`, `REFRESH_COOKIE_EXPIRY` | Cookie lifetimes |
-| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URL` | Optional Google OAuth credentials |
+| `KAEL_ISSUER`, `KAEL_CLIENT_ID`, `KAEL_CLIENT_SECRET`, `KAEL_REDIRECT_URI` | Kael OIDC identity provider credentials (`KAEL_ISSUER` defaults to `https://api.kael.devclubxnst.com`) |
 
 ### Email, Web Push & Event Operations
 | Variable | Description |

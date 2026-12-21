@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/caarlos0/env/v11"
@@ -47,11 +48,13 @@ type Config struct {
 	SeedAdminPassword string `env:"SEED_ADMIN_PASSWORD,required"`
 	SeedAdminName     string `env:"SEED_ADMIN_NAME,required"`
 
-	// Google OAuth Settings
-	GoogleClientID           string `env:"GOOGLE_CLIENT_ID"`
-	GoogleClientSecret       string `env:"GOOGLE_CLIENT_SECRET"`
-	GoogleRedirectURL        string `env:"GOOGLE_REDIRECT_URL"`
-	FrontendOAuthRedirectURL string `env:"FRONTEND_OAUTH_REDIRECT_URL"`
+	// Kael OIDC Settings
+	KaelIssuer                string `env:"KAEL_ISSUER" envDefault:"https://api.kael.devclubxnst.com"`
+	KaelClientID              string `env:"KAEL_CLIENT_ID"`
+	KaelClientSecret          string `env:"KAEL_CLIENT_SECRET"`
+	KaelRedirectURI           string `env:"KAEL_REDIRECT_URI"`
+	KaelPostLogoutRedirectURI string `env:"KAEL_POST_LOGOUT_REDIRECT_URI"`
+	FrontendOAuthRedirectURL  string `env:"FRONTEND_OAUTH_REDIRECT_URL"`
 
 	// Web Push VAPID Settings
 	VAPIDPublicKey  string `env:"VAPID_PUBLIC_KEY,required"`
@@ -106,12 +109,21 @@ func (c *Config) BackupEndpoint() string {
 	return c.R2AccountID + ".r2.cloudflarestorage.com"
 }
 
-// GetGoogleRedirectURL returns the registered OAuth redirect callback URL.
-func (c *Config) GetGoogleRedirectURL() string {
-	if c.GoogleRedirectURL != "" {
-		return c.GoogleRedirectURL
+// GetKaelIssuer returns the configured Kael OIDC issuer URL without trailing slash.
+func (c *Config) GetKaelIssuer() string {
+	issuer := strings.TrimRight(strings.TrimSpace(c.KaelIssuer), "/")
+	if issuer != "" {
+		return issuer
 	}
-	return fmt.Sprintf("http://localhost:%s/api/v2/auth/google/callback", c.Port)
+	return "https://api.kael.devclubxnst.com"
+}
+
+// GetKaelRedirectURI returns the registered Kael OIDC redirect callback URL.
+func (c *Config) GetKaelRedirectURI() string {
+	if c.KaelRedirectURI != "" {
+		return c.KaelRedirectURI
+	}
+	return fmt.Sprintf("http://localhost:%s/api/v2/auth/callback", c.Port)
 }
 
 // GetFrontendOAuthRedirectURL returns the frontend URL where the user is sent after OAuth completes.

@@ -8,7 +8,7 @@ export const AUDIT_ACTION_OPTIONS: ReadonlyArray<{
   label: string;
 }> = [
   { value: "", label: "All Actions" },
-  // Auth (Google OAuth v2)
+  // Auth (Kael OIDC v2)
   { value: "auth.login_success", label: "[Auth] Login Success" },
   { value: "auth.login_failure", label: "[Auth] Login Failure" },
   { value: "auth.logout", label: "[Auth] Logout" },

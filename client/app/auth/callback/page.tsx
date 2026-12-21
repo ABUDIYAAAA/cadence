@@ -81,14 +81,14 @@ function OAuthCallbackContent() {
     completeSignIn();
   }, [parsed, queryClient, router, toast]);
 
-  const handleRetryGoogle = () => {
+  const handleRetrySignIn = () => {
     setIsRetrying(true);
-    window.location.assign(authService.getGoogleLoginUrl());
+    window.location.assign(authService.getLoginUrl());
   };
 
   if (parsed.status === "error" || verifyError) {
     const errorTitle =
-      parsed.status === "error" ? "Google sign-in failed" : "Session verification failed";
+      parsed.status === "error" ? "Sign-in failed" : "Session verification failed";
     const errorMessage =
       parsed.status === "error" ? parsed.message : verifyError;
     const errorCode =
@@ -108,7 +108,7 @@ function OAuthCallbackContent() {
                 </Badge>
               </div>
               <CardDescription className="text-xs text-[var(--ink-secondary)] mt-1">
-                We couldn&apos;t complete Google authentication for this account.
+                We couldn&apos;t complete authentication for this account.
               </CardDescription>
             </CardHeader>
 
@@ -124,9 +124,9 @@ function OAuthCallbackContent() {
                 variant="primary"
                 className="w-full sm:flex-1 h-10 text-xs font-semibold"
                 isLoading={isRetrying}
-                onClick={handleRetryGoogle}
+                onClick={handleRetrySignIn}
               >
-                Try again with Google
+                Try signing in again
               </Button>
               <Link href="/login" className="w-full sm:w-auto">
                 <Button
@@ -155,7 +155,7 @@ function OAuthCallbackContent() {
             <Spinner size="lg" />
             <div className="space-y-1">
               <h1 className="text-base font-bold tracking-tight text-[var(--ink-primary)]">
-                Completing Google sign-in...
+                Completing sign-in...
               </h1>
               <p className="text-xs text-[var(--ink-secondary)]">
                 {eventCount > 0

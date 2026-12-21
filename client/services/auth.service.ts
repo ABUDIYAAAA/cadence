@@ -1,10 +1,10 @@
 import { API_BASE_URL, apiClient } from "@/lib/api-client";
-import { buildGoogleLoginUrl } from "@/lib/oauth-callback";
+import { buildLoginUrl } from "@/lib/oauth-callback";
 import { MessageResponse, UserResponse } from "@/types/auth";
 
 export const authService = {
-  getGoogleLoginUrl(redirectPath?: string | null): string {
-    return buildGoogleLoginUrl(API_BASE_URL, redirectPath);
+  getLoginUrl(redirectPath?: string | null): string {
+    return buildLoginUrl(API_BASE_URL, redirectPath);
   },
 
   async me(): Promise<UserResponse> {

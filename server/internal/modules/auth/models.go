@@ -12,7 +12,7 @@ type User struct {
 	ID           string
 	Email        string
 	Name         string
-	GoogleID     *string
+	KaelSub      *string
 	AvatarURL    *string
 	Role         string
 	PhoneNumber  *string
@@ -27,6 +27,7 @@ type RefreshToken struct {
 	ID        string
 	UserID    string
 	DeviceID  string
+	KaelSID   *string
 	TokenHash string
 	FamilyID  string
 	ParentID  *string

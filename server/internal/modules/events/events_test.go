@@ -497,7 +497,7 @@ func TestCreateEventOwnerAccountCreationAndUsersManagement(t *testing.T) {
 		_, _ = db.Exec(ctx, "DELETE FROM users WHERE email IN ($1, $2)", ownerEmail, newEmail)
 	})
 
-	t.Run("blacklisted user is never un-blacklisted by Google OAuth or Event member onboarding, and soft-delete restoration synchronizes Redis", func(t *testing.T) {
+	t.Run("blacklisted user is never un-blacklisted by Kael OIDC or Event member onboarding, and soft-delete restoration synchronizes Redis", func(t *testing.T) {
 		ownerEmail := fmt.Sprintf("inv-owner-%d@example.com", nano)
 		ev, err := svc.CreateEvent(ctx, CreateEventRequest{
 			Slug:       fmt.Sprintf("inv-event-%d", nano),
@@ -531,14 +531,14 @@ func TestCreateEventOwnerAccountCreationAndUsersManagement(t *testing.T) {
 		})
 		_ = rdb.Set(ctx, fmt.Sprintf("blocked:user:%s", blacklistedID), "blacklisted", time.Hour).Err()
 
-		// 2. Google OAuth UpsertGoogleUser must NOT flip is_active = TRUE for a blacklisted user!
+		// 2. Kael OIDC UpsertOIDCUser must NOT flip is_active = TRUE for a blacklisted user!
 		authRepo := auth.NewRepository(db).WithUserProvisioner(users.NewAuthProvisioner(usersRepo))
-		upserted, err := authRepo.UpsertGoogleUser(ctx, fmt.Sprintf("gid-%d", nano), blacklistedEmail, "Blacklisted User", nil, "user")
+		upserted, err := authRepo.UpsertOIDCUser(ctx, fmt.Sprintf("kael-sub-%d", nano), blacklistedEmail, "Blacklisted User", nil, "user")
 		if err != nil {
-			t.Fatalf("UpsertGoogleUser: %v", err)
+			t.Fatalf("UpsertOIDCUser: %v", err)
 		}
 		if upserted.IsActive {
-			t.Fatalf("expected blacklisted user to remain is_active=false after UpsertGoogleUser, got true")
+			t.Fatalf("expected blacklisted user to remain is_active=false after UpsertOIDCUser, got true")
 		}
 
 		// 3. Event admin calling AddEventUser or GetOrCreateUserByEmail must NOT flip is_active = TRUE for a blacklisted user!

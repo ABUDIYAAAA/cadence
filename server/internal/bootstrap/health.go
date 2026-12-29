@@ -43,13 +43,17 @@ func HealthHandler(
 			redisStatus = "down"
 		}
 
-		rabbitStatus := "up"
-		if mailQueue == nil || !mailQueue.IsHealthy() {
-			rabbitStatus = "down"
+		rabbitStatus := "disabled"
+		if cfg.MailEnabled {
+			if mailQueue != nil && mailQueue.IsHealthy() {
+				rabbitStatus = "up"
+			} else {
+				rabbitStatus = "down"
+			}
 		}
 
 		overallStatus := "ok"
-		if pgStatus != "up" || redisStatus != "up" || rabbitStatus != "up" {
+		if pgStatus != "up" || redisStatus != "up" || (cfg.MailEnabled && rabbitStatus != "up") {
 			overallStatus = "degraded"
 		}
 

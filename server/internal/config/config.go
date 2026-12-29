@@ -16,49 +16,41 @@ type Config struct {
 	FrontendURL string `env:"FRONTEND_URL,required"`
 
 	// Database, Redis & RabbitMQ
-	DatabaseURL string `env:"DATABASE_URL,required"`
-	RedisURL    string `env:"REDIS_URL,required"`
-	RabbitMQURL string `env:"RABBITMQ_URL,required"`
+	DatabaseURL       string `env:"DATABASE_URL,required"`
+	RedisURL          string `env:"REDIS_URL,required"`
+	RabbitMQURL       string `env:"RABBITMQ_URL,required"`
+	PGMaxConns        int32  `env:"PG_MAX_CONNS" envDefault:"25"`
+	PGMinConns        int32  `env:"PG_MIN_CONNS" envDefault:"5"`
+	RedisPoolSize     int    `env:"REDIS_POOL_SIZE" envDefault:"25"`
+	RedisMinIdleConns int    `env:"REDIS_MIN_IDLE_CONNS" envDefault:"5"`
 
-	// SMTP Settings
-	SMTPHost      string `env:"SMTP_HOST,required"`
-	SMTPPort      int    `env:"SMTP_PORT,required"`
+	// SMTP Settings (only initialized when MAIL_ENABLED=true)
+	MailEnabled   bool   `env:"MAIL_ENABLED" envDefault:"false"`
+	SMTPHost      string `env:"SMTP_HOST"`
+	SMTPPort      int    `env:"SMTP_PORT" envDefault:"1025"`
 	SMTPUsername  string `env:"SMTP_USERNAME"`
 	SMTPPassword  string `env:"SMTP_PASSWORD"`
-	SMTPFromEmail string `env:"SMTP_FROM_EMAIL,required"`
-	SMTPFromName  string `env:"SMTP_FROM_NAME,required"`
+	SMTPFromEmail string `env:"SMTP_FROM_EMAIL"`
+	SMTPFromName  string `env:"SMTP_FROM_NAME"`
 	SMTPSSL       bool   `env:"SMTP_SSL"`
 
-	// JWT Settings (Cadence-owned access & refresh tokens)
+	// JWT Settings (Cadence-owned access tokens; refresh tokens are opaque random strings hashed with SHA-256)
 	JWTAccessSecret  string        `env:"JWT_ACCESS_SECRET,required"`
-	JWTRefreshSecret string        `env:"JWT_REFRESH_SECRET,required"`
 	JWTAccessExpiry  time.Duration `env:"JWT_ACCESS_EXPIRY,required"`
 	JWTRefreshExpiry time.Duration `env:"JWT_REFRESH_EXPIRY,required"`
 
-	// Cookie Settings
-	CookieSecret        string        `env:"COOKIE_SECRET,required"`
-	CookieDomain        string        `env:"COOKIE_DOMAIN"`
-	CookieSecure        bool          `env:"COOKIE_SECURE"`
-	CookieSameSite      string        `env:"COOKIE_SAMESITE,required"`
-	AccessCookieExpiry  time.Duration `env:"ACCESS_COOKIE_EXPIRY,required"`
-	RefreshCookieExpiry time.Duration `env:"REFRESH_COOKIE_EXPIRY,required"`
-
-	// Admin Seeding Credentials
-	SeedAdminEmail    string `env:"SEED_ADMIN_EMAIL,required"`
-	SeedAdminPassword string `env:"SEED_ADMIN_PASSWORD,required"`
-	SeedAdminName     string `env:"SEED_ADMIN_NAME,required"`
+	// Cookie Settings (cookie TTLs derive from JWTAccessExpiry / JWTRefreshExpiry)
+	CookieSecret   string `env:"COOKIE_SECRET,required"`
+	CookieDomain   string `env:"COOKIE_DOMAIN"`
+	CookieSecure   bool   `env:"COOKIE_SECURE"`
+	CookieSameSite string `env:"COOKIE_SAMESITE,required"`
 
 	// Kael OIDC Settings
-	KaelIssuer                string `env:"KAEL_ISSUER" envDefault:"https://api.kael.devclubxnst.com"`
-	KaelClientID              string `env:"KAEL_CLIENT_ID"`
-	KaelClientSecret          string `env:"KAEL_CLIENT_SECRET"`
-	KaelRedirectURI  string `env:"KAEL_REDIRECT_URI"`
-	FrontendOAuthRedirectURL  string `env:"FRONTEND_OAUTH_REDIRECT_URL"`
-
-	// Web Push VAPID Settings
-	VAPIDPublicKey  string `env:"VAPID_PUBLIC_KEY,required"`
-	VAPIDPrivateKey string `env:"VAPID_PRIVATE_KEY,required"`
-	VAPIDSubject    string `env:"VAPID_SUBJECT,required"`
+	KaelIssuer               string `env:"KAEL_ISSUER" envDefault:"https://api.kael.devclubxnst.com"`
+	KaelClientID             string `env:"KAEL_CLIENT_ID,required"`
+	KaelClientSecret         string `env:"KAEL_CLIENT_SECRET,required"`
+	KaelRedirectURI          string `env:"KAEL_REDIRECT_URI"`
+	FrontendOAuthRedirectURL string `env:"FRONTEND_OAUTH_REDIRECT_URL"`
 
 	// Telemetry & Metrics Scrape Authentication
 	MetricsScrapeToken string `env:"METRICS_SCRAPE_TOKEN"`
@@ -67,17 +59,11 @@ type Config struct {
 	GlobalRateLimit int64 `env:"GLOBAL_RATE_LIMIT" envDefault:"500"`
 	UnauthRateLimit int64 `env:"UNAUTH_RATE_LIMIT" envDefault:"1000"`
 
-	// Event-day sign-in traffic: roughly a thousand people on one campus network hit /login, /auth/me,
-	// forgot/reset-password together. These raise the shared per-IP ceilings accordingly.
-	CampusIPRateLimit   int64 `env:"CAMPUS_IP_RATE_LIMIT" envDefault:"30000"`  // unauthenticated requests per minute, per IP
-	LoginIPFailureLimit int64 `env:"LOGIN_IP_FAILURE_LIMIT" envDefault:"3000"` // failed logins per 5 minutes, per IP
+	// Event-day shared per-IP ceiling for unauthenticated traffic behind campus NAT.
+	CampusIPRateLimit int64 `env:"CAMPUS_IP_RATE_LIMIT" envDefault:"30000"`
 
-	// Background workers that send queued emails (password resets, passes). Raise if SMTP allows.
+	// Background workers that send queued emails. Raise if SMTP allows.
 	MailWorkers int `env:"MAIL_WORKERS" envDefault:"8"`
-
-	// Email domains of internal attendees (e.g. the college). Anyone else is external:
-	// they receive their QR by email and are the only ones who exit-scan.
-	InternalEmailDomains []string `env:"INTERNAL_EMAIL_DOMAINS" envSeparator:","`
 
 	// Scheduled Database Backups to Cloudflare R2 (disabled unless R2_BUCKET is set and BACKUP_DISABLED is false)
 	BackupDisabled    bool          `env:"BACKUP_DISABLED" envDefault:"false"`

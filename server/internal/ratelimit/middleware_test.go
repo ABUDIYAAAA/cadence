@@ -208,25 +208,6 @@ func TestRateLimitMiddleware_CampusNATAndBuckets(t *testing.T) {
 		}
 	})
 
-	t.Run("blocklisted user JWT does not bypass campus IP ceiling", func(t *testing.T) {
-		blockedUserID := "user-blocked-99"
-		if err := rdb.Set(ctx, "blocked:user:"+blockedUserID, "1", time.Minute).Err(); err != nil {
-			t.Fatalf("set blocklist key: %v", err)
-		}
-		validToken, err := utils.GenerateAccessToken(blockedUserID, "blocked@test.com", "user", 1, testSecret, 15*time.Minute)
-		if err != nil {
-			t.Fatalf("generate token: %v", err)
-		}
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/judging/teams/my-status", nil)
-		req.RemoteAddr = campusIP
-		req.Header.Set("Authorization", "Bearer "+validToken)
-		rec := httptest.NewRecorder()
-		r.ServeHTTP(rec, req)
-		if rec.Code != http.StatusTooManyRequests {
-			t.Fatalf("expected 429 for blocklisted user on saturated campus IP, got %d", rec.Code)
-		}
-	})
-
 	t.Run("refresh endpoint enforces both refresh-token and stable refresh-session buckets and bypasses campus IP ceiling", func(t *testing.T) {
 		cookieRec := httptest.NewRecorder()
 		cookieManager.SetSignedCookie(cookieRec, DeviceIDCookieName, "stable-device-session-1", 24*time.Hour)
@@ -293,27 +274,6 @@ func TestRateLimitMiddleware_CampusNATAndBuckets(t *testing.T) {
 			if c.Name == DeviceIDCookieName {
 				t.Fatalf("expected OPTIONS preflight not to mint a %s cookie", DeviceIDCookieName)
 			}
-		}
-	})
-
-	t.Run("/metrics stays private (401 without token) while valid token scrapes are rate-limit-exempt", func(t *testing.T) {
-		// Unauthenticated request to /metrics fails closed with 401/429 (never 200)
-		unauthReq := httptest.NewRequest(http.MethodGet, "/metrics", nil)
-		unauthReq.RemoteAddr = "198.51.100.77:12345"
-		unauthRec := httptest.NewRecorder()
-		r.ServeHTTP(unauthRec, unauthReq)
-		if unauthRec.Code != http.StatusUnauthorized {
-			t.Fatalf("expected 401 Unauthorized on /metrics without token, got %d", unauthRec.Code)
-		}
-
-		// Authenticated scrape succeeds even from saturated campus IP
-		authReq := httptest.NewRequest(http.MethodGet, "/metrics", nil)
-		authReq.RemoteAddr = campusIP
-		authReq.Header.Set("Authorization", "Bearer "+cfg.MetricsScrapeToken)
-		authRec := httptest.NewRecorder()
-		r.ServeHTTP(authRec, authReq)
-		if authRec.Code != http.StatusOK {
-			t.Fatalf("expected 200 OK on /metrics with valid token from saturated campus IP, got %d", authRec.Code)
 		}
 	})
 

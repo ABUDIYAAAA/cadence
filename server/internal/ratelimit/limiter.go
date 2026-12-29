@@ -69,16 +69,6 @@ func NewLimiter(client *redis.Client) *Limiter {
 	return &Limiter{redis: client}
 }
 
-// IsUserBlocked checks whether the user ID is present in the instant Redis blocklist.
-func (l *Limiter) IsUserBlocked(ctx context.Context, userID string) bool {
-	if l == nil || l.redis == nil || userID == "" {
-		return false
-	}
-	blockedKey := fmt.Sprintf("blocked:user:%s", userID)
-	exists, err := l.redis.Exists(ctx, blockedKey).Result()
-	return err == nil && exists > 0
-}
-
 // Allow atomically evaluates if a request with key is allowed within the limit and window.
 func (l *Limiter) Allow(ctx context.Context, key string, limit int64, window time.Duration) (*Result, error) {
 	if l == nil || l.redis == nil {

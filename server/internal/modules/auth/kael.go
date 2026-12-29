@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/big"
 	"net/http"
 	"net/url"
@@ -174,6 +175,7 @@ type KaelClient struct {
 	clientSecret string
 	redirectURI  string
 	httpClient   *http.Client
+	logger       *slog.Logger
 
 	mu        sync.RWMutex
 	keys      map[string]*rsa.PublicKey
@@ -195,8 +197,17 @@ func NewKaelClient(cfg KaelConfig, httpClient *http.Client) *KaelClient {
 		clientSecret: cfg.ClientSecret,
 		redirectURI:  cfg.RedirectURI,
 		httpClient:   httpClient,
+		logger:       slog.Default().With(slog.String("component", "kael")),
 		keys:         make(map[string]*rsa.PublicKey),
 	}
+}
+
+// WithLogger sets a custom structured logger on the Kael client.
+func (c *KaelClient) WithLogger(logger *slog.Logger) *KaelClient {
+	if logger != nil {
+		c.logger = logger.With(slog.String("component", "kael"))
+	}
+	return c
 }
 
 // BuildAuthorizeURL constructs the GET /oidc/authorize redirect URL with mandatory PKCE S256, state, and nonce.
@@ -250,7 +261,7 @@ func (c *KaelClient) postToken(ctx context.Context, form url.Values) (*KaelToken
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, parseKaelError(resp)
+		return nil, c.handleErrorResponse("/oidc/token", resp)
 	}
 
 	var tokens KaelTokens
@@ -339,7 +350,7 @@ func (c *KaelClient) UserInfo(ctx context.Context, accessToken string) (*KaelUse
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, parseKaelError(resp)
+		return nil, c.handleErrorResponse("/oidc/userinfo", resp)
 	}
 
 	var info KaelUserInfo
@@ -368,7 +379,7 @@ func (c *KaelClient) Introspect(ctx context.Context, token string) (*KaelIntrosp
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, parseKaelError(resp)
+		return nil, c.handleErrorResponse("/oidc/introspect", resp)
 	}
 
 	var result KaelIntrospectResult
@@ -410,7 +421,19 @@ func (c *KaelClient) getKey(ctx context.Context, kid string) (*rsa.PublicKey, er
 			k := c.lookupLocked(kid)
 			c.mu.RUnlock()
 			if k != nil {
+				if c.logger != nil {
+					c.logger.Warn("kael jwks refresh failed; using cached key",
+						slog.String("kid", kid),
+						slog.Any("error", err),
+					)
+				}
 				return k, nil
+			}
+			if c.logger != nil {
+				c.logger.Error("kael jwks refresh failed with no cached key",
+					slog.String("kid", kid),
+					slog.Any("error", err),
+				)
 			}
 			return nil, err
 		}
@@ -504,6 +527,22 @@ func parseRSAPublicKey(nB64, eB64 string) (*rsa.PublicKey, error) {
 	}
 
 	return &rsa.PublicKey{N: n, E: e}, nil
+}
+
+func (c *KaelClient) handleErrorResponse(endpoint string, resp *http.Response) error {
+	err := parseKaelError(resp)
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+		var ke *KaelError
+		if errors.As(err, &ke) && c.logger != nil {
+			c.logger.Warn("kael endpoint throttled or unavailable",
+				slog.String("endpoint", endpoint),
+				slog.Int("status", ke.StatusCode),
+				slog.String("code", ke.Code),
+				slog.String("retry_after", ke.RetryAfter),
+			)
+		}
+	}
+	return err
 }
 
 func parseKaelError(resp *http.Response) error {

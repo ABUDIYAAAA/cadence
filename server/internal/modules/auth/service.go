@@ -60,48 +60,64 @@ func (s *Service) HandleCallback(ctx context.Context, code, codeVerifier, expect
 		return nil, nil, err
 	}
 
-	pair, err := s.issueTokenPair(ctx, user, "")
+	accessToken, err := s.generateAccessToken(user)
 	if err != nil {
 		return nil, nil, err
 	}
-	return user, pair, nil
+
+	rawRefresh, err := utils.GenerateRandomToken(32)
+	if err != nil {
+		return nil, nil, fmt.Errorf("generate refresh token: %w", err)
+	}
+
+	expiresAt := time.Now().Add(s.cfg.JWTRefreshExpiry)
+	if _, err := s.repo.CreateRefreshToken(ctx, user.ID, utils.HashToken(rawRefresh), expiresAt); err != nil {
+		return nil, nil, err
+	}
+
+	return user, &TokenPair{
+		AccessToken:  accessToken,
+		RefreshToken: rawRefresh,
+	}, nil
 }
 
-// Refresh rotates a Cadence-owned refresh token in Postgres and issues a fresh access + refresh token pair.
-// Reusing a revoked token revokes its entire family.
+// Refresh atomically rotates a Cadence-owned refresh token in a single DB transaction.
+// Reusing a revoked token revokes the entire session family.
 func (s *Service) Refresh(ctx context.Context, rawRefreshToken string) (*TokenPair, error) {
 	if rawRefreshToken == "" {
 		return nil, ErrInvalidRefreshToken
 	}
 
-	tokenHash := utils.HashToken(rawRefreshToken)
-	stored, err := s.repo.GetRefreshTokenByHash(ctx, tokenHash)
+	newRawRefresh, err := utils.GenerateRandomToken(32)
 	if err != nil {
-		if errors.Is(err, ErrRefreshTokenNotFound) {
+		return nil, fmt.Errorf("generate refresh token: %w", err)
+	}
+
+	newExpiresAt := time.Now().Add(s.cfg.JWTRefreshExpiry)
+	user, err := s.repo.RotateRefreshToken(
+		ctx,
+		utils.HashToken(rawRefreshToken),
+		utils.HashToken(newRawRefresh),
+		newExpiresAt,
+	)
+	if err != nil {
+		if errors.Is(err, ErrRefreshTokenNotFound) ||
+			errors.Is(err, ErrRefreshTokenReused) ||
+			errors.Is(err, ErrRefreshTokenExpired) {
 			return nil, ErrInvalidRefreshToken
 		}
 		return nil, err
 	}
 
-	if stored.IsRevoked {
-		_ = s.repo.RevokeRefreshTokenFamily(ctx, stored.FamilyID)
-		return nil, ErrInvalidRefreshToken
-	}
-	if time.Now().After(stored.ExpiresAt) {
-		_ = s.repo.RevokeRefreshToken(ctx, stored.ID)
-		return nil, ErrInvalidRefreshToken
-	}
-
-	if err := s.repo.RevokeRefreshToken(ctx, stored.ID); err != nil {
+	accessToken, err := s.generateAccessToken(user)
+	if err != nil {
 		return nil, err
 	}
 
-	user, err := s.repo.GetUserByID(ctx, stored.UserID)
-	if err != nil {
-		return nil, ErrInvalidRefreshToken
-	}
-
-	return s.issueTokenPair(ctx, user, stored.FamilyID)
+	return &TokenPair{
+		AccessToken:  accessToken,
+		RefreshToken: newRawRefresh,
+	}, nil
 }
 
 // Logout revokes our local refresh token (no Kael OIDC revoke).
@@ -117,7 +133,7 @@ func (s *Service) GetUser(ctx context.Context, userID string) (*User, error) {
 	return s.repo.GetUserByID(ctx, userID)
 }
 
-func (s *Service) issueTokenPair(ctx context.Context, user *User, familyID string) (*TokenPair, error) {
+func (s *Service) generateAccessToken(user *User) (string, error) {
 	accessToken, err := utils.GenerateAccessToken(
 		user.ID,
 		user.Email,
@@ -127,21 +143,7 @@ func (s *Service) issueTokenPair(ctx context.Context, user *User, familyID strin
 		s.cfg.JWTAccessExpiry,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("generate access token: %w", err)
+		return "", fmt.Errorf("generate access token: %w", err)
 	}
-
-	rawRefresh, err := utils.GenerateRandomToken(32)
-	if err != nil {
-		return nil, fmt.Errorf("generate refresh token: %w", err)
-	}
-
-	expiresAt := time.Now().Add(s.cfg.JWTRefreshExpiry)
-	if _, err := s.repo.CreateRefreshToken(ctx, user.ID, utils.HashToken(rawRefresh), familyID, expiresAt); err != nil {
-		return nil, err
-	}
-
-	return &TokenPair{
-		AccessToken:  accessToken,
-		RefreshToken: rawRefresh,
-	}, nil
+	return accessToken, nil
 }

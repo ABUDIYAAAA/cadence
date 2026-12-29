@@ -3,7 +3,6 @@ package auth
 import (
 	"context"
 	"net/http"
-	"strings"
 
 	"devclubxnst.com/cadence/internal/config"
 	"devclubxnst.com/cadence/pkg/utils"
@@ -18,14 +17,7 @@ const userClaimsKey contextKey = "user_claims"
 func AuthMiddleware(cfg *config.Config, cookieManager *utils.CookieManager) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			tokenString, err := cookieManager.GetSignedCookie(r, accessTokenCookieName)
-			if err != nil || tokenString == "" {
-				authHeader := r.Header.Get("Authorization")
-				if strings.HasPrefix(authHeader, "Bearer ") {
-					tokenString = strings.TrimPrefix(authHeader, "Bearer ")
-				}
-			}
-
+			tokenString := utils.ExtractAccessToken(r, cookieManager)
 			if tokenString == "" {
 				utils.ErrorJSON(w, http.StatusUnauthorized, "authentication required")
 				return

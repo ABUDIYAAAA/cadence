@@ -16,11 +16,7 @@ import (
 	"devclubxnst.com/cadence/pkg/utils"
 )
 
-const (
-	oidcStateCookieName    = "oidc_state"
-	accessTokenCookieName  = "access_token"
-	refreshTokenCookieName = "refresh_token"
-)
+const oidcStateCookieName = "oidc_state"
 
 type Handler struct {
 	service       *Service
@@ -171,7 +167,7 @@ func (h *Handler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 
 // HandleRefresh rotates the Cadence-owned refresh token cookie and issues fresh token cookies.
 func (h *Handler) HandleRefresh(w http.ResponseWriter, r *http.Request) {
-	refreshToken, err := h.cookieManager.GetSignedCookie(r, refreshTokenCookieName)
+	refreshToken, err := h.cookieManager.GetSignedCookie(r, utils.RefreshTokenCookieName)
 	if err != nil || refreshToken == "" {
 		utils.ErrorJSON(w, http.StatusUnauthorized, "refresh token required")
 		return
@@ -190,7 +186,7 @@ func (h *Handler) HandleRefresh(w http.ResponseWriter, r *http.Request) {
 
 // HandleLogout revokes our local refresh token (if present) and clears our cookies (no Kael OIDC revoke).
 func (h *Handler) HandleLogout(w http.ResponseWriter, r *http.Request) {
-	if refreshToken, err := h.cookieManager.GetSignedCookie(r, refreshTokenCookieName); err == nil && refreshToken != "" {
+	if refreshToken, err := h.cookieManager.GetSignedCookie(r, utils.RefreshTokenCookieName); err == nil && refreshToken != "" {
 		_ = h.service.Logout(r.Context(), refreshToken)
 	}
 	h.clearAuthCookies(w)
@@ -224,22 +220,14 @@ func (h *Handler) HandleMe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) setTokenCookies(w http.ResponseWriter, pair *TokenPair) {
-	accessTTL := h.cfg.AccessCookieExpiry
-	if accessTTL <= 0 {
-		accessTTL = h.cfg.JWTAccessExpiry
-	}
-	refreshTTL := h.cfg.RefreshCookieExpiry
-	if refreshTTL <= 0 {
-		refreshTTL = h.cfg.JWTRefreshExpiry
-	}
-	h.cookieManager.SetSignedCookie(w, accessTokenCookieName, pair.AccessToken, accessTTL)
-	h.cookieManager.SetSignedCookie(w, refreshTokenCookieName, pair.RefreshToken, refreshTTL)
+	h.cookieManager.SetSignedCookie(w, utils.AccessTokenCookieName, pair.AccessToken, h.cfg.JWTAccessExpiry)
+	h.cookieManager.SetSignedCookie(w, utils.RefreshTokenCookieName, pair.RefreshToken, h.cfg.JWTRefreshExpiry)
 }
 
 func (h *Handler) clearAuthCookies(w http.ResponseWriter) {
 	h.cookieManager.ClearCookie(w, oidcStateCookieName)
-	h.cookieManager.ClearCookie(w, accessTokenCookieName)
-	h.cookieManager.ClearCookie(w, refreshTokenCookieName)
+	h.cookieManager.ClearCookie(w, utils.AccessTokenCookieName)
+	h.cookieManager.ClearCookie(w, utils.RefreshTokenCookieName)
 }
 
 func (h *Handler) respondOrRedirect(

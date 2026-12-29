@@ -26,7 +26,9 @@ func main() {
 	if app.MailQueue != nil {
 		defer app.MailQueue.Close()
 	}
-	defer app.Mailer.Close()
+	if app.Mailer != nil {
+		defer app.Mailer.Close()
+	}
 
 	server := &http.Server{
 		Addr:         fmt.Sprintf(":%s", app.Config.Port),

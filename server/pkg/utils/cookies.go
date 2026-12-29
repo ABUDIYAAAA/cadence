@@ -12,7 +12,11 @@ import (
 	"time"
 )
 
-const CookieIssuer = "cadence"
+const (
+	CookieIssuer           = "cadence"
+	AccessTokenCookieName  = "access_token"
+	RefreshTokenCookieName = "refresh_token"
+)
 
 var (
 	ErrInvalidCookieSignature = errors.New("invalid or tampered cookie signature")
@@ -151,4 +155,18 @@ func (cm *CookieManager) ClearCookie(w http.ResponseWriter, name string) {
 		SameSite: cm.sameSite,
 	}
 	http.SetCookie(w, cookie)
+}
+
+// ExtractAccessToken reads the access token from the signed access_token cookie,
+// falling back to an Authorization: Bearer header.
+func ExtractAccessToken(r *http.Request, cm *CookieManager) string {
+	if cm != nil {
+		if token, err := cm.GetSignedCookie(r, AccessTokenCookieName); err == nil && token != "" {
+			return token
+		}
+	}
+	if authHeader := r.Header.Get("Authorization"); strings.HasPrefix(authHeader, "Bearer ") {
+		return strings.TrimPrefix(authHeader, "Bearer ")
+	}
+	return ""
 }

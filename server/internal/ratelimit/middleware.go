@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"devclubxnst.com/cadence/internal/config"
-	"devclubxnst.com/cadence/pkg/metrics"
 	"devclubxnst.com/cadence/pkg/utils"
 )
 
@@ -77,13 +76,8 @@ func RateLimitMiddleware(
 ) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// Exempt CORS preflights, health checks, and authenticated Prometheus metrics scrapes.
-			// Note: /metrics remains protected by metrics.AuthMiddleware; unauthenticated /metrics requests are not exempt.
+			// Exempt CORS preflights and health checks.
 			if r.Method == http.MethodOptions || r.URL.Path == "/api/v3/health" {
-				next.ServeHTTP(w, r)
-				return
-			}
-			if r.URL.Path == "/metrics" && cfg != nil && metrics.HasValidScrapeToken(r, cfg.MetricsScrapeToken) {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -106,26 +100,12 @@ func RateLimitMiddleware(
 				campusLimit = cfg.CampusIPRateLimit
 			}
 
-			// 1. Verify JWT before assigning a per-user bucket (signed access_token cookie or Bearer header)
-			tokenStr := ""
-			if cookieManager != nil {
-				if signedToken, err := cookieManager.GetSignedCookie(r, "access_token"); err == nil && signedToken != "" {
-					tokenStr = signedToken
-				}
-			}
-			if tokenStr == "" {
-				authHeader := r.Header.Get("Authorization")
-				if strings.HasPrefix(authHeader, "Bearer ") {
-					tokenStr = strings.TrimPrefix(authHeader, "Bearer ")
-				}
-			}
-			if tokenStr != "" && verifyToken != nil {
+			// 1. Verify access token before assigning a per-user bucket (signed access_token cookie or Bearer header)
+			if tokenStr := utils.ExtractAccessToken(r, cookieManager); tokenStr != "" && verifyToken != nil {
 				if userID, valErr := verifyToken(ctx, tokenStr); valErr == nil && userID != "" {
-					if !limiter.IsUserBlocked(ctx, userID) {
-						key = fmt.Sprintf("ratelimit:user:%s", userID)
-						limit = globalLimit
-						limiterType = "user"
-					}
+					key = fmt.Sprintf("ratelimit:user:%s", userID)
+					limit = globalLimit
+					limiterType = "user"
 				}
 			}
 
@@ -134,17 +114,14 @@ func RateLimitMiddleware(
 			// and enforce BOTH a refresh-token bucket and a stable refresh-session bucket (keyed by verified device_id)
 			// so token rotation cannot bypass the limit while protecting session renewal from unauthenticated IP floods.
 			if key == "" && r.Method == http.MethodPost && r.URL.Path == "/api/v3/auth/refresh" && cookieManager != nil {
-				if refreshStr, err := cookieManager.GetSignedCookie(r, "refresh_token"); err == nil && refreshStr != "" && IsDeviceIDVerified(ctx) {
+				if refreshStr, err := cookieManager.GetSignedCookie(r, utils.RefreshTokenCookieName); err == nil && refreshStr != "" && IsDeviceIDVerified(ctx) {
 					deviceID := GetDeviceID(ctx)
 					if deviceID != "" && deviceID != "anonymous" {
 						sessionKey := fmt.Sprintf("ratelimit:refresh_session:%s", deviceID)
 						sessionRes, sessionErr := limiter.Allow(ctx, sessionKey, globalLimit, 1*time.Minute)
-						if sessionErr == nil {
-							metrics.InstrumentRateLimit("refresh_session", sessionRes.Allowed)
-							if !sessionRes.Allowed {
-								writeRateLimitExceeded(w, globalLimit, sessionRes, "too many requests: rate limit exceeded")
-								return
-							}
+						if sessionErr == nil && !sessionRes.Allowed {
+							writeRateLimitExceeded(w, globalLimit, sessionRes, "too many requests: rate limit exceeded")
+							return
 						}
 
 						key = fmt.Sprintf("ratelimit:refresh_token:%s", utils.HashToken(refreshStr))
@@ -183,8 +160,6 @@ func RateLimitMiddleware(
 				w.Header().Set("X-RateLimit-Remaining", strconv.FormatInt(res.Remaining, 10))
 				w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(int64(res.ResetAfter.Seconds()), 10))
 
-				metrics.InstrumentRateLimit(limiterType, res.Allowed)
-
 				if !res.Allowed {
 					writeRateLimitExceeded(w, limit, res, "too many requests: rate limit exceeded")
 					return
@@ -198,16 +173,13 @@ func RateLimitMiddleware(
 				if clientIP != "" {
 					ipKey := fmt.Sprintf("ratelimit:ip:%s", clientIP)
 					ipRes, ipErr := limiter.Allow(ctx, ipKey, campusLimit, 1*time.Minute)
-					if ipErr == nil {
-						metrics.InstrumentRateLimit("campus_ip", ipRes.Allowed)
-						if !ipRes.Allowed {
-							w.Header().Set("Retry-After", strconv.FormatInt(int64(ipRes.ResetAfter.Seconds()), 10))
-							utils.JSON(w, http.StatusTooManyRequests, map[string]any{
-								"error":               "campus gateway traffic ceiling exceeded; please retry shortly",
-								"retry_after_seconds": int(ipRes.ResetAfter.Seconds()),
-							})
-							return
-						}
+					if ipErr == nil && !ipRes.Allowed {
+						w.Header().Set("Retry-After", strconv.FormatInt(int64(ipRes.ResetAfter.Seconds()), 10))
+						utils.JSON(w, http.StatusTooManyRequests, map[string]any{
+							"error":               "campus gateway traffic ceiling exceeded; please retry shortly",
+							"retry_after_seconds": int(ipRes.ResetAfter.Seconds()),
+						})
+						return
 					}
 				}
 			}

@@ -44,33 +44,47 @@ func NewApplication(ctx context.Context) (*Application, error) {
 
 	appLogger := logger.NewLogger(cfg.IsProduction())
 
-	dbPool, err := database.NewPool(ctx, cfg.DatabaseURL)
+	dbPool, err := database.NewPoolWithOptions(ctx, cfg.DatabaseURL, database.PoolOptions{
+		MaxConns: cfg.PGMaxConns,
+		MinConns: cfg.PGMinConns,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("connect db pool: %w", err)
 	}
 
-	redisClient, err := database.NewRedisClient(ctx, cfg.RedisURL)
+	redisClient, err := database.NewRedisClientWithOptions(ctx, cfg.RedisURL, database.RedisPoolOptions{
+		PoolSize:     cfg.RedisPoolSize,
+		MinIdleConns: cfg.RedisMinIdleConns,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("connect redis client: %w", err)
 	}
 
 	limiter := ratelimit.NewLimiter(redisClient)
 
-	templateEngine, err := mailer.NewTemplateEngine()
-	if err != nil {
-		return nil, fmt.Errorf("init mailer template engine: %w", err)
-	}
+	var (
+		mailClient *mailer.Mailer
+		mailQueue  *mailer.Queue
+	)
+	if cfg.MailEnabled {
+		templateEngine, err := mailer.NewTemplateEngine()
+		if err != nil {
+			return nil, fmt.Errorf("init mailer template engine: %w", err)
+		}
 
-	mailClient, err := mailer.NewMailer(cfg, templateEngine)
-	if err != nil {
-		return nil, fmt.Errorf("init mailer: %w", err)
-	}
+		mailClient, err = mailer.NewMailer(cfg, templateEngine)
+		if err != nil {
+			return nil, fmt.Errorf("init mailer: %w", err)
+		}
 
-	mailQueue, err := mailer.NewQueue(cfg.RabbitMQURL, mailClient)
-	if err != nil {
-		appLogger.Warn("RabbitMQ mail queue connection failed; mail queue disabled", slog.Any("error", err))
+		mailQueue, err = mailer.NewQueue(cfg.RabbitMQURL, mailClient)
+		if err != nil {
+			appLogger.Warn("RabbitMQ mail queue connection failed; mail queue disabled", slog.Any("error", err))
+		} else {
+			mailQueue.StartConsumers(ctx, cfg.MailWorkers)
+		}
 	} else {
-		mailQueue.StartConsumers(ctx, cfg.MailWorkers)
+		appLogger.Info("mailer disabled: MAIL_ENABLED=false")
 	}
 
 	cookieManager := utils.NewCookieManager(
@@ -114,7 +128,7 @@ func NewApplication(ctx context.Context) (*Application, error) {
 		ClientID:     cfg.KaelClientID,
 		ClientSecret: cfg.KaelClientSecret,
 		RedirectURI:  cfg.GetKaelRedirectURI(),
-	}, nil)
+	}, nil).WithLogger(appLogger)
 
 	verifyAccessToken := func(_ context.Context, token string) (string, error) {
 		claims, err := utils.ValidateAccessToken(token, cfg.JWTAccessSecret)

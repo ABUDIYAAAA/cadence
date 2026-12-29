@@ -11,7 +11,7 @@ import (
 )
 
 func TestHealthHandler_DegradedWhenDependenciesUnavailable(t *testing.T) {
-	cfg := &config.Config{Env: "test"}
+	cfg := &config.Config{Env: "test", MailEnabled: true}
 
 	t.Run("returns degraded status without crashing when all dependencies are nil", func(t *testing.T) {
 		handler := bootstrap.HealthHandler(cfg, nil, nil, nil)

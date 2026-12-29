@@ -56,7 +56,7 @@ func TestAuthMiddleware(t *testing.T) {
 
 	t.Run("valid signed cookie passes", func(t *testing.T) {
 		seed := httptest.NewRecorder()
-		cm.SetSignedCookie(seed, accessTokenCookieName, validToken, time.Hour)
+		cm.SetSignedCookie(seed, utils.AccessTokenCookieName, validToken, time.Hour)
 		req := httptest.NewRequest(http.MethodGet, "/api/v3/auth/me", nil)
 		for _, c := range seed.Result().Cookies() {
 			req.AddCookie(c)

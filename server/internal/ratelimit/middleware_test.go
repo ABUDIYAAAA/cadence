@@ -99,13 +99,20 @@ func TestRateLimitMiddleware_CampusNATAndBuckets(t *testing.T) {
 	rdb := newTestRedis(t)
 	limiter := NewLimiter(rdb)
 
+	testSecret := "test-jwt-access-secret-32-bytes-minimum"
 	cfg := &config.Config{
 		FrontendURL:        "http://localhost:3000",
-		JWTAccessSecret:    "test-jwt-access-secret-32-bytes-minimum",
 		MetricsScrapeToken: "test-metrics-scrape-token",
 		CampusIPRateLimit:  600,
 	}
 	cookieManager := utils.NewCookieManager("test-cookie-secret-32-bytes-minimum", "", false, "lax")
+	verifyTestToken := func(_ context.Context, tok string) (string, error) {
+		claims, err := utils.ValidateAccessToken(tok, testSecret)
+		if err != nil {
+			return "", err
+		}
+		return claims.UserID, nil
+	}
 
 	r := chi.NewRouter()
 	r.Use(metrics.Middleware())
@@ -118,9 +125,9 @@ func TestRateLimitMiddleware_CampusNATAndBuckets(t *testing.T) {
 		MaxAge:           300,
 	}))
 	r.Use(DeviceIDMiddleware(cookieManager))
-	r.Use(RateLimitMiddleware(limiter, cfg, cookieManager))
+	r.Use(RateLimitMiddleware(limiter, cfg, cookieManager, verifyTestToken))
 
-	r.Get("/health", func(w http.ResponseWriter, r *http.Request) {
+	r.Get("/api/v3/health", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
 	r.With(metrics.AuthMiddleware(cfg.MetricsScrapeToken)).Get("/metrics", func(w http.ResponseWriter, r *http.Request) {
@@ -180,7 +187,7 @@ func TestRateLimitMiddleware_CampusNATAndBuckets(t *testing.T) {
 	})
 
 	t.Run("authenticated users with verified JWT succeed even when campus IP ceiling is saturated", func(t *testing.T) {
-		validToken, err := utils.GenerateAccessToken("user-verified-1", "u1@test.com", "user", 1, cfg.JWTAccessSecret, 15*time.Minute)
+		validToken, err := utils.GenerateAccessToken("user-verified-1", "u1@test.com", "user", 1, testSecret, 15*time.Minute)
 		if err != nil {
 			t.Fatalf("generate valid token: %v", err)
 		}
@@ -206,7 +213,7 @@ func TestRateLimitMiddleware_CampusNATAndBuckets(t *testing.T) {
 		if err := rdb.Set(ctx, "blocked:user:"+blockedUserID, "1", time.Minute).Err(); err != nil {
 			t.Fatalf("set blocklist key: %v", err)
 		}
-		validToken, err := utils.GenerateAccessToken(blockedUserID, "blocked@test.com", "user", 1, cfg.JWTAccessSecret, 15*time.Minute)
+		validToken, err := utils.GenerateAccessToken(blockedUserID, "blocked@test.com", "user", 1, testSecret, 15*time.Minute)
 		if err != nil {
 			t.Fatalf("generate token: %v", err)
 		}
@@ -333,7 +340,7 @@ func TestRateLimitMiddleware_CampusNATAndBuckets(t *testing.T) {
 	})
 
 	t.Run("Bearer-only authenticated client without cookies is tracked in per-user bucket and throttled at DefaultUserLimit", func(t *testing.T) {
-		bearerToken, err := utils.GenerateAccessToken("user-bearer-only", "bearer@test.com", "user", 1, cfg.JWTAccessSecret, 15*time.Minute)
+		bearerToken, err := utils.GenerateAccessToken("user-bearer-only", "bearer@test.com", "user", 1, testSecret, 15*time.Minute)
 		if err != nil {
 			t.Fatalf("generate bearer token: %v", err)
 		}
@@ -365,7 +372,6 @@ func TestGlobalRateLimitHeaderAndConfig(t *testing.T) {
 	limiter := NewLimiter(rdb)
 
 	cfg := &config.Config{
-		JWTAccessSecret:   "test-access-secret-32-bytes-long!",
 		GlobalRateLimit:   500,
 		UnauthRateLimit:   1000,
 		CampusIPRateLimit: 2500,
@@ -374,7 +380,7 @@ func TestGlobalRateLimitHeaderAndConfig(t *testing.T) {
 
 	r := chi.NewRouter()
 	r.Use(DeviceIDMiddleware(cookieManager))
-	r.Use(RateLimitMiddleware(limiter, cfg, cookieManager))
+	r.Use(RateLimitMiddleware(limiter, cfg, cookieManager, nil))
 	r.Get("/ping", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
@@ -413,7 +419,6 @@ func TestRateLimitMiddleware_FirstVisitsShareCampusBucket(t *testing.T) {
 	limiter := NewLimiter(rdb)
 
 	cfg := &config.Config{
-		JWTAccessSecret:   "test-jwt-access-secret-32-bytes-minimum",
 		UnauthRateLimit:   5,
 		CampusIPRateLimit: 40,
 	}
@@ -421,7 +426,7 @@ func TestRateLimitMiddleware_FirstVisitsShareCampusBucket(t *testing.T) {
 
 	r := chi.NewRouter()
 	r.Use(DeviceIDMiddleware(cookieManager))
-	r.Use(RateLimitMiddleware(limiter, cfg, cookieManager))
+	r.Use(RateLimitMiddleware(limiter, cfg, cookieManager, nil))
 	r.Get("/api/v1/auth/me", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
 
 	const peer = "203.0.113.50:40000"

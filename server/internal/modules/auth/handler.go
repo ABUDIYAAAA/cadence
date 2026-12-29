@@ -20,8 +20,6 @@ const (
 	oidcStateCookieName    = "oidc_state"
 	accessTokenCookieName  = "access_token"
 	refreshTokenCookieName = "refresh_token"
-	defaultAccessTTL       = time.Hour
-	defaultRefreshTTL      = 30 * 24 * time.Hour
 )
 
 type Handler struct {
@@ -94,7 +92,7 @@ func (h *Handler) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, authURL, http.StatusTemporaryRedirect)
 }
 
-// HandleCallback validates Kael's redirect, exchanges the code, sets signed cookies, and returns/redirects.
+// HandleCallback verifies identity via Kael, sets Cadence-owned access & refresh cookies, and returns/redirects.
 func (h *Handler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	redirectPath := "/"
 	var cookiePayload oidcStateCookiePayload
@@ -131,7 +129,7 @@ func (h *Handler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, tokens, err := h.service.HandleCallback(r.Context(), codeParam, cookiePayload.Verifier, cookiePayload.Nonce)
+	user, pair, err := h.service.HandleCallback(r.Context(), codeParam, cookiePayload.Verifier, cookiePayload.Nonce)
 	if err != nil {
 		status := http.StatusInternalServerError
 		errCode := "auth_failed"
@@ -157,7 +155,7 @@ func (h *Handler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.setTokenCookies(w, tokens)
+	h.setTokenCookies(w, pair)
 
 	resp := AuthResponse{
 		User: UserResponse{
@@ -171,7 +169,7 @@ func (h *Handler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	h.respondOrRedirect(w, r, redirectPath, true, "", http.StatusOK, "", &resp)
 }
 
-// HandleRefresh rotates the Kael refresh token cookie and updates both token cookies.
+// HandleRefresh rotates the Cadence-owned refresh token cookie and issues fresh token cookies.
 func (h *Handler) HandleRefresh(w http.ResponseWriter, r *http.Request) {
 	refreshToken, err := h.cookieManager.GetSignedCookie(r, refreshTokenCookieName)
 	if err != nil || refreshToken == "" {
@@ -179,33 +177,22 @@ func (h *Handler) HandleRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tokens, err := h.service.Refresh(r.Context(), refreshToken)
+	pair, err := h.service.Refresh(r.Context(), refreshToken)
 	if err != nil {
-		var kaelErr *KaelError
-		if errors.As(err, &kaelErr) {
-			switch kaelErr.StatusCode {
-			case http.StatusTooManyRequests:
-				if kaelErr.RetryAfter != "" {
-					w.Header().Set("Retry-After", kaelErr.RetryAfter)
-				}
-				utils.ErrorJSON(w, http.StatusTooManyRequests, "rate limited; please retry")
-				return
-			case http.StatusServiceUnavailable:
-				utils.ErrorJSON(w, http.StatusServiceUnavailable, "authentication service temporarily unavailable")
-				return
-			}
-		}
 		h.clearAuthCookies(w)
 		utils.ErrorJSON(w, http.StatusUnauthorized, "invalid or expired refresh token")
 		return
 	}
 
-	h.setTokenCookies(w, tokens)
+	h.setTokenCookies(w, pair)
 	utils.JSON(w, http.StatusOK, MessageResponse{Message: "session refreshed"})
 }
 
-// HandleLogout clears our auth cookies without calling Kael OIDC revoke.
+// HandleLogout revokes our local refresh token (if present) and clears our cookies (no Kael OIDC revoke).
 func (h *Handler) HandleLogout(w http.ResponseWriter, r *http.Request) {
+	if refreshToken, err := h.cookieManager.GetSignedCookie(r, refreshTokenCookieName); err == nil && refreshToken != "" {
+		_ = h.service.Logout(r.Context(), refreshToken)
+	}
 	h.clearAuthCookies(w)
 	utils.JSON(w, http.StatusOK, MessageResponse{Message: "logged out"})
 }
@@ -236,15 +223,17 @@ func (h *Handler) HandleMe(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (h *Handler) setTokenCookies(w http.ResponseWriter, tokens *KaelTokens) {
-	accessTTL := defaultAccessTTL
-	if tokens.ExpiresIn > 0 {
-		accessTTL = time.Duration(tokens.ExpiresIn) * time.Second
+func (h *Handler) setTokenCookies(w http.ResponseWriter, pair *TokenPair) {
+	accessTTL := h.cfg.AccessCookieExpiry
+	if accessTTL <= 0 {
+		accessTTL = h.cfg.JWTAccessExpiry
 	}
-	h.cookieManager.SetSignedCookie(w, accessTokenCookieName, tokens.AccessToken, accessTTL)
-	if tokens.RefreshToken != "" {
-		h.cookieManager.SetSignedCookie(w, refreshTokenCookieName, tokens.RefreshToken, defaultRefreshTTL)
+	refreshTTL := h.cfg.RefreshCookieExpiry
+	if refreshTTL <= 0 {
+		refreshTTL = h.cfg.JWTRefreshExpiry
 	}
+	h.cookieManager.SetSignedCookie(w, accessTokenCookieName, pair.AccessToken, accessTTL)
+	h.cookieManager.SetSignedCookie(w, refreshTokenCookieName, pair.RefreshToken, refreshTTL)
 }
 
 func (h *Handler) clearAuthCookies(w http.ResponseWriter) {
@@ -272,10 +261,7 @@ func (h *Handler) respondOrRedirect(
 		return
 	}
 
-	target := h.cfg.FrontendOAuthRedirectURL
-	if target == "" {
-		target = h.cfg.FrontendURL
-	}
+	target := h.cfg.GetFrontendOAuthRedirectURL()
 	u, err := url.Parse(target)
 	if err != nil {
 		if success && payload != nil {

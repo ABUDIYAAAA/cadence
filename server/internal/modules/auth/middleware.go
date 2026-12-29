@@ -5,16 +5,17 @@ import (
 	"net/http"
 	"strings"
 
+	"devclubxnst.com/cadence/internal/config"
 	"devclubxnst.com/cadence/pkg/utils"
 )
 
 type contextKey string
 
-const userClaimsKey contextKey = "kael_access_claims"
+const userClaimsKey contextKey = "user_claims"
 
-// AuthMiddleware verifies the Kael access token (typ="at+jwt") from the signed cookie
-// or Authorization Bearer header via Kael's JWKS.
-func AuthMiddleware(kael *KaelClient, cookieManager *utils.CookieManager) func(http.Handler) http.Handler {
+// AuthMiddleware verifies Cadence's own HS256 access token from the signed cookie
+// or Authorization Bearer header.
+func AuthMiddleware(cfg *config.Config, cookieManager *utils.CookieManager) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			tokenString, err := cookieManager.GetSignedCookie(r, accessTokenCookieName)
@@ -30,7 +31,7 @@ func AuthMiddleware(kael *KaelClient, cookieManager *utils.CookieManager) func(h
 				return
 			}
 
-			claims, err := kael.VerifyAccessToken(r.Context(), tokenString)
+			claims, err := utils.ValidateAccessToken(tokenString, cfg.JWTAccessSecret)
 			if err != nil {
 				utils.ErrorJSON(w, http.StatusUnauthorized, "invalid or expired access token")
 				return
@@ -42,22 +43,22 @@ func AuthMiddleware(kael *KaelClient, cookieManager *utils.CookieManager) func(h
 	}
 }
 
-// WithUserClaims stores verified Kael access claims in context.
-func WithUserClaims(ctx context.Context, claims *KaelAccessClaims) context.Context {
+// WithUserClaims stores verified Cadence access claims in context.
+func WithUserClaims(ctx context.Context, claims *utils.AccessTokenClaims) context.Context {
 	return context.WithValue(ctx, userClaimsKey, claims)
 }
 
-// GetUserClaims retrieves verified Kael access claims from context.
-func GetUserClaims(ctx context.Context) (*KaelAccessClaims, bool) {
-	claims, ok := ctx.Value(userClaimsKey).(*KaelAccessClaims)
+// GetUserClaims retrieves verified Cadence access claims from context.
+func GetUserClaims(ctx context.Context) (*utils.AccessTokenClaims, bool) {
+	claims, ok := ctx.Value(userClaimsKey).(*utils.AccessTokenClaims)
 	return claims, ok
 }
 
-// GetUserID returns the authenticated Kael user ID (sub) from context.
+// GetUserID returns the authenticated user ID from context.
 func GetUserID(ctx context.Context) (string, bool) {
 	claims, ok := GetUserClaims(ctx)
-	if !ok || claims == nil || claims.Subject == "" {
+	if !ok || claims == nil || claims.UserID == "" {
 		return "", false
 	}
-	return claims.Subject, true
+	return claims.UserID, true
 }

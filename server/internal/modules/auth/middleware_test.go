@@ -1,55 +1,31 @@
 package auth
 
 import (
-	"crypto/rand"
-	"crypto/rsa"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
+	"devclubxnst.com/cadence/internal/config"
 	"devclubxnst.com/cadence/pkg/utils"
-	"github.com/golang-jwt/jwt/v5"
 )
 
 func TestAuthMiddleware(t *testing.T) {
-	priv, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatalf("generate rsa key: %v", err)
+	cfg := &config.Config{
+		JWTAccessSecret: "test-access-secret-32-bytes-long",
+		JWTAccessExpiry: 15 * time.Minute,
 	}
-	srv := newMockKaelServer(t, "k1", priv)
-	defer srv.Close()
+	cm := utils.NewCookieManager("test-cookie-secret-32-bytes-long", "", false, "lax")
+	mw := AuthMiddleware(cfg, cm)
 
-	kael := NewKaelClient(KaelConfig{
-		Issuer:       srv.URL,
-		ClientID:     "kael_client",
-		ClientSecret: "sec",
-	}, srv.Client())
-	cm := utils.NewCookieManager("test-secret-32-bytes-long-key-12", "", false, "lax")
-	mw := AuthMiddleware(kael, cm)
-
-	now := time.Now()
-	validAccess := signKaelJWT(t, priv, "k1", "at+jwt", KaelAccessClaims{
-		ClientID: "kael_client",
-		Scope:    "openid profile email",
-		RegisteredClaims: jwt.RegisteredClaims{
-			Issuer:    srv.URL,
-			Subject:   "user-123",
-			Audience:  jwt.ClaimStrings{"kael_client"},
-			IssuedAt:  jwt.NewNumericDate(now),
-			ExpiresAt: jwt.NewNumericDate(now.Add(time.Hour)),
-		},
-	})
-	idTokenNotAccess := signKaelJWT(t, priv, "k1", "JWT", KaelAccessClaims{
-		ClientID: "kael_client",
-		RegisteredClaims: jwt.RegisteredClaims{
-			Issuer:    srv.URL,
-			Subject:   "user-123",
-			Audience:  jwt.ClaimStrings{"kael_client"},
-			IssuedAt:  jwt.NewNumericDate(now),
-			ExpiresAt: jwt.NewNumericDate(now.Add(time.Hour)),
-		},
-	})
+	validToken, err := utils.GenerateAccessToken("user-123", "alice@example.com", "", 1, cfg.JWTAccessSecret, time.Hour)
+	if err != nil {
+		t.Fatalf("generate token: %v", err)
+	}
+	wrongSecretToken, err := utils.GenerateAccessToken("user-123", "alice@example.com", "", 1, "different-secret-32-bytes-long!!", time.Hour)
+	if err != nil {
+		t.Fatalf("generate wrong secret token: %v", err)
+	}
 
 	protected := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		uid, ok := GetUserID(r.Context())
@@ -70,7 +46,7 @@ func TestAuthMiddleware(t *testing.T) {
 
 	t.Run("valid bearer access token passes", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/api/v3/auth/me", nil)
-		req.Header.Set("Authorization", "Bearer "+validAccess)
+		req.Header.Set("Authorization", "Bearer "+validToken)
 		rec := httptest.NewRecorder()
 		protected.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
@@ -80,7 +56,7 @@ func TestAuthMiddleware(t *testing.T) {
 
 	t.Run("valid signed cookie passes", func(t *testing.T) {
 		seed := httptest.NewRecorder()
-		cm.SetSignedCookie(seed, accessTokenCookieName, validAccess, time.Hour)
+		cm.SetSignedCookie(seed, accessTokenCookieName, validToken, time.Hour)
 		req := httptest.NewRequest(http.MethodGet, "/api/v3/auth/me", nil)
 		for _, c := range seed.Result().Cookies() {
 			req.AddCookie(c)
@@ -92,9 +68,9 @@ func TestAuthMiddleware(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects JWT typ where at+jwt is required", func(t *testing.T) {
+	t.Run("rejects token signed with wrong secret", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/api/v3/auth/me", nil)
-		req.Header.Set("Authorization", "Bearer "+idTokenNotAccess)
+		req.Header.Set("Authorization", "Bearer "+wrongSecretToken)
 		rec := httptest.NewRecorder()
 		protected.ServeHTTP(rec, req)
 		if rec.Code != http.StatusUnauthorized {

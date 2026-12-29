@@ -29,7 +29,7 @@ type Config struct {
 	SMTPFromName  string `env:"SMTP_FROM_NAME,required"`
 	SMTPSSL       bool   `env:"SMTP_SSL"`
 
-	// JWT Settings
+	// JWT Settings (Cadence-owned access & refresh tokens)
 	JWTAccessSecret  string        `env:"JWT_ACCESS_SECRET,required"`
 	JWTRefreshSecret string        `env:"JWT_REFRESH_SECRET,required"`
 	JWTAccessExpiry  time.Duration `env:"JWT_ACCESS_EXPIRY,required"`

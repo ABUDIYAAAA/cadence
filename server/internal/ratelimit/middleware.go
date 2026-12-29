@@ -65,17 +65,21 @@ func IsDeviceIDVerified(ctx context.Context) bool {
 	return val
 }
 
+// AccessTokenVerifier verifies an access token (Kael RS256 at+jwt) and returns its subject user ID.
+type AccessTokenVerifier func(ctx context.Context, token string) (userID string, err error)
+
 // RateLimitMiddleware enforces identity-based and device-based sliding-window rate limits backed by Redis.
 func RateLimitMiddleware(
 	limiter *Limiter,
 	cfg *config.Config,
 	cookieManager *utils.CookieManager,
+	verifyToken AccessTokenVerifier,
 ) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			// Exempt CORS preflights, health checks, and authenticated Prometheus metrics scrapes.
 			// Note: /metrics remains protected by metrics.AuthMiddleware; unauthenticated /metrics requests are not exempt.
-			if r.Method == http.MethodOptions || r.URL.Path == "/health" {
+			if r.Method == http.MethodOptions || r.URL.Path == "/api/v3/health" {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -115,10 +119,10 @@ func RateLimitMiddleware(
 					tokenStr = strings.TrimPrefix(authHeader, "Bearer ")
 				}
 			}
-			if tokenStr != "" && cfg != nil && cfg.JWTAccessSecret != "" {
-				if claims, valErr := utils.ValidateAccessToken(tokenStr, cfg.JWTAccessSecret); valErr == nil && claims != nil && claims.UserID != "" {
-					if !limiter.IsUserBlocked(ctx, claims.UserID) {
-						key = fmt.Sprintf("ratelimit:user:%s", claims.UserID)
+			if tokenStr != "" && verifyToken != nil {
+				if userID, valErr := verifyToken(ctx, tokenStr); valErr == nil && userID != "" {
+					if !limiter.IsUserBlocked(ctx, userID) {
+						key = fmt.Sprintf("ratelimit:user:%s", userID)
 						limit = globalLimit
 						limiterType = "user"
 					}

@@ -108,20 +108,30 @@ func NewApplication(ctx context.Context) (*Application, error) {
 		MaxAge:           300,
 	}))
 
-	router.Use(ratelimit.DeviceIDMiddleware(cookieManager))
-	router.Use(ratelimit.RateLimitMiddleware(limiter, cfg, cookieManager))
-
-	// Kael-only v3 Auth module (minimal users: id, email, name; cookie-only logout)
+	// Kael OIDC client (identity only; Cadence issues its own JWT access & refresh tokens)
 	kaelClient := auth.NewKaelClient(auth.KaelConfig{
 		Issuer:       cfg.GetKaelIssuer(),
 		ClientID:     cfg.KaelClientID,
 		ClientSecret: cfg.KaelClientSecret,
 		RedirectURI:  cfg.GetKaelRedirectURI(),
 	}, nil)
+
+	verifyAccessToken := func(_ context.Context, token string) (string, error) {
+		claims, err := utils.ValidateAccessToken(token, cfg.JWTAccessSecret)
+		if err != nil {
+			return "", err
+		}
+		return claims.UserID, nil
+	}
+
+	router.Use(ratelimit.DeviceIDMiddleware(cookieManager))
+	router.Use(ratelimit.RateLimitMiddleware(limiter, cfg, cookieManager, verifyAccessToken))
+
+	// v3 Auth module (Kael for identity, Cadence-owned JWT + refresh tokens, minimal users: id, email, name)
 	authRepo := auth.NewRepository(dbPool)
-	authService := auth.NewService(authRepo, kaelClient)
+	authService := auth.NewService(authRepo, kaelClient, cfg)
 	authHandler := auth.NewHandler(authService, cookieManager, cfg)
-	authMiddleware := auth.AuthMiddleware(kaelClient, cookieManager)
+	authMiddleware := auth.AuthMiddleware(cfg, cookieManager)
 
 	// Scheduled PostgreSQL backups to Cloudflare R2 (disabled when BACKUP_DISABLED=true or R2_* unset)
 	backupService, err := backup.New(cfg, appLogger, nil)

@@ -129,7 +129,7 @@ func TestRateLimitMiddleware_CampusNATAndBuckets(t *testing.T) {
 	r.Post("/api/v1/auth/login", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
-	r.Post("/api/v1/auth/refresh", func(w http.ResponseWriter, r *http.Request) {
+	r.Post("/api/v3/auth/refresh", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
 	r.Get("/api/v1/judging/teams/my-status", func(w http.ResponseWriter, r *http.Request) {
@@ -227,7 +227,7 @@ func TestRateLimitMiddleware_CampusNATAndBuckets(t *testing.T) {
 		cookies := cookieRec.Result().Cookies()
 
 		// 1. Succeeds despite saturated campus IP
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/refresh", nil)
+		req := httptest.NewRequest(http.MethodPost, "/api/v3/auth/refresh", nil)
 		req.RemoteAddr = campusIP
 		for _, c := range cookies {
 			req.AddCookie(c)
@@ -235,7 +235,7 @@ func TestRateLimitMiddleware_CampusNATAndBuckets(t *testing.T) {
 		rec := httptest.NewRecorder()
 		r.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
-			t.Fatalf("expected 200 OK on /api/v1/auth/refresh with valid signed cookies, got %d", rec.Code)
+			t.Fatalf("expected 200 OK on /api/v3/auth/refresh with valid signed cookies, got %d", rec.Code)
 		}
 
 		// 2. Rotating the refresh token on every request still hits the stable refresh-session bucket (DefaultDeviceLimit = 60)
@@ -244,7 +244,7 @@ func TestRateLimitMiddleware_CampusNATAndBuckets(t *testing.T) {
 			cookieManager.SetSignedCookie(rotRec, DeviceIDCookieName, "stable-device-session-1", 24*time.Hour)
 			cookieManager.SetSignedCookie(rotRec, "refresh_token", fmt.Sprintf("refresh-token-v%d", i+1), 24*time.Hour)
 
-			rotReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/refresh", nil)
+			rotReq := httptest.NewRequest(http.MethodPost, "/api/v3/auth/refresh", nil)
 			rotReq.RemoteAddr = campusIP
 			for _, c := range rotRec.Result().Cookies() {
 				rotReq.AddCookie(c)
@@ -260,7 +260,7 @@ func TestRateLimitMiddleware_CampusNATAndBuckets(t *testing.T) {
 		overRec := httptest.NewRecorder()
 		cookieManager.SetSignedCookie(overRec, DeviceIDCookieName, "stable-device-session-1", 24*time.Hour)
 		cookieManager.SetSignedCookie(overRec, "refresh_token", "refresh-token-v999", 24*time.Hour)
-		overReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/refresh", nil)
+		overReq := httptest.NewRequest(http.MethodPost, "/api/v3/auth/refresh", nil)
 		overReq.RemoteAddr = campusIP
 		for _, c := range overRec.Result().Cookies() {
 			overReq.AddCookie(c)

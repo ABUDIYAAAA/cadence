@@ -10,21 +10,15 @@ import (
 
 	"devclubxnst.com/cadence/internal/config"
 	"devclubxnst.com/cadence/internal/mailer"
-	"devclubxnst.com/cadence/internal/modules/audit"
-	"devclubxnst.com/cadence/internal/modules/notifications"
 	"devclubxnst.com/cadence/pkg/utils"
 )
 
-// HealthHandler returns an HTTP handler that inspects PostgreSQL, Redis, and RabbitMQ connectivity.
-// If any dependency is unreachable, it marks the status as "degraded" and returns HTTP 200 without
-// crashing, terminating, or closing down the application server.
+// HealthHandler reports PostgreSQL, Redis, and RabbitMQ connectivity.
 func HealthHandler(
 	cfg *config.Config,
 	dbPool *pgxpool.Pool,
 	redisClient *redis.Client,
-	auditQueue *audit.Queue,
 	mailQueue *mailer.Queue,
-	notifQueue *notifications.Queue,
 ) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		pgStatus := "up"
@@ -50,14 +44,8 @@ func HealthHandler(
 		}
 
 		rabbitStatus := "up"
-		auditUp := auditQueue != nil && auditQueue.IsHealthy()
-		mailUp := mailQueue != nil && mailQueue.IsHealthy()
-		notifUp := notifQueue != nil && notifQueue.IsHealthy()
-
-		if !auditUp && !mailUp && !notifUp {
+		if mailQueue == nil || !mailQueue.IsHealthy() {
 			rabbitStatus = "down"
-		} else if !auditUp || !mailUp || !notifUp {
-			rabbitStatus = "degraded"
 		}
 
 		overallStatus := "ok"

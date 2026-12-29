@@ -52,8 +52,7 @@ type Config struct {
 	KaelIssuer                string `env:"KAEL_ISSUER" envDefault:"https://api.kael.devclubxnst.com"`
 	KaelClientID              string `env:"KAEL_CLIENT_ID"`
 	KaelClientSecret          string `env:"KAEL_CLIENT_SECRET"`
-	KaelRedirectURI           string `env:"KAEL_REDIRECT_URI"`
-	KaelPostLogoutRedirectURI string `env:"KAEL_POST_LOGOUT_REDIRECT_URI"`
+	KaelRedirectURI  string `env:"KAEL_REDIRECT_URI"`
 	FrontendOAuthRedirectURL  string `env:"FRONTEND_OAUTH_REDIRECT_URL"`
 
 	// Web Push VAPID Settings
@@ -80,7 +79,8 @@ type Config struct {
 	// they receive their QR by email and are the only ones who exit-scan.
 	InternalEmailDomains []string `env:"INTERNAL_EMAIL_DOMAINS" envSeparator:","`
 
-	// Scheduled Database Backups to Cloudflare R2 (disabled unless R2_BUCKET is set)
+	// Scheduled Database Backups to Cloudflare R2 (disabled unless R2_BUCKET is set and BACKUP_DISABLED is false)
+	BackupDisabled    bool          `env:"BACKUP_DISABLED" envDefault:"false"`
 	R2AccountID       string        `env:"R2_ACCOUNT_ID"`
 	R2AccessKeyID     string        `env:"R2_ACCESS_KEY_ID"`
 	R2SecretAccessKey string        `env:"R2_SECRET_ACCESS_KEY"`
@@ -95,8 +95,11 @@ func (c *Config) IsProduction() bool {
 	return c.Env == "production"
 }
 
-// BackupEnabled reports whether R2 credentials are present for scheduled backups.
+// BackupEnabled reports whether R2 backups are enabled and credentials are present.
 func (c *Config) BackupEnabled() bool {
+	if c.BackupDisabled {
+		return false
+	}
 	return c.R2Bucket != "" && c.R2AccessKeyID != "" && c.R2SecretAccessKey != "" &&
 		(c.R2Endpoint != "" || c.R2AccountID != "")
 }
@@ -123,7 +126,7 @@ func (c *Config) GetKaelRedirectURI() string {
 	if c.KaelRedirectURI != "" {
 		return c.KaelRedirectURI
 	}
-	return fmt.Sprintf("http://localhost:%s/api/v2/auth/callback", c.Port)
+	return fmt.Sprintf("http://localhost:%s/api/v3/auth/callback", c.Port)
 }
 
 // GetFrontendOAuthRedirectURL returns the frontend URL where the user is sent after OAuth completes.

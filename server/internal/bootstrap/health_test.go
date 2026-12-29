@@ -14,9 +14,9 @@ func TestHealthHandler_DegradedWhenDependenciesUnavailable(t *testing.T) {
 	cfg := &config.Config{Env: "test"}
 
 	t.Run("returns degraded status without crashing when all dependencies are nil", func(t *testing.T) {
-		handler := bootstrap.HealthHandler(cfg, nil, nil, nil, nil, nil)
+		handler := bootstrap.HealthHandler(cfg, nil, nil, nil)
 
-		req := httptest.NewRequest(http.MethodGet, "/health", nil)
+		req := httptest.NewRequest(http.MethodGet, "/api/v3/health", nil)
 		rec := httptest.NewRecorder()
 
 		// Execute handler - MUST NOT PANIC or crash

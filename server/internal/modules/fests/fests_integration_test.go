@@ -200,10 +200,10 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 			}
 			byName[g.Name] = g
 		}
-		if g, ok := byName[SystemGroupOwner]; !ok || !g.IsOrganiser || len(g.Permissions) < 6 {
+		if g, ok := byName[SystemGroupOwner]; !ok || !g.IsOrganiser || len(g.Permissions) != 13 {
 			t.Fatalf("unexpected owner group: %+v", g)
 		}
-		if g, ok := byName[SystemGroupOrganiser]; !ok || !g.IsOrganiser || len(g.Permissions) != 2 {
+		if g, ok := byName[SystemGroupOrganiser]; !ok || !g.IsOrganiser || len(g.Permissions) != 6 {
 			t.Fatalf("unexpected organiser group: %+v", g)
 		}
 		if g, ok := byName[SystemGroupVolunteer]; !ok || !g.IsOrganiser || len(g.Permissions) != 1 || g.Permissions[0] != PermFestRead {
@@ -706,7 +706,7 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 		var rf FestResponse
 		_ = json.Unmarshal(cfRec.Body.Bytes(), &rf)
 
-		// GET /permissions lists all seeded permission keys.
+		// GET /permissions lists all seeded permissions grouped by category.
 		pReq := httptest.NewRequest(http.MethodGet, "/api/v3/fests/"+rf.Slug+"/permissions", nil)
 		authOwner(pReq)
 		pRec := httptest.NewRecorder()
@@ -716,8 +716,18 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 		}
 		var pResp PermissionsResponse
 		_ = json.Unmarshal(pRec.Body.Bytes(), &pResp)
-		if len(pResp.Permissions) < 6 {
-			t.Fatalf("expected >=6 permissions, got %d", len(pResp.Permissions))
+		if len(pResp.Categories) != 4 {
+			t.Fatalf("expected 4 permission categories (fest, members, roles, audit), got %d (%+v)", len(pResp.Categories), pResp.Categories)
+		}
+		totalPerms := 0
+		for _, cat := range pResp.Categories {
+			if len(cat.Permissions) == 0 {
+				t.Fatalf("expected non-empty permissions in category %q", cat.Key)
+			}
+			totalPerms += len(cat.Permissions)
+		}
+		if totalPerms != 13 {
+			t.Fatalf("expected 13 total granular permissions, got %d", totalPerms)
 		}
 
 		// GET /roles returns all 4 default system roles.
@@ -865,7 +875,8 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 			t.Fatalf("expected preserved permissions on name-only patch, got %+v", updatedRole)
 		}
 
-		// Assign custom role to a new user and verify they inherit fest.update.
+		// Assign custom role to a new user and verify granular enforcement:
+		// has fest.read + fest.update -> can PATCH fest (200), CANNOT list or add members (403).
 		_, authFin := seedUser("fin@example.com", "Finance Member")
 		addFin := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+rf.Slug+"/members",
 			bytes.NewReader([]byte(`{"email":"fin@example.com","role_ids":["`+customRole.ID+`"]}`)))
@@ -882,6 +893,13 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 		r.ServeHTTP(finPatchRec, finPatch)
 		if finPatchRec.Code != http.StatusOK {
 			t.Fatalf("expected finance member with custom fest.update to PATCH fest, got %d body=%s", finPatchRec.Code, finPatchRec.Body.String())
+		}
+		finListMembers := httptest.NewRequest(http.MethodGet, "/api/v3/fests/"+rf.Slug+"/members", nil)
+		authFin(finListMembers)
+		finListMembersRec := httptest.NewRecorder()
+		r.ServeHTTP(finListMembersRec, finListMembers)
+		if finListMembersRec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for member without fest.members.read, got %d", finListMembersRec.Code)
 		}
 
 		// PATCH custom role with explicit "permissions": [] clears permissions.
@@ -925,6 +943,150 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 			WHERE event_type IN ('fest.role_created', 'fest.role_updated', 'fest.role_deleted')
 		`).Scan(&roleAuditCount); err != nil || roleAuditCount < 3 {
 			t.Fatalf("expected >=3 role audit rows, got %d err=%v", roleAuditCount, err)
+		}
+	})
+
+	// 9. Fest-scoped audit logs end-to-end (outbox -> RabbitMQ -> audit worker -> GET /audit-logs + RBAC).
+	t.Run("fest-scoped audit logs respect isolation, filtering, pagination, and fest.audit.read permission", func(t *testing.T) {
+		createFest := func(name string) FestResponse {
+			req := httptest.NewRequest(http.MethodPost, "/api/v3/fests", bytes.NewReader([]byte(`{"name":"`+name+`"}`)))
+			authOwner(req)
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+			if rec.Code != http.StatusCreated {
+				t.Fatalf("create %s status=%d body=%s", name, rec.Code, rec.Body.String())
+			}
+			var fr FestResponse
+			_ = json.Unmarshal(rec.Body.Bytes(), &fr)
+			return fr
+		}
+
+		festA := createFest("Audit Fest Alpha")
+		festB := createFest("Audit Fest Beta")
+
+		// Add an organiser (no fest.audit.read) and a custom Auditor role (has fest.audit.read) to festA.
+		_, authOrg := seedUser("audit-org@example.com", "Audit Org")
+		_, authAuditor := seedUser("auditor@example.com", "Fest Auditor")
+
+		addOrg := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+festA.Slug+"/members",
+			bytes.NewReader([]byte(`{"email":"audit-org@example.com"}`)))
+		authOwner(addOrg)
+		addOrgRec := httptest.NewRecorder()
+		r.ServeHTTP(addOrgRec, addOrg)
+		if addOrgRec.Code != http.StatusCreated {
+			t.Fatalf("add org status=%d body=%s", addOrgRec.Code, addOrgRec.Body.String())
+		}
+
+		createAudRole := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+festA.Slug+"/roles",
+			bytes.NewReader([]byte(`{"name":"Auditor","is_organiser":true,"permissions":["fest.audit.read"]}`)))
+		authOwner(createAudRole)
+		createAudRoleRec := httptest.NewRecorder()
+		r.ServeHTTP(createAudRoleRec, createAudRole)
+		if createAudRoleRec.Code != http.StatusCreated {
+			t.Fatalf("create auditor role status=%d body=%s", createAudRoleRec.Code, createAudRoleRec.Body.String())
+		}
+		var audRole GroupResponse
+		_ = json.Unmarshal(createAudRoleRec.Body.Bytes(), &audRole)
+
+		addAud := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+festA.Slug+"/members",
+			bytes.NewReader([]byte(`{"email":"auditor@example.com","role_ids":["`+audRole.ID+`"]}`)))
+		authOwner(addAud)
+		addAudRec := httptest.NewRecorder()
+		r.ServeHTTP(addAudRec, addAud)
+		if addAudRec.Code != http.StatusCreated {
+			t.Fatalf("add auditor status=%d body=%s", addAudRec.Code, addAudRec.Body.String())
+		}
+
+		// Relay pending audit outbox rows through real RabbitMQ into the real audit worker -> audit_logs table.
+		auditBroker, err := amqpqueue.NewAMQPBroker(amqpqueue.Config{
+			URL:            env.rabbitURL,
+			QueueName:      auditMod.QueueName,
+			DLQName:        auditMod.DLQName,
+			ConsumerPrefix: "audit-fest-e2e",
+			Prefetch:       20,
+			MaxRetries:     2,
+			PublishTimeout: 5 * time.Second,
+			Logger:         quietLogger,
+		})
+		if err != nil {
+			t.Fatalf("init audit broker: %v", err)
+		}
+		defer func() { _ = auditBroker.Close() }()
+
+		relay := outbox.NewRelay(env.pgPool, map[string]amqpqueue.Broker{auditMod.QueueName: auditBroker}, outbox.RelayConfig{
+			BatchSize: 100,
+			Logger:    quietLogger,
+		})
+		for {
+			n, err := relay.ProcessBatch(ctx)
+			if err != nil {
+				t.Fatalf("relay audit batch: %v", err)
+			}
+			if n == 0 {
+				break
+			}
+		}
+
+		wCtx, wCancel := context.WithCancel(ctx)
+		defer wCancel()
+		auditRepo := auditMod.NewRepository(env.pgPool)
+		go func() {
+			_ = worker.Run(wCtx, []worker.Worker{auditMod.NewWorker(auditBroker, auditRepo, 2, quietLogger)})
+		}()
+
+		// Wait until festA has >= 4 persisted audit rows (fest.create, 2x member_added, role_created).
+		deadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(deadline) {
+			var cnt int
+			if err := env.pgPool.QueryRow(ctx, `SELECT COUNT(*) FROM audit_logs WHERE fest_id = $1`, festA.ID).Scan(&cnt); err == nil && cnt >= 4 {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+
+		// Organiser (no fest.audit.read) gets 403.
+		orgAuditReq := httptest.NewRequest(http.MethodGet, "/api/v3/fests/"+festA.Slug+"/audit-logs", nil)
+		authOrg(orgAuditReq)
+		orgAuditRec := httptest.NewRecorder()
+		r.ServeHTTP(orgAuditRec, orgAuditReq)
+		if orgAuditRec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for organiser without fest.audit.read, got %d", orgAuditRec.Code)
+		}
+
+		// Custom Auditor role (has fest.audit.read) gets 200 and ONLY festA logs (no festB leakage).
+		audReq := httptest.NewRequest(http.MethodGet, "/api/v3/fests/"+festA.Slug+"/audit-logs?limit=10&offset=0", nil)
+		authAuditor(audReq)
+		audRec := httptest.NewRecorder()
+		r.ServeHTTP(audRec, audReq)
+		if audRec.Code != http.StatusOK {
+			t.Fatalf("auditor GET audit-logs status=%d body=%s", audRec.Code, audRec.Body.String())
+		}
+		var audResp AuditLogsResponse
+		_ = json.Unmarshal(audRec.Body.Bytes(), &audResp)
+		if audResp.Total < 4 || len(audResp.Logs) < 4 {
+			t.Fatalf("expected >=4 audit logs for festA, got total=%d len=%d", audResp.Total, len(audResp.Logs))
+		}
+		for _, logRow := range audResp.Logs {
+			if logRow.FestID != festA.ID {
+				t.Fatalf("audit log isolation violated: got fest_id=%s, want %s", logRow.FestID, festA.ID)
+			}
+			if logRow.FestID == festB.ID {
+				t.Fatalf("festB log leaked into festA audit logs")
+			}
+		}
+
+		// Action filter + pagination: ?action=fest.create&limit=1 returns exactly 1 row.
+		fltReq := httptest.NewRequest(http.MethodGet, "/api/v3/fests/"+festA.Slug+"/audit-logs?action=fest.create&limit=1&offset=0", nil)
+		authOwner(fltReq)
+		fltRec := httptest.NewRecorder()
+		r.ServeHTTP(fltRec, fltReq)
+		if fltRec.Code != http.StatusOK {
+			t.Fatalf("filtered audit-logs status=%d body=%s", fltRec.Code, fltRec.Body.String())
+		}
+		var fltResp AuditLogsResponse
+		_ = json.Unmarshal(fltRec.Body.Bytes(), &fltResp)
+		if fltResp.Total != 1 || len(fltResp.Logs) != 1 || fltResp.Logs[0].Action != "fest.create" {
+			t.Fatalf("unexpected filtered audit logs: %+v", fltResp)
 		}
 	})
 }

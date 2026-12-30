@@ -85,6 +85,7 @@ type Actor struct {
 // Event is the canonical strongly-typed audit log envelope persisted via the outbox into audit_logs.
 type Event struct {
 	ID          string          `json:"id"`
+	FestID      *string         `json:"fest_id,omitempty"`
 	Actor       Actor           `json:"actor"`
 	Action      Action          `json:"action"`
 	TargetType  TargetType      `json:"target_type"`
@@ -216,6 +217,17 @@ func (e *Event) Normalize(ctx context.Context) error {
 
 	if len(e.Metadata) > 0 && !json.Valid(e.Metadata) {
 		return errors.New("audit: metadata is not valid JSON")
+	}
+	if e.FestID == nil && len(e.Metadata) > 0 {
+		var meta struct {
+			FestID string `json:"fest_id"`
+		}
+		if err := json.Unmarshal(e.Metadata, &meta); err == nil {
+			if _, err := uuid.Parse(meta.FestID); err == nil {
+				fid := meta.FestID
+				e.FestID = &fid
+			}
+		}
 	}
 	return nil
 }

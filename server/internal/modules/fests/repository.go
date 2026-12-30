@@ -103,14 +103,20 @@ func (r *Repository) CreateFest(
 		return nil, fmt.Errorf("grant owner group permissions: %w", err)
 	}
 
-	// 2. Default Organiser group (organiser flag + fest.read + fest.members.manage)
+	// 2. Default Organiser group (organiser flag + fest.read + full member management + roles.read)
 	var organiserGroupID string
 	if err := tx.QueryRow(ctx, insertGroupQ, f.ID, SystemGroupOrganiser).Scan(&organiserGroupID); err != nil {
 		return nil, fmt.Errorf("create organiser group: %w", err)
 	}
 	const grantOrganiserPermsQ = `
 		INSERT INTO fest_group_permissions (group_id, permission_key)
-		VALUES ($1, 'fest.read'), ($1, 'fest.members.manage')
+		VALUES
+			($1, 'fest.read'),
+			($1, 'fest.members.read'),
+			($1, 'fest.members.add'),
+			($1, 'fest.members.update'),
+			($1, 'fest.members.remove'),
+			($1, 'fest.roles.read')
 	`
 	if _, err := tx.Exec(ctx, grantOrganiserPermsQ, organiserGroupID); err != nil {
 		return nil, fmt.Errorf("grant organiser group permissions: %w", err)
@@ -549,9 +555,13 @@ func (r *Repository) ListGroups(ctx context.Context, festID string) ([]Permissio
 	return out, nil
 }
 
-// ListPermissions returns all available permission definitions in the system.
+// ListPermissions returns all available permission definitions ordered by category and sort_order.
 func (r *Repository) ListPermissions(ctx context.Context) ([]Permission, error) {
-	rows, err := r.db.Query(ctx, `SELECT key, description FROM permissions ORDER BY key ASC`)
+	rows, err := r.db.Query(ctx, `
+		SELECT key, description, category, category_label, sort_order
+		FROM permissions
+		ORDER BY sort_order ASC, key ASC
+	`)
 	if err != nil {
 		return nil, fmt.Errorf("list permissions: %w", err)
 	}
@@ -560,7 +570,7 @@ func (r *Repository) ListPermissions(ctx context.Context) ([]Permission, error) 
 	out := make([]Permission, 0)
 	for rows.Next() {
 		var p Permission
-		if err := rows.Scan(&p.Key, &p.Description); err != nil {
+		if err := rows.Scan(&p.Key, &p.Description, &p.Category, &p.CategoryLabel, &p.SortOrder); err != nil {
 			return nil, fmt.Errorf("scan permission: %w", err)
 		}
 		out = append(out, p)
@@ -840,6 +850,91 @@ func validatePermissionsTx(ctx context.Context, tx pgx.Tx, perms []string) ([]st
 	}
 	sort.Strings(valid)
 	return valid, nil
+}
+
+// ListAuditLogs returns paginated, filtered audit log entries scoped strictly to festID.
+func (r *Repository) ListAuditLogs(ctx context.Context, festID string, filter AuditLogFilter) ([]AuditLogEntry, int64, error) {
+	where := []string{"fest_id = $1"}
+	args := []any{festID}
+	argIdx := 2
+
+	if filter.Action != "" {
+		where = append(where, fmt.Sprintf("action = $%d", argIdx))
+		args = append(args, filter.Action)
+		argIdx++
+	}
+	if filter.ActorID != "" {
+		where = append(where, fmt.Sprintf("actor_id = $%d", argIdx))
+		args = append(args, filter.ActorID)
+		argIdx++
+	}
+	if filter.TargetType != "" {
+		where = append(where, fmt.Sprintf("target_type = $%d", argIdx))
+		args = append(args, filter.TargetType)
+		argIdx++
+	}
+	if filter.From != nil {
+		where = append(where, fmt.Sprintf("created_at >= $%d", argIdx))
+		args = append(args, *filter.From)
+		argIdx++
+	}
+	if filter.To != nil {
+		where = append(where, fmt.Sprintf("created_at <= $%d", argIdx))
+		args = append(args, *filter.To)
+		argIdx++
+	}
+
+	whereSQL := strings.Join(where, " AND ")
+
+	var total int64
+	countSQL := `SELECT COUNT(*) FROM audit_logs WHERE ` + whereSQL
+	if err := r.db.QueryRow(ctx, countSQL, args...).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("count fest audit logs: %w", err)
+	}
+
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	offset := filter.Offset
+	if offset < 0 {
+		offset = 0
+	}
+
+	listSQL := fmt.Sprintf(`
+		SELECT id, fest_id, actor_id, actor_email, action, target_type, target_id,
+		       description, metadata, device_id, user_agent, ip_address, created_at
+		FROM audit_logs
+		WHERE %s
+		ORDER BY created_at DESC
+		LIMIT $%d OFFSET $%d
+	`, whereSQL, argIdx, argIdx+1)
+	args = append(args, limit, offset)
+
+	rows, err := r.db.Query(ctx, listSQL, args...)
+	if err != nil {
+		return nil, 0, fmt.Errorf("list fest audit logs: %w", err)
+	}
+	defer rows.Close()
+
+	entries := make([]AuditLogEntry, 0)
+	for rows.Next() {
+		var e AuditLogEntry
+		if err := rows.Scan(
+			&e.ID, &e.FestID, &e.ActorID, &e.ActorEmail, &e.Action, &e.TargetType, &e.TargetID,
+			&e.Description, &e.Metadata, &e.DeviceID, &e.UserAgent, &e.IPAddress, &e.CreatedAt,
+		); err != nil {
+			return nil, 0, fmt.Errorf("scan fest audit log: %w", err)
+		}
+		entries = append(entries, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, fmt.Errorf("iterate fest audit logs: %w", err)
+	}
+	return entries, total, nil
 }
 
 // ListMembers returns all members (including lazy pending invites) and their assigned groups.

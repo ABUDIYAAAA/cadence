@@ -26,6 +26,7 @@ func RegisterRoutes(r chi.Router, h *Handler, authMiddleware func(http.Handler) 
 			r.Post("/roles", h.HandleCreateRole)
 			r.Patch("/roles/{roleId}", h.HandleUpdateRole)
 			r.Delete("/roles/{roleId}", h.HandleDeleteRole)
+			r.Get("/audit-logs", h.HandleListAuditLogs)
 
 			r.Get("/groups", h.HandleListGroups)
 			r.Get("/members", h.HandleListMembers)

@@ -437,7 +437,7 @@ export function WorkspaceSidebar() {
             EASE_DRAWER,
             chipMenuOpen
               ? "w-60 shadow-[var(--shadow-container)]"
-              : "w-[68px] hover:w-60 hover:shadow-[var(--shadow-container)] focus-within:w-60 focus-within:shadow-[var(--shadow-container)]"
+              : "w-[68px] hover:w-60 hover:shadow-[var(--shadow-container)] has-[:focus-visible]:w-60 has-[:focus-visible]:shadow-[var(--shadow-container)]"
           )}
         >
           <div className="flex-1 overflow-y-auto overflow-x-hidden">

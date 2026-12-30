@@ -37,14 +37,15 @@ func (r *Repository) Insert(ctx context.Context, event pkg.Event) error {
 
 	const q = `
 		INSERT INTO audit_logs (
-			id, actor_id, actor_email, action, target_type, target_id,
+			id, fest_id, actor_id, actor_email, action, target_type, target_id,
 			description, metadata, device_id, user_agent, ip_address, created_at
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 		ON CONFLICT (id) DO NOTHING
 	`
 	_, err := r.db.Exec(ctx, q,
 		event.ID,
+		event.FestID,
 		event.Actor.ID,
 		actorEmail,
 		string(event.Action),

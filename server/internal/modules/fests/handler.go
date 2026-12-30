@@ -5,6 +5,9 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
+	"strings"
+	"time"
 
 	"devclubxnst.com/cadence/internal/media"
 	"devclubxnst.com/cadence/internal/modules/auth"
@@ -215,14 +218,25 @@ func (h *Handler) HandleListPermissions(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	out := make([]PermissionResponse, 0, len(perms))
+	categories := make([]PermissionCategoryResponse, 0)
+	byCat := make(map[string]int)
 	for _, p := range perms {
-		out = append(out, PermissionResponse{
+		idx, exists := byCat[p.Category]
+		if !exists {
+			idx = len(categories)
+			byCat[p.Category] = idx
+			categories = append(categories, PermissionCategoryResponse{
+				Key:         p.Category,
+				Label:       p.CategoryLabel,
+				Permissions: make([]PermissionResponse, 0),
+			})
+		}
+		categories[idx].Permissions = append(categories[idx].Permissions, PermissionResponse{
 			Key:         p.Key,
 			Description: p.Description,
 		})
 	}
-	utils.JSON(w, http.StatusOK, PermissionsResponse{Permissions: out})
+	utils.JSON(w, http.StatusOK, PermissionsResponse{Categories: categories})
 }
 
 func (h *Handler) HandleListRoles(w http.ResponseWriter, r *http.Request) {
@@ -320,6 +334,94 @@ func (h *Handler) HandleDeleteRole(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	utils.JSON(w, http.StatusOK, map[string]string{"message": "role deleted"})
+}
+
+func (h *Handler) HandleListAuditLogs(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.GetUserID(r.Context())
+	if !ok || userID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	q := r.URL.Query()
+	filter := AuditLogFilter{
+		Action:     strings.TrimSpace(q.Get("action")),
+		TargetType: strings.TrimSpace(q.Get("target_type")),
+	}
+	if actorID := strings.TrimSpace(q.Get("actor_id")); actorID != "" {
+		if _, err := uuid.Parse(actorID); err != nil {
+			utils.ErrorJSON(w, http.StatusBadRequest, "invalid actor_id")
+			return
+		}
+		filter.ActorID = actorID
+	}
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		v, err := strconv.Atoi(rawLimit)
+		if err != nil || v <= 0 {
+			utils.ErrorJSON(w, http.StatusBadRequest, "invalid limit")
+			return
+		}
+		filter.Limit = v
+	}
+	if rawOffset := strings.TrimSpace(q.Get("offset")); rawOffset != "" {
+		v, err := strconv.Atoi(rawOffset)
+		if err != nil || v < 0 {
+			utils.ErrorJSON(w, http.StatusBadRequest, "invalid offset")
+			return
+		}
+		filter.Offset = v
+	}
+	if rawFrom := strings.TrimSpace(q.Get("from")); rawFrom != "" {
+		t, err := time.Parse(time.RFC3339, rawFrom)
+		if err != nil {
+			utils.ErrorJSON(w, http.StatusBadRequest, "invalid from timestamp; expected RFC3339")
+			return
+		}
+		filter.From = &t
+	}
+	if rawTo := strings.TrimSpace(q.Get("to")); rawTo != "" {
+		t, err := time.Parse(time.RFC3339, rawTo)
+		if err != nil {
+			utils.ErrorJSON(w, http.StatusBadRequest, "invalid to timestamp; expected RFC3339")
+			return
+		}
+		filter.To = &t
+	}
+
+	entries, total, limit, offset, err := h.service.ListAuditLogs(r.Context(), chi.URLParam(r, "slug"), userID, filter)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+
+	logs := make([]AuditLogResponse, 0, len(entries))
+	for _, e := range entries {
+		var meta json.RawMessage
+		if len(e.Metadata) > 0 {
+			meta = json.RawMessage(e.Metadata)
+		}
+		logs = append(logs, AuditLogResponse{
+			ID:          e.ID,
+			FestID:      e.FestID,
+			ActorID:     e.ActorID,
+			ActorEmail:  e.ActorEmail,
+			Action:      e.Action,
+			TargetType:  e.TargetType,
+			TargetID:    e.TargetID,
+			Description: e.Description,
+			Metadata:    meta,
+			DeviceID:    e.DeviceID,
+			UserAgent:   e.UserAgent,
+			IPAddress:   e.IPAddress,
+			CreatedAt:   e.CreatedAt,
+		})
+	}
+	utils.JSON(w, http.StatusOK, AuditLogsResponse{
+		Logs:   logs,
+		Total:  total,
+		Limit:  limit,
+		Offset: offset,
+	})
 }
 
 func (h *Handler) HandleListMembers(w http.ResponseWriter, r *http.Request) {

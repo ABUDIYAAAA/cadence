@@ -255,7 +255,7 @@ func (s *Service) QueueLogoUpload(ctx context.Context, slug, userID string, rawB
 
 // ListGroups returns all permission groups (roles) for a fest.
 func (s *Service) ListGroups(ctx context.Context, slug, userID string) ([]PermissionGroup, error) {
-	fest, _, err := s.authorize(ctx, slug, userID, PermFestRead)
+	fest, _, err := s.authorize(ctx, slug, userID, PermFestRolesRead)
 	if err != nil {
 		return nil, err
 	}
@@ -264,15 +264,15 @@ func (s *Service) ListGroups(ctx context.Context, slug, userID string) ([]Permis
 
 // ListPermissions returns all available permission keys that can be assigned to fest roles.
 func (s *Service) ListPermissions(ctx context.Context, slug, userID string) ([]Permission, error) {
-	if _, _, err := s.authorize(ctx, slug, userID, PermFestRead); err != nil {
+	if _, _, err := s.authorize(ctx, slug, userID, PermFestRolesRead); err != nil {
 		return nil, err
 	}
 	return s.repo.ListPermissions(ctx)
 }
 
-// CreateRole creates a custom role inside a fest (requires fest.groups.manage).
+// CreateRole creates a custom role inside a fest (requires fest.roles.create).
 func (s *Service) CreateRole(ctx context.Context, slug, userID string, req CreateRoleRequest) (*PermissionGroup, error) {
-	fest, _, err := s.authorize(ctx, slug, userID, PermFestGroupsManage)
+	fest, _, err := s.authorize(ctx, slug, userID, PermFestRolesCreate)
 	if err != nil {
 		return nil, err
 	}
@@ -283,9 +283,9 @@ func (s *Service) CreateRole(ctx context.Context, slug, userID string, req Creat
 	return s.repo.CreateRole(ctx, fest, name, req.IsOrganiser, req.Permissions)
 }
 
-// UpdateRole updates a custom (non-system) role inside a fest (requires fest.groups.manage).
+// UpdateRole updates a custom (non-system) role inside a fest (requires fest.roles.update).
 func (s *Service) UpdateRole(ctx context.Context, slug, roleID, userID string, req UpdateRoleRequest) (*PermissionGroup, error) {
-	fest, _, err := s.authorize(ctx, slug, userID, PermFestGroupsManage)
+	fest, _, err := s.authorize(ctx, slug, userID, PermFestRolesUpdate)
 	if err != nil {
 		return nil, err
 	}
@@ -300,18 +300,40 @@ func (s *Service) UpdateRole(ctx context.Context, slug, roleID, userID string, r
 	return s.repo.UpdateRole(ctx, fest, roleID, name, req.IsOrganiser, req.HasPermissions, req.Permissions)
 }
 
-// DeleteRole deletes a custom (non-system) role from a fest (requires fest.groups.manage).
+// DeleteRole deletes a custom (non-system) role from a fest (requires fest.roles.delete).
 func (s *Service) DeleteRole(ctx context.Context, slug, roleID, userID string) error {
-	fest, _, err := s.authorize(ctx, slug, userID, PermFestGroupsManage)
+	fest, _, err := s.authorize(ctx, slug, userID, PermFestRolesDelete)
 	if err != nil {
 		return err
 	}
 	return s.repo.DeleteRole(ctx, fest, roleID)
 }
 
+// ListAuditLogs returns paginated, filtered audit logs scoped to a fest (requires fest.audit.read).
+func (s *Service) ListAuditLogs(ctx context.Context, slug, userID string, filter AuditLogFilter) ([]AuditLogEntry, int64, int, int, error) {
+	fest, _, err := s.authorize(ctx, slug, userID, PermFestAuditRead)
+	if err != nil {
+		return nil, 0, 0, 0, err
+	}
+	if filter.Limit <= 0 {
+		filter.Limit = 50
+	}
+	if filter.Limit > 100 {
+		filter.Limit = 100
+	}
+	if filter.Offset < 0 {
+		filter.Offset = 0
+	}
+	entries, total, err := s.repo.ListAuditLogs(ctx, fest.ID, filter)
+	if err != nil {
+		return nil, 0, 0, 0, err
+	}
+	return entries, total, filter.Limit, filter.Offset, nil
+}
+
 // ListMembers returns all members (including lazy pending invites) for a fest.
 func (s *Service) ListMembers(ctx context.Context, slug, userID string) ([]Member, error) {
-	fest, _, err := s.authorize(ctx, slug, userID, PermFestRead)
+	fest, _, err := s.authorize(ctx, slug, userID, PermFestMembersRead)
 	if err != nil {
 		return nil, err
 	}
@@ -320,7 +342,7 @@ func (s *Service) ListMembers(ctx context.Context, slug, userID string) ([]Membe
 
 // AddMember adds a user by email (binding immediately or creating a pending invite).
 func (s *Service) AddMember(ctx context.Context, slug, userID string, req AddMemberRequest) (*Member, error) {
-	fest, _, err := s.authorize(ctx, slug, userID, PermFestMembersManage)
+	fest, _, err := s.authorize(ctx, slug, userID, PermFestMembersAdd)
 	if err != nil {
 		return nil, err
 	}
@@ -347,7 +369,7 @@ func (s *Service) AddMember(ctx context.Context, slug, userID string, req AddMem
 
 // UpdateMemberRoles replaces a non-owner member's assigned role/group IDs.
 func (s *Service) UpdateMemberRoles(ctx context.Context, slug, memberID, userID string, req UpdateMemberRolesRequest) (*Member, error) {
-	fest, _, err := s.authorize(ctx, slug, userID, PermFestMembersManage)
+	fest, _, err := s.authorize(ctx, slug, userID, PermFestMembersUpdate)
 	if err != nil {
 		return nil, err
 	}
@@ -363,7 +385,7 @@ func (s *Service) UpdateMemberRoles(ctx context.Context, slug, memberID, userID 
 
 // BulkAddMembers validates and bulk-adds members (emails, names, role_ids) with per-row results.
 func (s *Service) BulkAddMembers(ctx context.Context, slug, userID string, req BulkAddMembersRequest) (*BulkAddResult, error) {
-	fest, _, err := s.authorize(ctx, slug, userID, PermFestMembersManage)
+	fest, _, err := s.authorize(ctx, slug, userID, PermFestMembersAdd)
 	if err != nil {
 		return nil, err
 	}
@@ -419,7 +441,7 @@ func (s *Service) TransferOwnership(ctx context.Context, slug, currentOwnerID, t
 
 // RemoveMember removes a non-owner member from a fest.
 func (s *Service) RemoveMember(ctx context.Context, slug, memberID, userID string) error {
-	fest, _, err := s.authorize(ctx, slug, userID, PermFestMembersManage)
+	fest, _, err := s.authorize(ctx, slug, userID, PermFestMembersRemove)
 	if err != nil {
 		return err
 	}

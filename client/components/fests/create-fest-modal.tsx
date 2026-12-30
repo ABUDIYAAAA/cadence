@@ -281,7 +281,7 @@ export function CreateFestModal({
     try {
       await addMemberMutation.mutateAsync({
         email,
-        group_ids: activeGroupIds.length > 0 ? activeGroupIds : undefined,
+        role_ids: activeGroupIds.length > 0 ? activeGroupIds : undefined,
       });
       setInviteEmail("");
       toast.success(`Invited ${email}`, "Teammate added");
@@ -300,13 +300,43 @@ export function CreateFestModal({
     }
   };
 
-  const handleFinish = async () => {
+  const handleSkip = async () => {
     if (!createdFest) return;
     setIsFinishing(true);
     try {
       await onComplete(createdFest);
       resetAll();
       onClose();
+    } finally {
+      setIsFinishing(false);
+    }
+  };
+
+  const handleFinish = async () => {
+    if (!createdFest) return;
+    setInviteError(null);
+    setIsFinishing(true);
+
+    try {
+      const pendingEmail = inviteEmail.trim().toLowerCase();
+      if (pendingEmail) {
+        if (!pendingEmail.includes("@")) {
+          setInviteError("Please enter a valid email address.");
+          return;
+        }
+        await addMemberMutation.mutateAsync({
+          email: pendingEmail,
+          role_ids: activeGroupIds.length > 0 ? activeGroupIds : undefined,
+        });
+        setInviteEmail("");
+        toast.success(`Invited ${pendingEmail}`, "Teammate added");
+      }
+
+      await onComplete(createdFest);
+      resetAll();
+      onClose();
+    } catch (err) {
+      setInviteError(apiErrorMessage(err, "Failed to invite teammate."));
     } finally {
       setIsFinishing(false);
     }
@@ -373,7 +403,7 @@ export function CreateFestModal({
                 variant="outline"
                 size="sm"
                 type="button"
-                onClick={handleFinish}
+                onClick={handleSkip}
                 disabled={isFinishing}
               >
                 Skip for now

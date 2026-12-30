@@ -1,6 +1,9 @@
 package fests
 
-import "time"
+import (
+	"encoding/json"
+	"time"
+)
 
 type CreateFestRequest struct {
 	Name      string     `json:"name"`
@@ -74,8 +77,14 @@ type PermissionResponse struct {
 	Description string `json:"description"`
 }
 
-type PermissionsResponse struct {
+type PermissionCategoryResponse struct {
+	Key         string               `json:"key"`
+	Label       string               `json:"label"`
 	Permissions []PermissionResponse `json:"permissions"`
+}
+
+type PermissionsResponse struct {
+	Categories []PermissionCategoryResponse `json:"categories"`
 }
 
 type RolesResponse struct {
@@ -146,4 +155,27 @@ type MembersResponse struct {
 type LogoUploadResponse struct {
 	JobID  string `json:"job_id"`
 	Status string `json:"status"`
+}
+
+type AuditLogResponse struct {
+	ID          string          `json:"id"`
+	FestID      string          `json:"fest_id"`
+	ActorID     *string         `json:"actor_id,omitempty"`
+	ActorEmail  *string         `json:"actor_email,omitempty"`
+	Action      string          `json:"action"`
+	TargetType  string          `json:"target_type"`
+	TargetID    *string         `json:"target_id,omitempty"`
+	Description string          `json:"description"`
+	Metadata    json.RawMessage `json:"metadata,omitempty"`
+	DeviceID    *string         `json:"device_id,omitempty"`
+	UserAgent   *string         `json:"user_agent,omitempty"`
+	IPAddress   *string         `json:"ip_address,omitempty"`
+	CreatedAt   time.Time       `json:"created_at"`
+}
+
+type AuditLogsResponse struct {
+	Logs   []AuditLogResponse `json:"logs"`
+	Total  int64              `json:"total"`
+	Limit  int                `json:"limit"`
+	Offset int                `json:"offset"`
 }

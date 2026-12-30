@@ -180,7 +180,7 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 			t.Fatalf("expected %d unique slugs from concurrent creates, got %d (%v)", concurrent, len(slugs), slugs)
 		}
 
-		// Verify default groups: owner (all perms + is_organiser=true) and organiser (is_organiser=true only).
+		// Verify default roles/groups: owner, organiser, volunteer, and participant.
 		gReq := httptest.NewRequest(http.MethodGet, "/api/v3/fests/"+created.Slug+"/groups", nil)
 		authOwner(gReq)
 		gRec := httptest.NewRecorder()
@@ -190,19 +190,27 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 		}
 		var gResp GroupsResponse
 		_ = json.Unmarshal(gRec.Body.Bytes(), &gResp)
-		if len(gResp.Groups) != 2 {
-			t.Fatalf("expected 2 default groups, got %d", len(gResp.Groups))
+		if len(gResp.Groups) != 4 {
+			t.Fatalf("expected 4 default groups, got %d (%+v)", len(gResp.Groups), gResp.Groups)
 		}
+		byName := make(map[string]GroupResponse, len(gResp.Groups))
 		for _, g := range gResp.Groups {
-			if !g.IsOrganiser || !g.IsSystem {
-				t.Fatalf("expected system organiser group, got %+v", g)
+			if !g.IsSystem {
+				t.Fatalf("expected system group, got %+v", g)
 			}
-			if g.Name == SystemGroupOwner && len(g.Permissions) < 6 {
-				t.Fatalf("expected owner group to have all 6 permissions, got %v", g.Permissions)
-			}
-			if g.Name == SystemGroupOrganiser && len(g.Permissions) != 2 {
-				t.Fatalf("expected organiser group to have 2 permissions (fest.read, fest.members.manage), got %v", g.Permissions)
-			}
+			byName[g.Name] = g
+		}
+		if g, ok := byName[SystemGroupOwner]; !ok || !g.IsOrganiser || len(g.Permissions) < 6 {
+			t.Fatalf("unexpected owner group: %+v", g)
+		}
+		if g, ok := byName[SystemGroupOrganiser]; !ok || !g.IsOrganiser || len(g.Permissions) != 2 {
+			t.Fatalf("unexpected organiser group: %+v", g)
+		}
+		if g, ok := byName[SystemGroupVolunteer]; !ok || !g.IsOrganiser || len(g.Permissions) != 1 || g.Permissions[0] != PermFestRead {
+			t.Fatalf("unexpected volunteer group: %+v", g)
+		}
+		if g, ok := byName[SystemGroupParticipant]; !ok || g.IsOrganiser || len(g.Permissions) != 0 {
+			t.Fatalf("unexpected participant group: %+v", g)
 		}
 
 		// Verify strongly-typed audit event landed in outbox_events WITH auto-enriched device_id & actor.
@@ -683,6 +691,240 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 			WHERE event_type IN ('fest.members_bulk_added', 'fest.ownership_transferred', 'fest.member_updated')
 		`).Scan(&umAuditCount); err != nil || umAuditCount < 3 {
 			t.Fatalf("expected >=3 user-management audit rows, got %d err=%v", umAuditCount, err)
+		}
+	})
+
+	// 8. Volunteer & participant defaults + custom role CRUD + GET /roles & GET /permissions.
+	t.Run("volunteer and participant roles, permissions catalog, and custom role CRUD", func(t *testing.T) {
+		cfReq := httptest.NewRequest(http.MethodPost, "/api/v3/fests", bytes.NewReader([]byte(`{"name":"Roles Fest"}`)))
+		authOwner(cfReq)
+		cfRec := httptest.NewRecorder()
+		r.ServeHTTP(cfRec, cfReq)
+		if cfRec.Code != http.StatusCreated {
+			t.Fatalf("create fest status=%d body=%s", cfRec.Code, cfRec.Body.String())
+		}
+		var rf FestResponse
+		_ = json.Unmarshal(cfRec.Body.Bytes(), &rf)
+
+		// GET /permissions lists all seeded permission keys.
+		pReq := httptest.NewRequest(http.MethodGet, "/api/v3/fests/"+rf.Slug+"/permissions", nil)
+		authOwner(pReq)
+		pRec := httptest.NewRecorder()
+		r.ServeHTTP(pRec, pReq)
+		if pRec.Code != http.StatusOK {
+			t.Fatalf("list permissions status=%d body=%s", pRec.Code, pRec.Body.String())
+		}
+		var pResp PermissionsResponse
+		_ = json.Unmarshal(pRec.Body.Bytes(), &pResp)
+		if len(pResp.Permissions) < 6 {
+			t.Fatalf("expected >=6 permissions, got %d", len(pResp.Permissions))
+		}
+
+		// GET /roles returns all 4 default system roles.
+		rReq := httptest.NewRequest(http.MethodGet, "/api/v3/fests/"+rf.Slug+"/roles", nil)
+		authOwner(rReq)
+		rRec := httptest.NewRecorder()
+		r.ServeHTTP(rRec, rReq)
+		if rRec.Code != http.StatusOK {
+			t.Fatalf("list roles status=%d body=%s", rRec.Code, rRec.Body.String())
+		}
+		var rResp RolesResponse
+		_ = json.Unmarshal(rRec.Body.Bytes(), &rResp)
+		if len(rResp.Roles) != 4 {
+			t.Fatalf("expected 4 default roles, got %d", len(rResp.Roles))
+		}
+		roleIDs := make(map[string]string, 4)
+		for _, role := range rResp.Roles {
+			roleIDs[role.Name] = role.ID
+		}
+
+		// Seed volunteer & participant users and assign their respective default roles.
+		_, authVol := seedUser("vol@example.com", "Volunteer User")
+		_, authPart := seedUser("part@example.com", "Participant User")
+
+		addVol := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+rf.Slug+"/members",
+			bytes.NewReader([]byte(`{"email":"vol@example.com","role_ids":["`+roleIDs[SystemGroupVolunteer]+`"]}`)))
+		authOwner(addVol)
+		addVolRec := httptest.NewRecorder()
+		r.ServeHTTP(addVolRec, addVol)
+		if addVolRec.Code != http.StatusCreated {
+			t.Fatalf("add volunteer status=%d body=%s", addVolRec.Code, addVolRec.Body.String())
+		}
+
+		addPart := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+rf.Slug+"/members",
+			bytes.NewReader([]byte(`{"email":"part@example.com","role_ids":["`+roleIDs[SystemGroupParticipant]+`"]}`)))
+		authOwner(addPart)
+		addPartRec := httptest.NewRecorder()
+		r.ServeHTTP(addPartRec, addPart)
+		if addPartRec.Code != http.StatusCreated {
+			t.Fatalf("add participant status=%d body=%s", addPartRec.Code, addPartRec.Body.String())
+		}
+
+		// Volunteer: is_organiser=true in /mine, can read fest, CANNOT manage members (403) or create roles (403).
+		volMine := httptest.NewRequest(http.MethodGet, "/api/v3/fests/mine", nil)
+		authVol(volMine)
+		volMineRec := httptest.NewRecorder()
+		r.ServeHTTP(volMineRec, volMine)
+		var volMineResp MyFestsResponse
+		_ = json.Unmarshal(volMineRec.Body.Bytes(), &volMineResp)
+		if len(volMineResp.Fests) != 1 || !volMineResp.Fests[0].IsOrganiser {
+			t.Fatalf("expected volunteer is_organiser=true in /mine, got %+v", volMineResp.Fests)
+		}
+
+		volAdd := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+rf.Slug+"/members",
+			bytes.NewReader([]byte(`{"email":"someone@example.com"}`)))
+		authVol(volAdd)
+		volAddRec := httptest.NewRecorder()
+		r.ServeHTTP(volAddRec, volAdd)
+		if volAddRec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for volunteer adding member, got %d", volAddRec.Code)
+		}
+
+		// Participant: is_organiser=false and permissions=[] in /mine, CANNOT read fest (403).
+		partMine := httptest.NewRequest(http.MethodGet, "/api/v3/fests/mine", nil)
+		authPart(partMine)
+		partMineRec := httptest.NewRecorder()
+		r.ServeHTTP(partMineRec, partMine)
+		var partMineResp MyFestsResponse
+		_ = json.Unmarshal(partMineRec.Body.Bytes(), &partMineResp)
+		if len(partMineResp.Fests) != 1 || partMineResp.Fests[0].IsOrganiser || len(partMineResp.Fests[0].Permissions) != 0 {
+			t.Fatalf("expected participant is_organiser=false & no perms in /mine, got %+v", partMineResp.Fests)
+		}
+		partGet := httptest.NewRequest(http.MethodGet, "/api/v3/fests/"+rf.Slug, nil)
+		authPart(partGet)
+		partGetRec := httptest.NewRecorder()
+		r.ServeHTTP(partGetRec, partGet)
+		if partGetRec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for participant GET fest, got %d", partGetRec.Code)
+		}
+
+		// System roles cannot be modified or deleted (403).
+		patchSys := httptest.NewRequest(http.MethodPatch, "/api/v3/fests/"+rf.Slug+"/roles/"+roleIDs[SystemGroupVolunteer],
+			bytes.NewReader([]byte(`{"name":"Hacked Volunteer"}`)))
+		authOwner(patchSys)
+		patchSysRec := httptest.NewRecorder()
+		r.ServeHTTP(patchSysRec, patchSys)
+		if patchSysRec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 when patching system role, got %d", patchSysRec.Code)
+		}
+		delSys := httptest.NewRequest(http.MethodDelete, "/api/v3/fests/"+rf.Slug+"/roles/"+roleIDs[SystemGroupParticipant], nil)
+		authOwner(delSys)
+		delSysRec := httptest.NewRecorder()
+		r.ServeHTTP(delSysRec, delSys)
+		if delSysRec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 when deleting system role, got %d", delSysRec.Code)
+		}
+
+		// Unknown permission rejected (400).
+		badPerm := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+rf.Slug+"/roles",
+			bytes.NewReader([]byte(`{"name":"Bad Role","is_organiser":false,"permissions":["does.not.exist"]}`)))
+		authOwner(badPerm)
+		badPermRec := httptest.NewRecorder()
+		r.ServeHTTP(badPermRec, badPerm)
+		if badPermRec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for unknown permission, got %d body=%s", badPermRec.Code, badPermRec.Body.String())
+		}
+
+		// Owner creates custom role "Finance Lead".
+		createRoleReq := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+rf.Slug+"/roles",
+			bytes.NewReader([]byte(`{"name":"Finance Lead","is_organiser":true,"permissions":["fest.read","fest.update"]}`)))
+		authOwner(createRoleReq)
+		createRoleRec := httptest.NewRecorder()
+		r.ServeHTTP(createRoleRec, createRoleReq)
+		if createRoleRec.Code != http.StatusCreated {
+			t.Fatalf("create custom role status=%d body=%s", createRoleRec.Code, createRoleRec.Body.String())
+		}
+		var customRole GroupResponse
+		_ = json.Unmarshal(createRoleRec.Body.Bytes(), &customRole)
+		if customRole.Name != "Finance Lead" || customRole.IsSystem || !customRole.IsOrganiser || len(customRole.Permissions) != 2 {
+			t.Fatalf("unexpected custom role: %+v", customRole)
+		}
+
+		// Duplicate role name -> 409 Conflict.
+		dupRoleReq := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+rf.Slug+"/roles",
+			bytes.NewReader([]byte(`{"name":"Finance Lead","is_organiser":false,"permissions":[]}`)))
+		authOwner(dupRoleReq)
+		dupRoleRec := httptest.NewRecorder()
+		r.ServeHTTP(dupRoleRec, dupRoleReq)
+		if dupRoleRec.Code != http.StatusConflict {
+			t.Fatalf("expected 409 for duplicate role name, got %d", dupRoleRec.Code)
+		}
+
+		// PATCH custom role without "permissions" key preserves existing permissions.
+		patchNameReq := httptest.NewRequest(http.MethodPatch, "/api/v3/fests/"+rf.Slug+"/roles/"+customRole.ID,
+			bytes.NewReader([]byte(`{"name":"Treasury Lead"}`)))
+		authOwner(patchNameReq)
+		patchNameRec := httptest.NewRecorder()
+		r.ServeHTTP(patchNameRec, patchNameReq)
+		if patchNameRec.Code != http.StatusOK {
+			t.Fatalf("patch custom role name status=%d body=%s", patchNameRec.Code, patchNameRec.Body.String())
+		}
+		var updatedRole GroupResponse
+		_ = json.Unmarshal(patchNameRec.Body.Bytes(), &updatedRole)
+		if updatedRole.Name != "Treasury Lead" || len(updatedRole.Permissions) != 2 {
+			t.Fatalf("expected preserved permissions on name-only patch, got %+v", updatedRole)
+		}
+
+		// Assign custom role to a new user and verify they inherit fest.update.
+		_, authFin := seedUser("fin@example.com", "Finance Member")
+		addFin := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+rf.Slug+"/members",
+			bytes.NewReader([]byte(`{"email":"fin@example.com","role_ids":["`+customRole.ID+`"]}`)))
+		authOwner(addFin)
+		addFinRec := httptest.NewRecorder()
+		r.ServeHTTP(addFinRec, addFin)
+		if addFinRec.Code != http.StatusCreated {
+			t.Fatalf("add finance member status=%d body=%s", addFinRec.Code, addFinRec.Body.String())
+		}
+		finPatch := httptest.NewRequest(http.MethodPatch, "/api/v3/fests/"+rf.Slug,
+			bytes.NewReader([]byte(`{"name":"Roles Fest Renamed"}`)))
+		authFin(finPatch)
+		finPatchRec := httptest.NewRecorder()
+		r.ServeHTTP(finPatchRec, finPatch)
+		if finPatchRec.Code != http.StatusOK {
+			t.Fatalf("expected finance member with custom fest.update to PATCH fest, got %d body=%s", finPatchRec.Code, finPatchRec.Body.String())
+		}
+
+		// PATCH custom role with explicit "permissions": [] clears permissions.
+		clearPermsReq := httptest.NewRequest(http.MethodPatch, "/api/v3/fests/"+rf.Slug+"/roles/"+customRole.ID,
+			bytes.NewReader([]byte(`{"permissions":[]}`)))
+		authOwner(clearPermsReq)
+		clearPermsRec := httptest.NewRecorder()
+		r.ServeHTTP(clearPermsRec, clearPermsReq)
+		if clearPermsRec.Code != http.StatusOK {
+			t.Fatalf("clear custom role perms status=%d body=%s", clearPermsRec.Code, clearPermsRec.Body.String())
+		}
+		var clearedRole GroupResponse
+		_ = json.Unmarshal(clearPermsRec.Body.Bytes(), &clearedRole)
+		if len(clearedRole.Permissions) != 0 {
+			t.Fatalf("expected 0 permissions after explicit clear, got %v", clearedRole.Permissions)
+		}
+
+		// DELETE custom role succeeds and removes it from GET /roles.
+		delRoleReq := httptest.NewRequest(http.MethodDelete, "/api/v3/fests/"+rf.Slug+"/roles/"+customRole.ID, nil)
+		authOwner(delRoleReq)
+		delRoleRec := httptest.NewRecorder()
+		r.ServeHTTP(delRoleRec, delRoleReq)
+		if delRoleRec.Code != http.StatusOK {
+			t.Fatalf("delete custom role status=%d body=%s", delRoleRec.Code, delRoleRec.Body.String())
+		}
+
+		rReq2 := httptest.NewRequest(http.MethodGet, "/api/v3/fests/"+rf.Slug+"/roles", nil)
+		authOwner(rReq2)
+		rRec2 := httptest.NewRecorder()
+		r.ServeHTTP(rRec2, rReq2)
+		var rResp2 RolesResponse
+		_ = json.Unmarshal(rRec2.Body.Bytes(), &rResp2)
+		if len(rResp2.Roles) != 4 {
+			t.Fatalf("expected 4 roles after deleting custom role, got %d", len(rResp2.Roles))
+		}
+
+		// Verify all 3 custom role audit events landed in outbox_events.
+		var roleAuditCount int
+		if err := env.pgPool.QueryRow(ctx, `
+			SELECT COUNT(*) FROM outbox_events
+			WHERE event_type IN ('fest.role_created', 'fest.role_updated', 'fest.role_deleted')
+		`).Scan(&roleAuditCount); err != nil || roleAuditCount < 3 {
+			t.Fatalf("expected >=3 role audit rows, got %d err=%v", roleAuditCount, err)
 		}
 	})
 }

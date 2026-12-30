@@ -12,8 +12,10 @@ const (
 	LogoStatusReady      = "ready"
 	LogoStatusFailed     = "failed"
 
-	SystemGroupOwner     = "owner"
-	SystemGroupOrganiser = "organiser"
+	SystemGroupOwner       = "owner"
+	SystemGroupOrganiser   = "organiser"
+	SystemGroupVolunteer   = "volunteer"
+	SystemGroupParticipant = "participant"
 
 	PermFestRead          = "fest.read"
 	PermFestUpdate        = "fest.update"
@@ -37,6 +39,12 @@ type Fest struct {
 	OwnerID    string
 	CreatedAt  time.Time
 	UpdatedAt  time.Time
+}
+
+// Permission represents an entry in the global permission catalog.
+type Permission struct {
+	Key         string
+	Description string
 }
 
 // PermissionGroup represents a fest-scoped permission group (role).

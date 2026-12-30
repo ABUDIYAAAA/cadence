@@ -26,6 +26,7 @@ var (
 	ErrImageTooLarge      = errors.New("logo exceeds maximum size of 10 MB")
 	ErrBatchTooLarge      = errors.New("bulk add supports at most 500 members per request")
 	ErrEmptyRoles         = errors.New("at least one role_id is required")
+	ErrInvalidRoleName    = errors.New("role name must be between 2 and 80 characters")
 )
 
 type Service struct {
@@ -252,13 +253,60 @@ func (s *Service) QueueLogoUpload(ctx context.Context, slug, userID string, rawB
 	}, nil
 }
 
-// ListGroups returns all permission groups for a fest.
+// ListGroups returns all permission groups (roles) for a fest.
 func (s *Service) ListGroups(ctx context.Context, slug, userID string) ([]PermissionGroup, error) {
 	fest, _, err := s.authorize(ctx, slug, userID, PermFestRead)
 	if err != nil {
 		return nil, err
 	}
 	return s.repo.ListGroups(ctx, fest.ID)
+}
+
+// ListPermissions returns all available permission keys that can be assigned to fest roles.
+func (s *Service) ListPermissions(ctx context.Context, slug, userID string) ([]Permission, error) {
+	if _, _, err := s.authorize(ctx, slug, userID, PermFestRead); err != nil {
+		return nil, err
+	}
+	return s.repo.ListPermissions(ctx)
+}
+
+// CreateRole creates a custom role inside a fest (requires fest.groups.manage).
+func (s *Service) CreateRole(ctx context.Context, slug, userID string, req CreateRoleRequest) (*PermissionGroup, error) {
+	fest, _, err := s.authorize(ctx, slug, userID, PermFestGroupsManage)
+	if err != nil {
+		return nil, err
+	}
+	name := strings.TrimSpace(req.Name)
+	if len(name) < 2 || len(name) > 80 {
+		return nil, ErrInvalidRoleName
+	}
+	return s.repo.CreateRole(ctx, fest, name, req.IsOrganiser, req.Permissions)
+}
+
+// UpdateRole updates a custom (non-system) role inside a fest (requires fest.groups.manage).
+func (s *Service) UpdateRole(ctx context.Context, slug, roleID, userID string, req UpdateRoleRequest) (*PermissionGroup, error) {
+	fest, _, err := s.authorize(ctx, slug, userID, PermFestGroupsManage)
+	if err != nil {
+		return nil, err
+	}
+	var name *string
+	if req.Name != nil {
+		trimmed := strings.TrimSpace(*req.Name)
+		if len(trimmed) < 2 || len(trimmed) > 80 {
+			return nil, ErrInvalidRoleName
+		}
+		name = &trimmed
+	}
+	return s.repo.UpdateRole(ctx, fest, roleID, name, req.IsOrganiser, req.HasPermissions, req.Permissions)
+}
+
+// DeleteRole deletes a custom (non-system) role from a fest (requires fest.groups.manage).
+func (s *Service) DeleteRole(ctx context.Context, slug, roleID, userID string) error {
+	fest, _, err := s.authorize(ctx, slug, userID, PermFestGroupsManage)
+	if err != nil {
+		return err
+	}
+	return s.repo.DeleteRole(ctx, fest, roleID)
 }
 
 // ListMembers returns all members (including lazy pending invites) for a fest.

@@ -2,6 +2,15 @@ export type FestStatus = "draft" | "active" | "archived";
 
 export type LogoStatus = "none" | "processing" | "ready" | "failed";
 
+export type FestPermission =
+  | "fest.read"
+  | "fest.update"
+  | "fest.delete"
+  | "fest.logo.upload"
+  | "fest.members.manage"
+  | "fest.groups.manage"
+  | (string & {});
+
 export interface CreateFestRequest {
   name: string;
   slug?: string;
@@ -18,7 +27,41 @@ export interface UpdateFestRequest {
 
 export interface AddMemberRequest {
   email: string;
+  name?: string;
+  role_ids?: string[];
   group_ids?: string[];
+}
+
+export interface UpdateMemberRolesRequest {
+  role_ids?: string[];
+  group_ids?: string[];
+}
+
+export interface BulkAddMemberItem {
+  email: string;
+  name?: string;
+  role_ids?: string[];
+  group_ids?: string[];
+}
+
+export interface BulkAddMembersRequest {
+  members: BulkAddMemberItem[];
+}
+
+export interface BulkAddMemberError {
+  index: number;
+  email: string;
+  reason: string;
+}
+
+export interface BulkAddMembersResponse {
+  added: MemberResponse[];
+  skipped: string[];
+  errors: BulkAddMemberError[];
+}
+
+export interface TransferOwnershipRequest {
+  member_id: string;
 }
 
 export interface CheckSlugResponse {

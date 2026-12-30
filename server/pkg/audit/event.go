@@ -52,6 +52,9 @@ const (
 	ActionFestMemberRemove   Action = "fest.member_removed"
 	ActionFestMembersBulkAdd Action = "fest.members_bulk_added"
 	ActionFestOwnerTransfer  Action = "fest.ownership_transferred"
+	ActionFestRoleCreated    Action = "fest.role_created"
+	ActionFestRoleUpdated    Action = "fest.role_updated"
+	ActionFestRoleDeleted    Action = "fest.role_deleted"
 
 	// System actions (no human actor)
 	ActionSystemBackupFailed    Action = "system.backup_failed"
@@ -64,6 +67,7 @@ const (
 	TargetPreferences TargetType = "preferences"
 	TargetFest        TargetType = "fest"
 	TargetFestMember  TargetType = "fest_member"
+	TargetFestRole    TargetType = "fest_role"
 	TargetSystem      TargetType = "system"
 )
 

@@ -202,6 +202,126 @@ func (h *Handler) HandleListGroups(w http.ResponseWriter, r *http.Request) {
 	utils.JSON(w, http.StatusOK, GroupsResponse{Groups: out})
 }
 
+func (h *Handler) HandleListPermissions(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.GetUserID(r.Context())
+	if !ok || userID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	perms, err := h.service.ListPermissions(r.Context(), chi.URLParam(r, "slug"), userID)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+
+	out := make([]PermissionResponse, 0, len(perms))
+	for _, p := range perms {
+		out = append(out, PermissionResponse{
+			Key:         p.Key,
+			Description: p.Description,
+		})
+	}
+	utils.JSON(w, http.StatusOK, PermissionsResponse{Permissions: out})
+}
+
+func (h *Handler) HandleListRoles(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.GetUserID(r.Context())
+	if !ok || userID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	groups, err := h.service.ListGroups(r.Context(), chi.URLParam(r, "slug"), userID)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+
+	out := make([]GroupResponse, 0, len(groups))
+	for _, g := range groups {
+		out = append(out, toGroupResponse(g))
+	}
+	utils.JSON(w, http.StatusOK, RolesResponse{Roles: out})
+}
+
+func (h *Handler) HandleCreateRole(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.GetUserClaims(r.Context())
+	if !ok || claims == nil || claims.UserID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	var req CreateRoleRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+
+	role, err := h.service.CreateRole(r.Context(), chi.URLParam(r, "slug"), claims.UserID, req)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusCreated, toGroupResponse(*role))
+}
+
+func (h *Handler) HandleUpdateRole(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.GetUserClaims(r.Context())
+	if !ok || claims == nil || claims.UserID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	roleID := chi.URLParam(r, "roleId")
+	if _, err := uuid.Parse(roleID); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid role id")
+		return
+	}
+
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "failed to read request body")
+		return
+	}
+	var req UpdateRoleRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(body, &raw); err == nil {
+		_, req.HasPermissions = raw["permissions"]
+	}
+
+	role, err := h.service.UpdateRole(r.Context(), chi.URLParam(r, "slug"), roleID, claims.UserID, req)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, toGroupResponse(*role))
+}
+
+func (h *Handler) HandleDeleteRole(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.GetUserClaims(r.Context())
+	if !ok || claims == nil || claims.UserID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	roleID := chi.URLParam(r, "roleId")
+	if _, err := uuid.Parse(roleID); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid role id")
+		return
+	}
+
+	if err := h.service.DeleteRole(r.Context(), chi.URLParam(r, "slug"), roleID, claims.UserID); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, map[string]string{"message": "role deleted"})
+}
+
 func (h *Handler) HandleListMembers(w http.ResponseWriter, r *http.Request) {
 	userID, ok := auth.GetUserID(r.Context())
 	if !ok || userID == "" {
@@ -355,14 +475,19 @@ func (h *Handler) HandleTransferOwnership(w http.ResponseWriter, r *http.Request
 
 func writeServiceError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, ErrFestNotFound), errors.Is(err, ErrMemberNotFound):
+	case errors.Is(err, ErrFestNotFound), errors.Is(err, ErrMemberNotFound), errors.Is(err, ErrRoleNotFound):
 		utils.ErrorJSON(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, ErrForbidden),
 		errors.Is(err, ErrCannotModifyOwner),
 		errors.Is(err, ErrOwnerGroupProtected),
-		errors.Is(err, ErrOnlyOwnerCanTransfer):
+		errors.Is(err, ErrOnlyOwnerCanTransfer),
+		errors.Is(err, ErrSystemRoleProtected):
 		utils.ErrorJSON(w, http.StatusForbidden, err.Error())
-	case errors.Is(err, ErrSlugTaken), errors.Is(err, ErrMemberAlreadyExists), errors.Is(err, ErrMaxActiveFests), errors.Is(err, ErrCannotRemoveOwner):
+	case errors.Is(err, ErrSlugTaken),
+		errors.Is(err, ErrMemberAlreadyExists),
+		errors.Is(err, ErrMaxActiveFests),
+		errors.Is(err, ErrCannotRemoveOwner),
+		errors.Is(err, ErrRoleAlreadyExists):
 		utils.ErrorJSON(w, http.StatusConflict, err.Error())
 	case errors.Is(err, ErrImageTooLarge):
 		utils.ErrorJSON(w, http.StatusRequestEntityTooLarge, err.Error())
@@ -378,7 +503,9 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		errors.Is(err, ErrTransferTargetPending),
 		errors.Is(err, ErrTransferToSelf),
 		errors.Is(err, ErrBatchTooLarge),
-		errors.Is(err, ErrEmptyRoles):
+		errors.Is(err, ErrEmptyRoles),
+		errors.Is(err, ErrInvalidRoleName),
+		errors.Is(err, ErrInvalidPermission):
 		utils.ErrorJSON(w, http.StatusBadRequest, err.Error())
 	default:
 		utils.ErrorJSON(w, http.StatusInternalServerError, "internal server error")

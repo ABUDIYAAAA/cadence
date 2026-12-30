@@ -28,6 +28,10 @@ var (
 	ErrTransferToSelf        = errors.New("user is already the owner of this fest")
 	ErrInvalidGroup          = errors.New("one or more permission groups do not belong to this fest")
 	ErrMaxActiveFests        = errors.New("owner already has the maximum of 2 active fests")
+	ErrRoleNotFound          = errors.New("fest role not found")
+	ErrRoleAlreadyExists     = errors.New("a role with this name already exists in this fest")
+	ErrSystemRoleProtected   = errors.New("system roles cannot be modified or deleted")
+	ErrInvalidPermission     = errors.New("one or more permissions are invalid")
 )
 
 // Repository owns PostgreSQL persistence for fests, RBAC groups, members, and outbox jobs.
@@ -112,7 +116,24 @@ func (r *Repository) CreateFest(
 		return nil, fmt.Errorf("grant organiser group permissions: %w", err)
 	}
 
-	// 3. Add owner to fest_members and link to owner group
+	// 3. Default Volunteer group (organiser flag + fest.read, NO member management)
+	var volunteerGroupID string
+	if err := tx.QueryRow(ctx, insertGroupQ, f.ID, SystemGroupVolunteer).Scan(&volunteerGroupID); err != nil {
+		return nil, fmt.Errorf("create volunteer group: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO fest_group_permissions (group_id, permission_key) VALUES ($1, 'fest.read')`, volunteerGroupID); err != nil {
+		return nil, fmt.Errorf("grant volunteer group permissions: %w", err)
+	}
+
+	// 4. Default Participant group (no organiser flag, no permissions)
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO fest_permission_groups (fest_id, name, is_system, is_organiser)
+		VALUES ($1, $2, TRUE, FALSE)
+	`, f.ID, SystemGroupParticipant); err != nil {
+		return nil, fmt.Errorf("create participant group: %w", err)
+	}
+
+	// 5. Add owner to fest_members and link to owner group
 	var memberID string
 	const insertMemberQ = `
 		INSERT INTO fest_members (fest_id, user_id, email)
@@ -526,6 +547,299 @@ func (r *Repository) ListGroups(ctx context.Context, festID string) ([]Permissio
 		out = append(out, *g)
 	}
 	return out, nil
+}
+
+// ListPermissions returns all available permission definitions in the system.
+func (r *Repository) ListPermissions(ctx context.Context) ([]Permission, error) {
+	rows, err := r.db.Query(ctx, `SELECT key, description FROM permissions ORDER BY key ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("list permissions: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]Permission, 0)
+	for rows.Next() {
+		var p Permission
+		if err := rows.Scan(&p.Key, &p.Description); err != nil {
+			return nil, fmt.Errorf("scan permission: %w", err)
+		}
+		out = append(out, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate permissions: %w", err)
+	}
+	return out, nil
+}
+
+// CreateRole creates a custom (non-system) role inside a fest with the requested organiser flag and permissions.
+func (r *Repository) CreateRole(
+	ctx context.Context,
+	fest *Fest,
+	name string,
+	isOrganiser bool,
+	perms []string,
+) (*PermissionGroup, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin create role tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	validPerms, err := validatePermissionsTx(ctx, tx, perms)
+	if err != nil {
+		return nil, err
+	}
+
+	var g PermissionGroup
+	err = tx.QueryRow(ctx, `
+		INSERT INTO fest_permission_groups (fest_id, name, is_system, is_organiser)
+		VALUES ($1, $2, FALSE, $3)
+		RETURNING id, fest_id, name, is_system, is_organiser, created_at
+	`, fest.ID, name, isOrganiser).Scan(&g.ID, &g.FestID, &g.Name, &g.IsSystem, &g.IsOrganiser, &g.CreatedAt)
+	if err != nil {
+		return nil, mapPgError(err, "insert custom role")
+	}
+
+	for _, pk := range validPerms {
+		if _, err := tx.Exec(ctx, `INSERT INTO fest_group_permissions (group_id, permission_key) VALUES ($1, $2)`, g.ID, pk); err != nil {
+			return nil, fmt.Errorf("grant role permission: %w", err)
+		}
+	}
+	g.Permissions = validPerms
+
+	if r.auditor != nil {
+		ev, err := pkgAudit.NewEvent(
+			pkgAudit.ActionFestRoleCreated,
+			pkgAudit.TargetFestRole,
+			g.ID,
+			fmt.Sprintf("Created custom role %s in fest %s", g.Name, fest.Name),
+			pkgAudit.FestRoleMetadata{
+				FestID:      fest.ID,
+				Slug:        fest.Slug,
+				RoleID:      g.ID,
+				Name:        g.Name,
+				IsOrganiser: g.IsOrganiser,
+				Permissions: validPerms,
+			},
+		)
+		if err != nil {
+			return nil, err
+		}
+		if err := r.auditor.RecordTx(ctx, tx, ev); err != nil {
+			return nil, fmt.Errorf("record role create audit: %w", err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit create role tx: %w", err)
+	}
+	return &g, nil
+}
+
+// UpdateRole updates a custom (non-system) role's name, organiser flag, and/or permissions atomically.
+func (r *Repository) UpdateRole(
+	ctx context.Context,
+	fest *Fest,
+	roleID string,
+	name *string,
+	isOrganiser *bool,
+	setPerms bool,
+	perms []string,
+) (*PermissionGroup, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin update role tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var g PermissionGroup
+	err = tx.QueryRow(ctx, `
+		SELECT id, fest_id, name, is_system, is_organiser, created_at
+		FROM fest_permission_groups
+		WHERE id = $1 AND fest_id = $2
+		FOR UPDATE
+	`, roleID, fest.ID).Scan(&g.ID, &g.FestID, &g.Name, &g.IsSystem, &g.IsOrganiser, &g.CreatedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrRoleNotFound
+		}
+		return nil, fmt.Errorf("lock fest role: %w", err)
+	}
+	if g.IsSystem {
+		return nil, ErrSystemRoleProtected
+	}
+
+	if name != nil || isOrganiser != nil {
+		err = tx.QueryRow(ctx, `
+			UPDATE fest_permission_groups
+			SET name = COALESCE($3, name),
+			    is_organiser = COALESCE($4, is_organiser)
+			WHERE id = $1 AND fest_id = $2
+			RETURNING name, is_organiser
+		`, g.ID, fest.ID, name, isOrganiser).Scan(&g.Name, &g.IsOrganiser)
+		if err != nil {
+			return nil, mapPgError(err, "update custom role")
+		}
+	}
+
+	if setPerms {
+		validPerms, err := validatePermissionsTx(ctx, tx, perms)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM fest_group_permissions WHERE group_id = $1`, g.ID); err != nil {
+			return nil, fmt.Errorf("clear role permissions: %w", err)
+		}
+		for _, pk := range validPerms {
+			if _, err := tx.Exec(ctx, `INSERT INTO fest_group_permissions (group_id, permission_key) VALUES ($1, $2)`, g.ID, pk); err != nil {
+				return nil, fmt.Errorf("insert role permission: %w", err)
+			}
+		}
+		g.Permissions = validPerms
+	} else {
+		pRows, err := tx.Query(ctx, `SELECT permission_key FROM fest_group_permissions WHERE group_id = $1 ORDER BY permission_key ASC`, g.ID)
+		if err != nil {
+			return nil, fmt.Errorf("load role permissions: %w", err)
+		}
+		g.Permissions = make([]string, 0)
+		for pRows.Next() {
+			var pk string
+			if err := pRows.Scan(&pk); err != nil {
+				pRows.Close()
+				return nil, fmt.Errorf("scan role permission: %w", err)
+			}
+			g.Permissions = append(g.Permissions, pk)
+		}
+		pRows.Close()
+		if err := pRows.Err(); err != nil {
+			return nil, fmt.Errorf("iterate role permissions: %w", err)
+		}
+	}
+
+	if r.auditor != nil {
+		ev, err := pkgAudit.NewEvent(
+			pkgAudit.ActionFestRoleUpdated,
+			pkgAudit.TargetFestRole,
+			g.ID,
+			fmt.Sprintf("Updated custom role %s in fest %s", g.Name, fest.Name),
+			pkgAudit.FestRoleMetadata{
+				FestID:      fest.ID,
+				Slug:        fest.Slug,
+				RoleID:      g.ID,
+				Name:        g.Name,
+				IsOrganiser: g.IsOrganiser,
+				Permissions: g.Permissions,
+			},
+		)
+		if err != nil {
+			return nil, err
+		}
+		if err := r.auditor.RecordTx(ctx, tx, ev); err != nil {
+			return nil, fmt.Errorf("record role update audit: %w", err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit update role tx: %w", err)
+	}
+	return &g, nil
+}
+
+// DeleteRole deletes a custom (non-system) role from a fest and audits the deletion.
+func (r *Repository) DeleteRole(ctx context.Context, fest *Fest, roleID string) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin delete role tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var (
+		name        string
+		isSystem    bool
+		isOrganiser bool
+	)
+	err = tx.QueryRow(ctx, `
+		SELECT name, is_system, is_organiser
+		FROM fest_permission_groups
+		WHERE id = $1 AND fest_id = $2
+		FOR UPDATE
+	`, roleID, fest.ID).Scan(&name, &isSystem, &isOrganiser)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrRoleNotFound
+		}
+		return fmt.Errorf("lock fest role for delete: %w", err)
+	}
+	if isSystem {
+		return ErrSystemRoleProtected
+	}
+
+	if _, err := tx.Exec(ctx, `DELETE FROM fest_permission_groups WHERE id = $1 AND fest_id = $2`, roleID, fest.ID); err != nil {
+		return fmt.Errorf("delete fest role: %w", err)
+	}
+
+	if r.auditor != nil {
+		ev, err := pkgAudit.NewEvent(
+			pkgAudit.ActionFestRoleDeleted,
+			pkgAudit.TargetFestRole,
+			roleID,
+			fmt.Sprintf("Deleted custom role %s from fest %s", name, fest.Name),
+			pkgAudit.FestRoleMetadata{
+				FestID:      fest.ID,
+				Slug:        fest.Slug,
+				RoleID:      roleID,
+				Name:        name,
+				IsOrganiser: isOrganiser,
+			},
+		)
+		if err != nil {
+			return err
+		}
+		if err := r.auditor.RecordTx(ctx, tx, ev); err != nil {
+			return fmt.Errorf("record role delete audit: %w", err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit delete role tx: %w", err)
+	}
+	return nil
+}
+
+func validatePermissionsTx(ctx context.Context, tx pgx.Tx, perms []string) ([]string, error) {
+	cleaned := make([]string, 0, len(perms))
+	for _, p := range perms {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			cleaned = append(cleaned, trimmed)
+		}
+	}
+	unique := dedupeStrings(cleaned)
+	if len(unique) == 0 {
+		return []string{}, nil
+	}
+
+	rows, err := tx.Query(ctx, `SELECT key FROM permissions WHERE key = ANY($1::text[])`, unique)
+	if err != nil {
+		return nil, fmt.Errorf("validate permissions: %w", err)
+	}
+	defer rows.Close()
+
+	valid := make([]string, 0, len(unique))
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			return nil, fmt.Errorf("scan valid permission: %w", err)
+		}
+		valid = append(valid, key)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate valid permissions: %w", err)
+	}
+	if len(valid) != len(unique) {
+		return nil, ErrInvalidPermission
+	}
+	sort.Strings(valid)
+	return valid, nil
 }
 
 // ListMembers returns all members (including lazy pending invites) and their assigned groups.
@@ -1187,6 +1501,8 @@ func mapPgError(err error, op string) error {
 				return ErrSlugTaken
 			case "fest_members_fest_id_email_key", "idx_fest_members_fest_user":
 				return ErrMemberAlreadyExists
+			case "fest_permission_groups_fest_id_name_key":
+				return ErrRoleAlreadyExists
 			}
 		case "23514": // check_violation
 			if strings.Contains(pgErr.Message, "already has 2 active fests") {

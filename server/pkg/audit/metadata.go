@@ -100,6 +100,19 @@ type FestOwnershipTransferMetadata struct {
 func (FestOwnershipTransferMetadata) auditMetadata()       {}
 func (FestOwnershipTransferMetadata) MetadataKind() string { return "fest_ownership_transfer" }
 
+// FestRoleMetadata captures structured details for custom fest role CRUD events.
+type FestRoleMetadata struct {
+	FestID      string   `json:"fest_id"`
+	Slug        string   `json:"slug"`
+	RoleID      string   `json:"role_id"`
+	Name        string   `json:"name"`
+	IsOrganiser bool     `json:"is_organiser"`
+	Permissions []string `json:"permissions,omitempty"`
+}
+
+func (FestRoleMetadata) auditMetadata()       {}
+func (FestRoleMetadata) MetadataKind() string { return "fest_role" }
+
 // NewEvent constructs a strongly-typed Event with compile-time checked Metadata.
 func NewEvent[M Metadata](action Action, targetType TargetType, targetID string, description string, meta M) (Event, error) {
 	raw, err := json.Marshal(meta)
@@ -191,6 +204,12 @@ func DecodeMetadata(event Event) (Metadata, error) {
 		var m FestOwnershipTransferMetadata
 		if err := json.Unmarshal(event.Metadata, &m); err != nil {
 			return nil, fmt.Errorf("decode FestOwnershipTransferMetadata: %w", err)
+		}
+		return m, nil
+	case ActionFestRoleCreated, ActionFestRoleUpdated, ActionFestRoleDeleted:
+		var m FestRoleMetadata
+		if err := json.Unmarshal(event.Metadata, &m); err != nil {
+			return nil, fmt.Errorf("decode FestRoleMetadata: %w", err)
 		}
 		return m, nil
 	default:

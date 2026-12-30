@@ -2,8 +2,9 @@
 
 import React from "react";
 import Link from "next/link";
-import { useParams } from "next/navigation";
-import { ArrowLeft } from "lucide-react";
+import { ArrowLeft, Users } from "lucide-react";
+import { useFestWorkspace } from "@/providers/fest-workspace-provider";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -14,25 +15,49 @@ import {
 } from "@/components/ui/card";
 
 export default function WorkspacePageClient() {
-  const params = useParams<{ slug: string }>();
-  const slug = typeof params?.slug === "string" ? params.slug : "";
+  const { slug, fest, isOwner, isOrganiser, groups, canManageMembers } =
+    useFestWorkspace();
+
+  const roleLabel = isOwner
+    ? "Owner"
+    : isOrganiser
+      ? "Organiser"
+      : groups[0] || "Member";
 
   return (
-    <div className="mx-auto max-w-2xl px-4 py-12 font-sans">
+    <div className="mx-auto max-w-2xl py-6 font-sans">
       <Card>
         <CardHeader>
-          <CardTitle className="text-lg font-bold tracking-tight text-[var(--ink-primary)]">
-            Workspace: <span className="font-mono">{slug}</span>
-          </CardTitle>
+          <div className="flex flex-wrap items-center gap-2">
+            <CardTitle className="text-lg font-bold tracking-tight text-[var(--ink-primary)]">
+              {fest?.name || slug}
+            </CardTitle>
+            <Badge
+              variant={isOwner ? "blue" : isOrganiser ? "emerald" : "subtle"}
+              size="sm"
+              className="capitalize"
+            >
+              {roleLabel}
+            </Badge>
+          </div>
           <CardDescription className="text-xs text-[var(--ink-secondary)]">
-            Workspace route is connected. Dashboard modules will be wired up here next.
+            Workspace <span className="font-mono">{slug}</span> is connected.
+            More modules will be wired up here as backend endpoints land.
           </CardDescription>
         </CardHeader>
-        <CardContent>
+        <CardContent className="flex flex-wrap items-center gap-2">
+          {canManageMembers && (
+            <Link href={`/fests/${encodeURIComponent(slug)}/members`}>
+              <Button variant="primary" size="sm" className="gap-1.5 text-xs">
+                <Users className="h-3.5 w-3.5" />
+                <span>Manage Members</span>
+              </Button>
+            </Link>
+          )}
           <Link href="/fests">
             <Button variant="outline" size="sm" className="gap-1.5 text-xs">
               <ArrowLeft className="h-3.5 w-3.5" />
-              <span>Back to My Fests</span>
+              <span>All My Fests</span>
             </Button>
           </Link>
         </CardContent>

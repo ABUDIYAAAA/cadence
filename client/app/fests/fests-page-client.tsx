@@ -182,11 +182,6 @@ export default function FestsPageClient() {
     );
   }, [fests, searchQuery]);
 
-  const activeFest = useMemo(
-    () => fests.find((f) => f.slug === currentWorkspace) ?? null,
-    [fests, currentWorkspace]
-  );
-
   const handleOpenFest = async (slug: string) => {
     setSelectingSlug(slug);
     try {
@@ -223,19 +218,9 @@ export default function FestsPageClient() {
       {/* Header */}
       <header className="flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
-          <div className="flex flex-wrap items-center gap-3">
-            <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-[var(--ink-primary)]">
-              My Fests
-            </h1>
-            <Badge variant="subtle" size="sm">
-              {fests.length} {fests.length === 1 ? "fest" : "fests"}
-            </Badge>
-            {activeFest && (
-              <Badge variant="emerald" dot size="sm">
-                Active: {activeFest.name}
-              </Badge>
-            )}
-          </div>
+          <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-[var(--ink-primary)]">
+            My Fests
+          </h1>
           <p className="text-sm text-[var(--ink-secondary)] mt-1">
             Choose a fest to open its workspace, or create a new one.
           </p>
@@ -401,16 +386,9 @@ export default function FestsPageClient() {
                             )}
                           </div>
                           <div className="min-w-0">
-                            <div className="flex items-center gap-2">
-                              <span className="text-sm font-semibold text-[var(--ink-primary)] truncate group-hover:text-[var(--color-blue)] transition-colors">
-                                {item.name}
-                              </span>
-                              {isSelected && (
-                                <Badge variant="emerald" dot size="sm">
-                                  Active
-                                </Badge>
-                              )}
-                            </div>
+                            <span className="text-sm font-semibold text-[var(--ink-primary)] truncate group-hover:text-[var(--color-blue)] transition-colors block">
+                              {item.name}
+                            </span>
                             <p className="text-xs text-[var(--ink-tertiary)] sm:hidden font-mono mt-0.5 truncate">
                               {item.slug}
                             </p>

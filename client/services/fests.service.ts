@@ -2,6 +2,8 @@ import { apiClient } from "@/lib/api-client";
 import type { SimpleMessageResponse } from "@/types/api";
 import type {
   AddMemberRequest,
+  BulkAddMembersRequest,
+  BulkAddMembersResponse,
   CheckSlugResponse,
   CreateFestRequest,
   FestResponse,
@@ -10,7 +12,9 @@ import type {
   MemberResponse,
   MembersResponse,
   MyFestsResponse,
+  TransferOwnershipRequest,
   UpdateFestRequest,
+  UpdateMemberRolesRequest,
 } from "@/types/fests";
 
 export const festsService = {
@@ -100,12 +104,46 @@ export const festsService = {
     return data;
   },
 
+  async bulkAddMembers(
+    slug: string,
+    payload: BulkAddMembersRequest
+  ): Promise<BulkAddMembersResponse> {
+    const { data } = await apiClient.post<BulkAddMembersResponse>(
+      `/fests/${encodeURIComponent(slug)}/members/bulk`,
+      payload
+    );
+    return data;
+  },
+
+  async updateMemberRoles(
+    slug: string,
+    memberId: string,
+    payload: UpdateMemberRolesRequest
+  ): Promise<MemberResponse> {
+    const { data } = await apiClient.patch<MemberResponse>(
+      `/fests/${encodeURIComponent(slug)}/members/${encodeURIComponent(memberId)}`,
+      payload
+    );
+    return data;
+  },
+
   async removeMember(
     slug: string,
     memberId: string
   ): Promise<SimpleMessageResponse> {
     const { data } = await apiClient.delete<SimpleMessageResponse>(
       `/fests/${encodeURIComponent(slug)}/members/${encodeURIComponent(memberId)}`
+    );
+    return data;
+  },
+
+  async transferOwnership(
+    slug: string,
+    payload: TransferOwnershipRequest
+  ): Promise<FestResponse> {
+    const { data } = await apiClient.post<FestResponse>(
+      `/fests/${encodeURIComponent(slug)}/transfer-ownership`,
+      payload
     );
     return data;
   },

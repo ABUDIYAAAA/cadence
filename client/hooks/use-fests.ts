@@ -5,6 +5,8 @@ import { festsService } from "@/services/fests.service";
 import type { ApiError, SimpleMessageResponse } from "@/types/api";
 import type {
   AddMemberRequest,
+  BulkAddMembersRequest,
+  BulkAddMembersResponse,
   CheckSlugResponse,
   CreateFestRequest,
   FestResponse,
@@ -12,7 +14,9 @@ import type {
   LogoUploadResponse,
   MemberResponse,
   MyFestResponse,
+  TransferOwnershipRequest,
   UpdateFestRequest,
+  UpdateMemberRolesRequest,
 } from "@/types/fests";
 
 export const FESTS_QUERY_KEYS = {
@@ -142,12 +146,58 @@ export function useAddFestMember(slug: string) {
   });
 }
 
+export function useBulkAddFestMembers(slug: string) {
+  const queryClient = useQueryClient();
+
+  return useMutation<BulkAddMembersResponse, ApiError, BulkAddMembersRequest>({
+    mutationFn: (payload) => festsService.bulkAddMembers(slug, payload),
+    onSuccess: () => {
+      queryClient.invalidateQueries({
+        queryKey: FESTS_QUERY_KEYS.members(slug),
+      });
+    },
+  });
+}
+
+export function useUpdateFestMemberRoles(slug: string) {
+  const queryClient = useQueryClient();
+
+  return useMutation<
+    MemberResponse,
+    ApiError,
+    { memberId: string; payload: UpdateMemberRolesRequest }
+  >({
+    mutationFn: ({ memberId, payload }) =>
+      festsService.updateMemberRoles(slug, memberId, payload),
+    onSuccess: () => {
+      queryClient.invalidateQueries({
+        queryKey: FESTS_QUERY_KEYS.members(slug),
+      });
+    },
+  });
+}
+
 export function useRemoveFestMember(slug: string) {
   const queryClient = useQueryClient();
 
   return useMutation<SimpleMessageResponse, ApiError, string>({
     mutationFn: (memberId) => festsService.removeMember(slug, memberId),
     onSuccess: () => {
+      queryClient.invalidateQueries({
+        queryKey: FESTS_QUERY_KEYS.members(slug),
+      });
+    },
+  });
+}
+
+export function useTransferFestOwnership(slug: string) {
+  const queryClient = useQueryClient();
+
+  return useMutation<FestResponse, ApiError, TransferOwnershipRequest>({
+    mutationFn: (payload) => festsService.transferOwnership(slug, payload),
+    onSuccess: (updated) => {
+      queryClient.invalidateQueries({ queryKey: FESTS_QUERY_KEYS.mine() });
+      queryClient.setQueryData(FESTS_QUERY_KEYS.detail(updated.slug), updated);
       queryClient.invalidateQueries({
         queryKey: FESTS_QUERY_KEYS.members(slug),
       });

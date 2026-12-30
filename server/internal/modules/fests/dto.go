@@ -55,6 +55,33 @@ type TransferOwnershipRequest struct {
 	MemberID string `json:"member_id"`
 }
 
+type CreateRoleRequest struct {
+	Name        string   `json:"name"`
+	IsOrganiser bool     `json:"is_organiser"`
+	Permissions []string `json:"permissions"`
+}
+
+type UpdateRoleRequest struct {
+	Name        *string  `json:"name,omitempty"`
+	IsOrganiser *bool    `json:"is_organiser,omitempty"`
+	Permissions []string `json:"permissions,omitempty"`
+	// SetPermissions distinguishes omitting permissions from explicitly clearing them to [].
+	HasPermissions bool `json:"-"`
+}
+
+type PermissionResponse struct {
+	Key         string `json:"key"`
+	Description string `json:"description"`
+}
+
+type PermissionsResponse struct {
+	Permissions []PermissionResponse `json:"permissions"`
+}
+
+type RolesResponse struct {
+	Roles []GroupResponse `json:"roles"`
+}
+
 type CheckSlugResponse struct {
 	Slug       string  `json:"slug"`
 	Valid      bool    `json:"valid"`

@@ -143,7 +143,9 @@ func (r *Repository) CreateFest(
 			($1, 'fest.events.update'),
 			($1, 'fest.events.delete'),
 			($1, 'fest.teams.read'),
-			($1, 'fest.teams.manage')
+			($1, 'fest.teams.manage'),
+			($1, 'fest.registrations.read'),
+			($1, 'fest.registrations.manage')
 	`
 	if _, err := tx.Exec(ctx, grantOrganiserPermsQ, organiserGroupID); err != nil {
 		return nil, fmt.Errorf("grant organiser group permissions: %w", err)
@@ -156,7 +158,7 @@ func (r *Repository) CreateFest(
 	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO fest_group_permissions (group_id, permission_key)
-		VALUES ($1, 'fest.read'), ($1, 'fest.sponsors.read'), ($1, 'fest.events.read'), ($1, 'fest.teams.read')
+		VALUES ($1, 'fest.read'), ($1, 'fest.sponsors.read'), ($1, 'fest.events.read'), ($1, 'fest.teams.read'), ($1, 'fest.registrations.read')
 	`, volunteerGroupID); err != nil {
 		return nil, fmt.Errorf("grant volunteer group permissions: %w", err)
 	}

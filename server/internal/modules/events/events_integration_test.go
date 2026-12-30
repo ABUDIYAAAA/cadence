@@ -108,11 +108,12 @@ func TestEventsSponsorsTeams_FullStackWithTestcontainers(t *testing.T) {
 	part1ID, authPart1 := seedUser("p1@example.com", "Player One")
 	part2ID, authPart2 := seedUser("p2@example.com", "Player Two")
 	part3ID, authPart3 := seedUser("p3@example.com", "Player Three")
+	_, authPart4 := seedUser("p4@example.com", "Player Four")
 	_, authOutsider := seedUser("outsider@example.com", "Outsider User")
 
-	// Create fest with explicit date boundaries: Oct 10..Oct 15, 2026, active so participants can view it.
-	festStart := time.Date(2026, 10, 10, 0, 0, 0, 0, time.UTC)
-	festEnd := time.Date(2026, 10, 15, 23, 59, 0, 0, time.UTC)
+	// Create fest with explicit future date boundaries relative to now, active so members can view it.
+	festStart := time.Now().UTC().Truncate(time.Second).Add(24 * time.Hour)
+	festEnd := festStart.Add(5 * 24 * time.Hour)
 
 	createFestBody, _ := json.Marshal(map[string]any{
 		"name":       "MegaFest 2026",
@@ -165,6 +166,9 @@ func TestEventsSponsorsTeams_FullStackWithTestcontainers(t *testing.T) {
 	}
 	orgMember := addMember("org@example.com", "")
 	part1Member := addMember("p1@example.com", partRoleID)
+	_ = addMember("p2@example.com", partRoleID)
+	_ = addMember("p3@example.com", partRoleID)
+	_ = addMember("p4@example.com", partRoleID)
 
 	// Start shared multi-kind WebP media worker (sponsor logos + event banners) on real RabbitMQ + MinIO.
 	mediaBroker, err := amqpqueue.NewAMQPBroker(amqpqueue.Config{
@@ -400,8 +404,9 @@ func TestEventsSponsorsTeams_FullStackWithTestcontainers(t *testing.T) {
 			t.Fatalf("expected 200 for allowlisted role on restricted event, got %d body=%s", p1Rec.Code, p1Rec.Body.String())
 		}
 
-		// Lazy email signs in later -> ClaimPendingAllowlist -> gets 200.
+		// Lazy email added to fest as participant & signs in later -> ClaimPendingAllowlist -> gets 200.
 		vipID, authVIP := seedUser(lazyVIP, "VIP Guest")
+		_ = addMember(lazyVIP, partRoleID)
 		if err := eventsSvc.ClaimPendingAllowlist(ctx, vipID, lazyVIP); err != nil {
 			t.Fatalf("ClaimPendingAllowlist: %v", err)
 		}
@@ -525,9 +530,9 @@ func TestEventsSponsorsTeams_FullStackWithTestcontainers(t *testing.T) {
 			t.Fatalf("player 3 join after unlock status=%d body=%s", j3OKRec.Code, j3OKRec.Body.String())
 		}
 
-		// Now at max_team_size=3 -> outsider join rejected with 409 ErrTeamFull.
+		// Now at max_team_size=3 -> Player 4 join rejected with 409 ErrTeamFull.
 		jFull := httptest.NewRequest(http.MethodPost, baseURL+"/join", bytes.NewReader([]byte(`{"join_code":"`+team.JoinCode+`"}`)))
-		authOutsider(jFull)
+		authPart4(jFull)
 		jFullRec := httptest.NewRecorder()
 		r.ServeHTTP(jFullRec, jFull)
 		if jFullRec.Code != http.StatusConflict {
@@ -572,6 +577,225 @@ func TestEventsSponsorsTeams_FullStackWithTestcontainers(t *testing.T) {
 			)
 		`).Scan(&auditCnt); err != nil || auditCnt != 8 {
 			t.Fatalf("expected all 8 distinct sponsor/event/team audit types in outbox_events, got %d err=%v", auditCnt, err)
+		}
+	})
+
+	// 5. Event registrations: fest-membership gate, solo capacity/waitlist, auto_fifo vs manual promotion,
+	//    allow_reregister preference, team registration + approval capacity check, and disband_team_on_cancel.
+	t.Run("event registrations, preferences, capacity/waitlist promotion, and team registration approval", func(t *testing.T) {
+		// Create a solo event with max_capacity=1, waitlist_enabled=true, reg_start in the past, reg_end=event.EndTime.
+		now := time.Now().UTC()
+		soloStart := festStart.Add(4 * time.Hour)
+		soloEnd := festEnd.Add(-1 * time.Hour)
+		regStart := now.Add(-1 * time.Hour)
+		regEnd := soloEnd
+
+		soloBody, _ := json.Marshal(map[string]any{
+			"name":               "Solo Speedrun",
+			"start_time":         soloStart,
+			"end_time":           soloEnd,
+			"reg_start":          regStart,
+			"reg_end":            regEnd,
+			"max_capacity":       1,
+			"waitlist_enabled":   true,
+			"status":             "published",
+			"visibility":         "public",
+			"participation_mode": "solo",
+			"preferences": map[string]any{
+				"waitlist_promotion_mode": "manual",
+				"allow_reregister":        false,
+			},
+		})
+		reqSolo := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+fest.Slug+"/events", bytes.NewReader(soloBody))
+		authOrg(reqSolo)
+		recSolo := httptest.NewRecorder()
+		r.ServeHTTP(recSolo, reqSolo)
+		if recSolo.Code != http.StatusCreated {
+			t.Fatalf("create solo event status=%d body=%s", recSolo.Code, recSolo.Body.String())
+		}
+		var soloEv EventResponse
+		_ = json.Unmarshal(recSolo.Body.Bytes(), &soloEv)
+
+		regBase := "/api/v3/fests/" + fest.Slug + "/events/" + soloEv.Slug + "/registrations"
+
+		// Outsider (not a fest member) is blocked with 403 even on a public event.
+		outReg := httptest.NewRequest(http.MethodPost, regBase, nil)
+		authOutsider(outReg)
+		outRegRec := httptest.NewRecorder()
+		r.ServeHTTP(outRegRec, outReg)
+		if outRegRec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for non-fest-member registration, got %d body=%s", outRegRec.Code, outRegRec.Body.String())
+		}
+
+		// Player 1 registers -> confirmed (1/1).
+		r1 := httptest.NewRequest(http.MethodPost, regBase, nil)
+		authPart1(r1)
+		r1Rec := httptest.NewRecorder()
+		r.ServeHTTP(r1Rec, r1)
+		if r1Rec.Code != http.StatusCreated {
+			t.Fatalf("p1 solo register status=%d body=%s", r1Rec.Code, r1Rec.Body.String())
+		}
+		var reg1 RegistrationResponse
+		_ = json.Unmarshal(r1Rec.Body.Bytes(), &reg1)
+		if reg1.Status != RegStatusConfirmed {
+			t.Fatalf("expected p1 confirmed, got %s", reg1.Status)
+		}
+
+		// Player 2 registers -> waitlisted (capacity 1 full, waitlist enabled).
+		r2 := httptest.NewRequest(http.MethodPost, regBase, nil)
+		authPart2(r2)
+		r2Rec := httptest.NewRecorder()
+		r.ServeHTTP(r2Rec, r2)
+		if r2Rec.Code != http.StatusCreated {
+			t.Fatalf("p2 solo register status=%d body=%s", r2Rec.Code, r2Rec.Body.String())
+		}
+		var reg2 RegistrationResponse
+		_ = json.Unmarshal(r2Rec.Body.Bytes(), &reg2)
+		if reg2.Status != RegStatusWaitlisted {
+			t.Fatalf("expected p2 waitlisted, got %s", reg2.Status)
+		}
+
+		// Manual mode: Player 1 cancels -> Player 2 stays waitlisted until organiser manually promotes.
+		c1 := httptest.NewRequest(http.MethodPost, regBase+"/"+reg1.ID+"/cancel", nil)
+		authPart1(c1)
+		c1Rec := httptest.NewRecorder()
+		r.ServeHTTP(c1Rec, c1)
+		if c1Rec.Code != http.StatusOK {
+			t.Fatalf("p1 cancel status=%d body=%s", c1Rec.Code, c1Rec.Body.String())
+		}
+		var c1Resp CancelRegistrationResponse
+		_ = json.Unmarshal(c1Rec.Body.Bytes(), &c1Resp)
+		if c1Resp.AutoPromoted != nil {
+			t.Fatalf("expected no auto-promotion in manual mode, got %+v", c1Resp.AutoPromoted)
+		}
+
+		// allow_reregister=false -> Player 1 cannot re-register (409).
+		re1 := httptest.NewRequest(http.MethodPost, regBase, nil)
+		authPart1(re1)
+		re1Rec := httptest.NewRecorder()
+		r.ServeHTTP(re1Rec, re1)
+		if re1Rec.Code != http.StatusConflict {
+			t.Fatalf("expected 409 when allow_reregister=false, got %d body=%s", re1Rec.Code, re1Rec.Body.String())
+		}
+
+		// Organiser manually promotes Player 2 -> confirmed.
+		prom2 := httptest.NewRequest(http.MethodPost, regBase+"/"+reg2.ID+"/promote", nil)
+		authOrg(prom2)
+		prom2Rec := httptest.NewRecorder()
+		r.ServeHTTP(prom2Rec, prom2)
+		if prom2Rec.Code != http.StatusOK {
+			t.Fatalf("manual promote p2 status=%d body=%s", prom2Rec.Code, prom2Rec.Body.String())
+		}
+
+		// Flip event preferences to waitlist_promotion_mode=auto_fifo, allow_reregister=true!
+		prefPatch := httptest.NewRequest(http.MethodPatch, "/api/v3/fests/"+fest.Slug+"/events/"+soloEv.Slug+"/preferences",
+			bytes.NewReader([]byte(`{"waitlist_promotion_mode":"auto_fifo","allow_reregister":true}`)))
+		authOrg(prefPatch)
+		prefPatchRec := httptest.NewRecorder()
+		r.ServeHTTP(prefPatchRec, prefPatch)
+		if prefPatchRec.Code != http.StatusOK {
+			t.Fatalf("patch event preferences status=%d body=%s", prefPatchRec.Code, prefPatchRec.Body.String())
+		}
+
+		// Player 3 joins waitlist; Player 2 cancels -> Player 3 is auto-promoted atomically!
+		r3 := httptest.NewRequest(http.MethodPost, regBase, nil)
+		authPart3(r3)
+		r3Rec := httptest.NewRecorder()
+		r.ServeHTTP(r3Rec, r3)
+		var reg3 RegistrationResponse
+		_ = json.Unmarshal(r3Rec.Body.Bytes(), &reg3)
+		if reg3.Status != RegStatusWaitlisted {
+			t.Fatalf("expected p3 waitlisted, got %s", reg3.Status)
+		}
+
+		c2 := httptest.NewRequest(http.MethodPost, regBase+"/"+reg2.ID+"/cancel", nil)
+		authPart2(c2)
+		c2Rec := httptest.NewRecorder()
+		r.ServeHTTP(c2Rec, c2)
+		if c2Rec.Code != http.StatusOK {
+			t.Fatalf("p2 cancel status=%d body=%s", c2Rec.Code, c2Rec.Body.String())
+		}
+		var c2Resp CancelRegistrationResponse
+		_ = json.Unmarshal(c2Rec.Body.Bytes(), &c2Resp)
+		if c2Resp.AutoPromoted == nil || c2Resp.AutoPromoted.ID != reg3.ID || c2Resp.AutoPromoted.Status != RegStatusConfirmed {
+			t.Fatalf("expected p3 auto-promoted in auto_fifo mode, got %+v", c2Resp.AutoPromoted)
+		}
+
+		// Team registration with teams_require_approval=true & max_capacity=1:
+		// Configure hackathon event (teamEvent) with max_capacity=1, waitlist_enabled=true, disband_team_on_cancel=true.
+		updHack := httptest.NewRequest(http.MethodPatch, "/api/v3/fests/"+fest.Slug+"/events/"+teamEvent.Slug,
+			bytes.NewReader([]byte(`{"max_capacity":1,"waitlist_enabled":true,"preferences":{"disband_team_on_cancel":true}}`)))
+		authOrg(updHack)
+		updHackRec := httptest.NewRecorder()
+		r.ServeHTTP(updHackRec, updHack)
+		if updHackRec.Code != http.StatusOK {
+			t.Fatalf("update teamEvent cap status=%d body=%s", updHackRec.Code, updHackRec.Body.String())
+		}
+
+		tBase := "/api/v3/fests/" + fest.Slug + "/events/" + teamEvent.Slug + "/teams"
+		tRegBase := "/api/v3/fests/" + fest.Slug + "/events/" + teamEvent.Slug + "/registrations"
+
+		// Team A (p1 + p2) creates & submits -> pending_approval (does NOT consume capacity).
+		ctA := httptest.NewRequest(http.MethodPost, tBase, bytes.NewReader([]byte(`{"name":"Team Alpha"}`)))
+		authPart1(ctA)
+		ctARec := httptest.NewRecorder()
+		r.ServeHTTP(ctARec, ctA)
+		var teamA TeamResponse
+		_ = json.Unmarshal(ctARec.Body.Bytes(), &teamA)
+
+		// Submitting before min_team_size=2 -> 409.
+		subEarly := httptest.NewRequest(http.MethodPost, tBase+"/"+teamA.ID+"/register", nil)
+		authPart1(subEarly)
+		subEarlyRec := httptest.NewRecorder()
+		r.ServeHTTP(subEarlyRec, subEarly)
+		if subEarlyRec.Code != http.StatusConflict {
+			t.Fatalf("expected 409 submitting team below min_team_size, got %d", subEarlyRec.Code)
+		}
+
+		// p2 joins Team A -> now 2 members -> leader submits -> pending_approval.
+		jp2 := httptest.NewRequest(http.MethodPost, tBase+"/join", bytes.NewReader([]byte(`{"join_code":"`+teamA.JoinCode+`"}`)))
+		authPart2(jp2)
+		r.ServeHTTP(httptest.NewRecorder(), jp2)
+
+		subA := httptest.NewRequest(http.MethodPost, tBase+"/"+teamA.ID+"/register", nil)
+		authPart1(subA)
+		subARec := httptest.NewRecorder()
+		r.ServeHTTP(subARec, subA)
+		if subARec.Code != http.StatusCreated {
+			t.Fatalf("submit team A status=%d body=%s", subARec.Code, subARec.Body.String())
+		}
+		var regA RegistrationResponse
+		_ = json.Unmarshal(subARec.Body.Bytes(), &regA)
+		if regA.Status != RegStatusPendingApproval {
+			t.Fatalf("expected pending_approval, got %s", regA.Status)
+		}
+
+		// Organiser approves Team A registration -> confirmed (1/1 capacity consumed).
+		revA := httptest.NewRequest(http.MethodPatch, tRegBase+"/"+regA.ID+"/review", bytes.NewReader([]byte(`{"status":"approved"}`)))
+		authOrg(revA)
+		revARec := httptest.NewRecorder()
+		r.ServeHTTP(revARec, revA)
+		if revARec.Code != http.StatusOK {
+			t.Fatalf("approve reg A status=%d body=%s", revARec.Code, revARec.Body.String())
+		}
+		var approvedA RegistrationResponse
+		_ = json.Unmarshal(revARec.Body.Bytes(), &approvedA)
+		if approvedA.Status != RegStatusConfirmed {
+			t.Fatalf("expected confirmed after approval, got %s", approvedA.Status)
+		}
+
+		// Leader cancels Team A registration with disband_team_on_cancel=true -> team disbanded!
+		canA := httptest.NewRequest(http.MethodPost, tRegBase+"/"+regA.ID+"/cancel", nil)
+		authPart1(canA)
+		canARec := httptest.NewRecorder()
+		r.ServeHTTP(canARec, canA)
+		if canARec.Code != http.StatusOK {
+			t.Fatalf("cancel reg A status=%d body=%s", canARec.Code, canARec.Body.String())
+		}
+		var canAResp CancelRegistrationResponse
+		_ = json.Unmarshal(canARec.Body.Bytes(), &canAResp)
+		if !canAResp.TeamDisbanded {
+			t.Fatalf("expected team_disbanded=true when disband_team_on_cancel=true, got %+v", canAResp)
 		}
 	})
 }

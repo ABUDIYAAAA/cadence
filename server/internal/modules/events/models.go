@@ -21,7 +21,24 @@ const (
 	TeamStatusPending  = "pending"
 	TeamStatusApproved = "approved"
 	TeamStatusRejected = "rejected"
+
+	WaitlistPromoteManual   = "manual"
+	WaitlistPromoteAutoFIFO = "auto_fifo"
+
+	RegStatusPendingApproval = "pending_approval"
+	RegStatusConfirmed       = "confirmed"
+	RegStatusWaitlisted      = "waitlisted"
+	RegStatusCancelled       = "cancelled"
+	RegStatusRejected        = "rejected"
 )
+
+type EventPreferences struct {
+	EventID               string
+	WaitlistPromotionMode string
+	AllowReregister       bool
+	DisbandTeamOnCancel   bool
+	UpdatedAt             time.Time
+}
 
 type Event struct {
 	ID                   string
@@ -32,6 +49,10 @@ type Event struct {
 	Venue                string
 	StartTime            time.Time
 	EndTime              time.Time
+	RegStart             *time.Time
+	RegEnd               *time.Time
+	MaxCapacity          *int
+	WaitlistEnabled      bool
 	BannerURL            *string
 	BannerKey            *string
 	BannerStatus         string
@@ -44,6 +65,7 @@ type Event struct {
 	TeamsRequireApproval bool
 	AllowMultipleTeams   bool
 	CreatedBy            string
+	Preferences          EventPreferences
 	POCs                 []POC
 	Sponsors             []LinkedSponsor
 	AllowedUsers         []AllowedUser
@@ -102,4 +124,24 @@ type TeamMember struct {
 	Name     string
 	IsLeader bool
 	JoinedAt time.Time
+}
+
+type Registration struct {
+	ID              string
+	EventID         string
+	UserID          *string
+	UserEmail       *string
+	UserName        *string
+	TeamID          *string
+	TeamName        *string
+	RegisteredBy    string
+	Status          string
+	RejectionReason *string
+	ReviewedBy      *string
+	ReviewedAt      *time.Time
+	CancelledAt     *time.Time
+	CancelledBy     *string
+	PromotedAt      *time.Time
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
 }

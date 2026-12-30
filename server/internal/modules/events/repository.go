@@ -34,6 +34,16 @@ var (
 	ErrCannotKickLeader      = errors.New("cannot kick the team leader; transfer leadership or disband instead")
 	ErrTeamSizeOutOfBounds   = errors.New("team member count does not satisfy event min/max team size")
 	ErrOnlyLeaderOrOrganiser = errors.New("only the team leader or an event organiser can perform this action")
+	ErrRegistrationNotFound  = errors.New("registration not found")
+	ErrAlreadyRegistered     = errors.New("already registered for this event")
+	ErrReregisterNotAllowed  = errors.New("re-registration is not allowed for this event after cancellation")
+	ErrEventFull             = errors.New("event has reached maximum capacity")
+	ErrRegistrationClosed    = errors.New("event registration is not currently open")
+	ErrSoloEventOnly         = errors.New("direct user registration is only for solo events; create or join a team instead")
+	ErrTeamEventOnly         = errors.New("team registration is only for team events")
+	ErrNotWaitlisted         = errors.New("registration is not waitlisted")
+	ErrCannotCancelStatus    = errors.New("registration cannot be cancelled in its current status")
+	ErrCannotReviewStatus    = errors.New("registration is not pending approval")
 )
 
 type Repository struct {
@@ -54,6 +64,7 @@ func (r *Repository) CreateEvent(
 	ctx context.Context,
 	fest *fests.Fest,
 	ev Event,
+	prefs *EventPreferencesRequest,
 	pocMemberIDs, sponsorIDs, allowedEmails, allowedRoleIDs []string,
 ) (*Event, error) {
 	tx, err := r.db.Begin(ctx)
@@ -66,20 +77,24 @@ func (r *Repository) CreateEvent(
 	err = tx.QueryRow(ctx, `
 		INSERT INTO events (
 			id, fest_id, slug, name, description, venue, start_time, end_time,
+			reg_start, reg_end, max_capacity, waitlist_enabled,
 			status, visibility, participation_mode, can_form_teams,
 			min_team_size, max_team_size, teams_require_approval, allow_multiple_teams, created_by
 		)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
 		RETURNING id, fest_id, slug, name, description, venue, start_time, end_time,
+		          reg_start, reg_end, max_capacity, waitlist_enabled,
 		          banner_url, banner_key, banner_status, status, visibility,
 		          participation_mode, can_form_teams, min_team_size, max_team_size,
 		          teams_require_approval, allow_multiple_teams, created_by, created_at, updated_at
 	`,
 		ev.ID, fest.ID, ev.Slug, ev.Name, ev.Description, ev.Venue, ev.StartTime, ev.EndTime,
+		ev.RegStart, ev.RegEnd, ev.MaxCapacity, ev.WaitlistEnabled,
 		ev.Status, ev.Visibility, ev.ParticipationMode, ev.CanFormTeams,
 		ev.MinTeamSize, ev.MaxTeamSize, ev.TeamsRequireApproval, ev.AllowMultipleTeams, ev.CreatedBy,
 	).Scan(
 		&out.ID, &out.FestID, &out.Slug, &out.Name, &out.Description, &out.Venue, &out.StartTime, &out.EndTime,
+		&out.RegStart, &out.RegEnd, &out.MaxCapacity, &out.WaitlistEnabled,
 		&out.BannerURL, &out.BannerKey, &out.BannerStatus, &out.Status, &out.Visibility,
 		&out.ParticipationMode, &out.CanFormTeams, &out.MinTeamSize, &out.MaxTeamSize,
 		&out.TeamsRequireApproval, &out.AllowMultipleTeams, &out.CreatedBy, &out.CreatedAt, &out.UpdatedAt,
@@ -87,6 +102,19 @@ func (r *Repository) CreateEvent(
 	if err != nil {
 		return nil, mapPgError(err, "insert event")
 	}
+
+	var mode *string
+	var allowRereg, disbandOnCancel *bool
+	if prefs != nil {
+		mode = prefs.WaitlistPromotionMode
+		allowRereg = prefs.AllowReregister
+		disbandOnCancel = prefs.DisbandTeamOnCancel
+	}
+	ep, err := upsertEventPreferencesTx(ctx, tx, out.ID, mode, allowRereg, disbandOnCancel)
+	if err != nil {
+		return nil, err
+	}
+	out.Preferences = *ep
 
 	if err := replacePOCsTx(ctx, tx, fest.ID, fest.OwnerID, out.ID, pocMemberIDs); err != nil {
 		return nil, err
@@ -136,17 +164,25 @@ func (r *Repository) GetEventBySlug(ctx context.Context, festID, eventSlug strin
 
 	var out Event
 	err = tx.QueryRow(ctx, `
-		SELECT id, fest_id, slug, name, description, venue, start_time, end_time,
-		       banner_url, banner_key, banner_status, status, visibility,
-		       participation_mode, can_form_teams, min_team_size, max_team_size,
-		       teams_require_approval, allow_multiple_teams, created_by, created_at, updated_at
-		FROM events
-		WHERE fest_id = $1 AND slug = $2
+		SELECT e.id, e.fest_id, e.slug, e.name, e.description, e.venue, e.start_time, e.end_time,
+		       e.reg_start, e.reg_end, e.max_capacity, e.waitlist_enabled,
+		       e.banner_url, e.banner_key, e.banner_status, e.status, e.visibility,
+		       e.participation_mode, e.can_form_teams, e.min_team_size, e.max_team_size,
+		       e.teams_require_approval, e.allow_multiple_teams, e.created_by, e.created_at, e.updated_at,
+		       COALESCE(ep.waitlist_promotion_mode, 'manual'),
+		       COALESCE(ep.allow_reregister, TRUE),
+		       COALESCE(ep.disband_team_on_cancel, FALSE),
+		       COALESCE(ep.updated_at, e.updated_at)
+		FROM events e
+		LEFT JOIN event_preferences ep ON ep.event_id = e.id
+		WHERE e.fest_id = $1 AND e.slug = $2
 	`, festID, eventSlug).Scan(
 		&out.ID, &out.FestID, &out.Slug, &out.Name, &out.Description, &out.Venue, &out.StartTime, &out.EndTime,
+		&out.RegStart, &out.RegEnd, &out.MaxCapacity, &out.WaitlistEnabled,
 		&out.BannerURL, &out.BannerKey, &out.BannerStatus, &out.Status, &out.Visibility,
 		&out.ParticipationMode, &out.CanFormTeams, &out.MinTeamSize, &out.MaxTeamSize,
 		&out.TeamsRequireApproval, &out.AllowMultipleTeams, &out.CreatedBy, &out.CreatedAt, &out.UpdatedAt,
+		&out.Preferences.WaitlistPromotionMode, &out.Preferences.AllowReregister, &out.Preferences.DisbandTeamOnCancel, &out.Preferences.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -154,6 +190,7 @@ func (r *Repository) GetEventBySlug(ctx context.Context, festID, eventSlug strin
 		}
 		return nil, fmt.Errorf("get event by slug: %w", err)
 	}
+	out.Preferences.EventID = out.ID
 
 	if err := hydrateEventTx(ctx, tx, &out, includeAllowlist); err != nil {
 		return nil, err
@@ -169,32 +206,50 @@ func (r *Repository) ListEvents(ctx context.Context, festID, statusFilter string
 	if includeAll {
 		if statusFilter != "" {
 			rows, err = r.db.Query(ctx, `
-				SELECT id, fest_id, slug, name, description, venue, start_time, end_time,
-				       banner_url, banner_key, banner_status, status, visibility,
-				       participation_mode, can_form_teams, min_team_size, max_team_size,
-				       teams_require_approval, allow_multiple_teams, created_by, created_at, updated_at
-				FROM events
-				WHERE fest_id = $1 AND status = $2
-				ORDER BY start_time ASC, created_at ASC
+				SELECT e.id, e.fest_id, e.slug, e.name, e.description, e.venue, e.start_time, e.end_time,
+				       e.reg_start, e.reg_end, e.max_capacity, e.waitlist_enabled,
+				       e.banner_url, e.banner_key, e.banner_status, e.status, e.visibility,
+				       e.participation_mode, e.can_form_teams, e.min_team_size, e.max_team_size,
+				       e.teams_require_approval, e.allow_multiple_teams, e.created_by, e.created_at, e.updated_at,
+				       COALESCE(ep.waitlist_promotion_mode, 'manual'),
+				       COALESCE(ep.allow_reregister, TRUE),
+				       COALESCE(ep.disband_team_on_cancel, FALSE),
+				       COALESCE(ep.updated_at, e.updated_at)
+				FROM events e
+				LEFT JOIN event_preferences ep ON ep.event_id = e.id
+				WHERE e.fest_id = $1 AND e.status = $2
+				ORDER BY e.start_time ASC, e.created_at ASC
 			`, festID, statusFilter)
 		} else {
 			rows, err = r.db.Query(ctx, `
-				SELECT id, fest_id, slug, name, description, venue, start_time, end_time,
-				       banner_url, banner_key, banner_status, status, visibility,
-				       participation_mode, can_form_teams, min_team_size, max_team_size,
-				       teams_require_approval, allow_multiple_teams, created_by, created_at, updated_at
-				FROM events
-				WHERE fest_id = $1
-				ORDER BY start_time ASC, created_at ASC
+				SELECT e.id, e.fest_id, e.slug, e.name, e.description, e.venue, e.start_time, e.end_time,
+				       e.reg_start, e.reg_end, e.max_capacity, e.waitlist_enabled,
+				       e.banner_url, e.banner_key, e.banner_status, e.status, e.visibility,
+				       e.participation_mode, e.can_form_teams, e.min_team_size, e.max_team_size,
+				       e.teams_require_approval, e.allow_multiple_teams, e.created_by, e.created_at, e.updated_at,
+				       COALESCE(ep.waitlist_promotion_mode, 'manual'),
+				       COALESCE(ep.allow_reregister, TRUE),
+				       COALESCE(ep.disband_team_on_cancel, FALSE),
+				       COALESCE(ep.updated_at, e.updated_at)
+				FROM events e
+				LEFT JOIN event_preferences ep ON ep.event_id = e.id
+				WHERE e.fest_id = $1
+				ORDER BY e.start_time ASC, e.created_at ASC
 			`, festID)
 		}
 	} else {
 		rows, err = r.db.Query(ctx, `
 			SELECT e.id, e.fest_id, e.slug, e.name, e.description, e.venue, e.start_time, e.end_time,
+			       e.reg_start, e.reg_end, e.max_capacity, e.waitlist_enabled,
 			       e.banner_url, e.banner_key, e.banner_status, e.status, e.visibility,
 			       e.participation_mode, e.can_form_teams, e.min_team_size, e.max_team_size,
-			       e.teams_require_approval, e.allow_multiple_teams, e.created_by, e.created_at, e.updated_at
+			       e.teams_require_approval, e.allow_multiple_teams, e.created_by, e.created_at, e.updated_at,
+			       COALESCE(ep.waitlist_promotion_mode, 'manual'),
+			       COALESCE(ep.allow_reregister, TRUE),
+			       COALESCE(ep.disband_team_on_cancel, FALSE),
+			       COALESCE(ep.updated_at, e.updated_at)
 			FROM events e
+			LEFT JOIN event_preferences ep ON ep.event_id = e.id
 			WHERE e.fest_id = $1
 			  AND e.status = 'published'
 			  AND (
@@ -227,12 +282,15 @@ func (r *Repository) ListEvents(ctx context.Context, festID, statusFilter string
 		var ev Event
 		if err := rows.Scan(
 			&ev.ID, &ev.FestID, &ev.Slug, &ev.Name, &ev.Description, &ev.Venue, &ev.StartTime, &ev.EndTime,
+			&ev.RegStart, &ev.RegEnd, &ev.MaxCapacity, &ev.WaitlistEnabled,
 			&ev.BannerURL, &ev.BannerKey, &ev.BannerStatus, &ev.Status, &ev.Visibility,
 			&ev.ParticipationMode, &ev.CanFormTeams, &ev.MinTeamSize, &ev.MaxTeamSize,
 			&ev.TeamsRequireApproval, &ev.AllowMultipleTeams, &ev.CreatedBy, &ev.CreatedAt, &ev.UpdatedAt,
+			&ev.Preferences.WaitlistPromotionMode, &ev.Preferences.AllowReregister, &ev.Preferences.DisbandTeamOnCancel, &ev.Preferences.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan event: %w", err)
 		}
+		ev.Preferences.EventID = ev.ID
 		events = append(events, ev)
 	}
 	if err := rows.Err(); err != nil {
@@ -285,6 +343,7 @@ func (r *Repository) UpdateEvent(
 	ctx context.Context,
 	fest *fests.Fest,
 	ev Event,
+	prefs *EventPreferencesRequest,
 	hasPOCs bool, pocMemberIDs []string,
 	hasSponsors bool, sponsorIDs []string,
 	hasAllowedEmails bool, allowedEmails []string,
@@ -305,26 +364,33 @@ func (r *Repository) UpdateEvent(
 		    venue = $6,
 		    start_time = $7,
 		    end_time = $8,
-		    status = $9,
-		    visibility = $10,
-		    participation_mode = $11,
-		    can_form_teams = $12,
-		    min_team_size = $13,
-		    max_team_size = $14,
-		    teams_require_approval = $15,
-		    allow_multiple_teams = $16,
+		    reg_start = $9,
+		    reg_end = $10,
+		    max_capacity = $11,
+		    waitlist_enabled = $12,
+		    status = $13,
+		    visibility = $14,
+		    participation_mode = $15,
+		    can_form_teams = $16,
+		    min_team_size = $17,
+		    max_team_size = $18,
+		    teams_require_approval = $19,
+		    allow_multiple_teams = $20,
 		    updated_at = CURRENT_TIMESTAMP
 		WHERE id = $1 AND fest_id = $2
 		RETURNING id, fest_id, slug, name, description, venue, start_time, end_time,
+		          reg_start, reg_end, max_capacity, waitlist_enabled,
 		          banner_url, banner_key, banner_status, status, visibility,
 		          participation_mode, can_form_teams, min_team_size, max_team_size,
 		          teams_require_approval, allow_multiple_teams, created_by, created_at, updated_at
 	`,
 		ev.ID, fest.ID, ev.Slug, ev.Name, ev.Description, ev.Venue, ev.StartTime, ev.EndTime,
+		ev.RegStart, ev.RegEnd, ev.MaxCapacity, ev.WaitlistEnabled,
 		ev.Status, ev.Visibility, ev.ParticipationMode, ev.CanFormTeams,
 		ev.MinTeamSize, ev.MaxTeamSize, ev.TeamsRequireApproval, ev.AllowMultipleTeams,
 	).Scan(
 		&out.ID, &out.FestID, &out.Slug, &out.Name, &out.Description, &out.Venue, &out.StartTime, &out.EndTime,
+		&out.RegStart, &out.RegEnd, &out.MaxCapacity, &out.WaitlistEnabled,
 		&out.BannerURL, &out.BannerKey, &out.BannerStatus, &out.Status, &out.Visibility,
 		&out.ParticipationMode, &out.CanFormTeams, &out.MinTeamSize, &out.MaxTeamSize,
 		&out.TeamsRequireApproval, &out.AllowMultipleTeams, &out.CreatedBy, &out.CreatedAt, &out.UpdatedAt,
@@ -334,6 +400,20 @@ func (r *Repository) UpdateEvent(
 			return nil, ErrEventNotFound
 		}
 		return nil, mapPgError(err, "update event")
+	}
+
+	if prefs != nil && (prefs.WaitlistPromotionMode != nil || prefs.AllowReregister != nil || prefs.DisbandTeamOnCancel != nil) {
+		ep, err := upsertEventPreferencesTx(ctx, tx, out.ID, prefs.WaitlistPromotionMode, prefs.AllowReregister, prefs.DisbandTeamOnCancel)
+		if err != nil {
+			return nil, err
+		}
+		out.Preferences = *ep
+	} else {
+		ep, err := getEventPreferencesTx(ctx, tx, out.ID, out.UpdatedAt)
+		if err != nil {
+			return nil, err
+		}
+		out.Preferences = *ep
 	}
 
 	if hasPOCs {
@@ -746,6 +826,8 @@ func mapPgError(err error, op string) error {
 			return ErrTeamNameTaken
 		case "uq_event_teams_event_join_code":
 			return ErrInvalidJoinCode
+		case "uq_event_reg_active_user", "uq_event_reg_active_team":
+			return ErrAlreadyRegistered
 		}
 	}
 	return fmt.Errorf("%s: %w", op, err)

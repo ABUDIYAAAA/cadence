@@ -34,6 +34,9 @@ var (
 	ErrTeamsDisabled          = errors.New("team formation is not enabled for this event")
 	ErrEventNotPublished      = errors.New("teams can only be created or joined for published events")
 	ErrInvalidReviewStatus    = errors.New("review status must be approved, rejected, or pending")
+	ErrInvalidRegWindow       = errors.New("reg_end must be on or after reg_start and on or before event end_time")
+	ErrInvalidMaxCapacity     = errors.New("max_capacity must be >= 1")
+	ErrInvalidWaitlistMode    = errors.New("waitlist_promotion_mode must be manual or auto_fifo")
 )
 
 type Service struct {
@@ -61,6 +64,9 @@ func (s *Service) CreateEvent(ctx context.Context, festSlug, userID string, req 
 		return nil, ErrInvalidEventName
 	}
 	if err := validateEventTimes(fest, req.StartTime, req.EndTime); err != nil {
+		return nil, err
+	}
+	if err := validateRegConfig(req.RegStart, req.RegEnd, req.EndTime, req.MaxCapacity, req.Preferences); err != nil {
 		return nil, err
 	}
 
@@ -128,6 +134,10 @@ func (s *Service) CreateEvent(ctx context.Context, festSlug, userID string, req 
 		Venue:                strings.TrimSpace(req.Venue),
 		StartTime:            req.StartTime,
 		EndTime:              req.EndTime,
+		RegStart:             req.RegStart,
+		RegEnd:               req.RegEnd,
+		MaxCapacity:          req.MaxCapacity,
+		WaitlistEnabled:      req.WaitlistEnabled,
 		Status:               status,
 		Visibility:           visibility,
 		ParticipationMode:    mode,
@@ -145,7 +155,7 @@ func (s *Service) CreateEvent(ctx context.Context, festSlug, userID string, req 
 			return nil, err
 		}
 		ev.Slug = slug
-		return s.repo.CreateEvent(ctx, fest, ev, req.POCMemberIDs, req.SponsorIDs, allowedEmails, req.AllowedRoleIDs)
+		return s.repo.CreateEvent(ctx, fest, ev, req.Preferences, req.POCMemberIDs, req.SponsorIDs, allowedEmails, req.AllowedRoleIDs)
 	}
 
 	base := fests.Slugify(name)
@@ -159,7 +169,7 @@ func (s *Service) CreateEvent(ctx context.Context, festSlug, userID string, req 
 	var lastErr error
 	for _, cand := range candidates {
 		ev.Slug = cand
-		created, err := s.repo.CreateEvent(ctx, fest, ev, req.POCMemberIDs, req.SponsorIDs, allowedEmails, req.AllowedRoleIDs)
+		created, err := s.repo.CreateEvent(ctx, fest, ev, req.Preferences, req.POCMemberIDs, req.SponsorIDs, allowedEmails, req.AllowedRoleIDs)
 		if err == nil {
 			return created, nil
 		}
@@ -235,6 +245,21 @@ func (s *Service) UpdateEvent(ctx context.Context, festSlug, eventSlug, userID s
 	if err := validateEventTimes(fest, updated.StartTime, updated.EndTime); err != nil {
 		return nil, err
 	}
+	if req.HasRegStart {
+		updated.RegStart = req.RegStart
+	}
+	if req.HasRegEnd {
+		updated.RegEnd = req.RegEnd
+	}
+	if req.HasMaxCapacity {
+		updated.MaxCapacity = req.MaxCapacity
+	}
+	if req.WaitlistEnabled != nil {
+		updated.WaitlistEnabled = *req.WaitlistEnabled
+	}
+	if err := validateRegConfig(updated.RegStart, updated.RegEnd, updated.EndTime, updated.MaxCapacity, req.Preferences); err != nil {
+		return nil, err
+	}
 	if req.Status != nil {
 		st := strings.ToLower(strings.TrimSpace(*req.Status))
 		if st != StatusDraft && st != StatusPublished && st != StatusArchived {
@@ -292,7 +317,7 @@ func (s *Service) UpdateEvent(ctx context.Context, festSlug, eventSlug, userID s
 	}
 
 	return s.repo.UpdateEvent(
-		ctx, fest, updated,
+		ctx, fest, updated, req.Preferences,
 		req.HasPOCs, req.POCMemberIDs,
 		req.HasSponsors, req.SponsorIDs,
 		req.HasAllowedEmails, allowedEmails,
@@ -400,7 +425,11 @@ func (s *Service) resolveEventForViewer(ctx context.Context, festSlug, eventSlug
 }
 
 func isFestVisibleToNonOrganiser(fest *fests.Fest, access *fests.MemberAccess) bool {
-	if access != nil && (access.IsOwner || access.IsOrganiser) {
+	// Strict fest-membership gate: only members added to the fest can access its events & resources.
+	if access == nil {
+		return false
+	}
+	if access.IsOwner || access.IsOrganiser {
 		return true
 	}
 	if fest.Status == fests.StatusDraft && !fest.Preferences.ShowInDraftToNonOrganisers {
@@ -410,6 +439,26 @@ func isFestVisibleToNonOrganiser(fest *fests.Fest, access *fests.MemberAccess) b
 		return false
 	}
 	return true
+}
+
+func validateRegConfig(regStart, regEnd *time.Time, eventEnd time.Time, maxCap *int, prefs *EventPreferencesRequest) error {
+	if maxCap != nil && *maxCap < 1 {
+		return ErrInvalidMaxCapacity
+	}
+	if regStart != nil && regEnd != nil && regEnd.Before(*regStart) {
+		return ErrInvalidRegWindow
+	}
+	if regEnd != nil && regEnd.After(eventEnd) {
+		return ErrInvalidRegWindow
+	}
+	if prefs != nil && prefs.WaitlistPromotionMode != nil {
+		m := strings.ToLower(strings.TrimSpace(*prefs.WaitlistPromotionMode))
+		if m != WaitlistPromoteManual && m != WaitlistPromoteAutoFIFO {
+			return ErrInvalidWaitlistMode
+		}
+		*prefs.WaitlistPromotionMode = m
+	}
+	return nil
 }
 
 func validateEventTimes(fest *fests.Fest, start, end time.Time) error {

@@ -19,6 +19,20 @@ func RegisterRoutes(r chi.Router, h *Handler, authMiddleware func(http.Handler) 
 			r.Patch("/", h.HandleUpdateEvent)
 			r.Delete("/", h.HandleDeleteEvent)
 			r.Post("/banner", h.HandleUploadBanner)
+			r.Get("/preferences", h.HandleGetEventPreferences)
+			r.Patch("/preferences", h.HandleUpdateEventPreferences)
+
+			r.Route("/registrations", func(r chi.Router) {
+				r.Get("/", h.HandleListRegistrations)
+				r.Get("/mine", h.HandleMyRegistrations)
+				r.Post("/", h.HandleRegisterSolo)
+
+				r.Route("/{regId}", func(r chi.Router) {
+					r.Post("/cancel", h.HandleCancelRegistration)
+					r.Post("/promote", h.HandlePromoteRegistration)
+					r.Patch("/review", h.HandleReviewRegistration)
+				})
+			})
 
 			r.Route("/teams", func(r chi.Router) {
 				r.Get("/", h.HandleListTeams)
@@ -29,6 +43,7 @@ func RegisterRoutes(r chi.Router, h *Handler, authMiddleware func(http.Handler) 
 				r.Route("/{teamId}", func(r chi.Router) {
 					r.Get("/", h.HandleGetTeam)
 					r.Delete("/", h.HandleDisbandTeam)
+					r.Post("/register", h.HandleRegisterTeam)
 					r.Post("/leave", h.HandleLeaveTeam)
 					r.Delete("/members/{userId}", h.HandleKickTeamMember)
 					r.Post("/transfer-leadership", h.HandleTransferLeadership)

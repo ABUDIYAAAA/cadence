@@ -92,6 +92,9 @@ func (h *Handler) HandleUpdateEvent(w http.ResponseWriter, r *http.Request) {
 	}
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(body, &raw); err == nil {
+		_, req.HasRegStart = raw["reg_start"]
+		_, req.HasRegEnd = raw["reg_end"]
+		_, req.HasMaxCapacity = raw["max_capacity"]
 		_, req.HasPOCs = raw["poc_member_ids"]
 		_, req.HasSponsors = raw["sponsor_ids"]
 		_, req.HasAllowedEmails = raw["allowed_emails"]
@@ -166,7 +169,8 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		errors.Is(err, ErrEventNotFound),
 		errors.Is(err, ErrTeamNotFound),
 		errors.Is(err, ErrInvalidJoinCode),
-		errors.Is(err, ErrNotTeamMember):
+		errors.Is(err, ErrNotTeamMember),
+		errors.Is(err, ErrRegistrationNotFound):
 		utils.ErrorJSON(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, ErrForbidden),
 		errors.Is(err, fests.ErrForbidden),
@@ -181,7 +185,13 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		errors.Is(err, ErrMultipleTeamsBlocked),
 		errors.Is(err, ErrLeaderMustTransfer),
 		errors.Is(err, ErrCannotKickLeader),
-		errors.Is(err, ErrTeamSizeOutOfBounds):
+		errors.Is(err, ErrTeamSizeOutOfBounds),
+		errors.Is(err, ErrAlreadyRegistered),
+		errors.Is(err, ErrReregisterNotAllowed),
+		errors.Is(err, ErrEventFull),
+		errors.Is(err, ErrNotWaitlisted),
+		errors.Is(err, ErrCannotCancelStatus),
+		errors.Is(err, ErrCannotReviewStatus):
 		utils.ErrorJSON(w, http.StatusConflict, err.Error())
 	case errors.Is(err, ErrImageTooLarge):
 		utils.ErrorJSON(w, http.StatusRequestEntityTooLarge, err.Error())
@@ -205,7 +215,13 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		errors.Is(err, ErrInvalidTeamName),
 		errors.Is(err, ErrTeamsDisabled),
 		errors.Is(err, ErrEventNotPublished),
-		errors.Is(err, ErrInvalidReviewStatus):
+		errors.Is(err, ErrInvalidReviewStatus),
+		errors.Is(err, ErrInvalidRegWindow),
+		errors.Is(err, ErrInvalidMaxCapacity),
+		errors.Is(err, ErrInvalidWaitlistMode),
+		errors.Is(err, ErrRegistrationClosed),
+		errors.Is(err, ErrSoloEventOnly),
+		errors.Is(err, ErrTeamEventOnly):
 		utils.ErrorJSON(w, http.StatusBadRequest, err.Error())
 	default:
 		utils.ErrorJSON(w, http.StatusInternalServerError, "internal server error")
@@ -265,6 +281,10 @@ func toEventResponse(ev Event) EventResponse {
 		Venue:                ev.Venue,
 		StartTime:            ev.StartTime,
 		EndTime:              ev.EndTime,
+		RegStart:             ev.RegStart,
+		RegEnd:               ev.RegEnd,
+		MaxCapacity:          ev.MaxCapacity,
+		WaitlistEnabled:      ev.WaitlistEnabled,
 		BannerURL:            ev.BannerURL,
 		BannerStatus:         ev.BannerStatus,
 		Status:               ev.Status,
@@ -275,6 +295,7 @@ func toEventResponse(ev Event) EventResponse {
 		MaxTeamSize:          ev.MaxTeamSize,
 		TeamsRequireApproval: ev.TeamsRequireApproval,
 		AllowMultipleTeams:   ev.AllowMultipleTeams,
+		Preferences:          toEventPreferencesResponse(ev.Preferences),
 		POCs:                 pocs,
 		Sponsors:             sponsors,
 		AllowedUsers:         allowedUsers,

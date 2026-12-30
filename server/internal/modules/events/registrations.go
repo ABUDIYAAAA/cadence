@@ -1,0 +1,1154 @@
+package events
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"devclubxnst.com/cadence/internal/modules/auth"
+	"devclubxnst.com/cadence/internal/modules/fests"
+	pkgAudit "devclubxnst.com/cadence/pkg/audit"
+	"devclubxnst.com/cadence/pkg/utils"
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+)
+
+// --- Event Preferences Repository ---
+
+func upsertEventPreferencesTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	eventID string,
+	waitlistMode *string,
+	allowReregister, disbandOnCancel *bool,
+) (*EventPreferences, error) {
+	var ep EventPreferences
+	err := tx.QueryRow(ctx, `
+		INSERT INTO event_preferences (event_id, waitlist_promotion_mode, allow_reregister, disband_team_on_cancel)
+		VALUES ($1, COALESCE($2, 'manual'), COALESCE($3, TRUE), COALESCE($4, FALSE))
+		ON CONFLICT (event_id) DO UPDATE
+		SET waitlist_promotion_mode = COALESCE($2, event_preferences.waitlist_promotion_mode),
+		    allow_reregister = COALESCE($3, event_preferences.allow_reregister),
+		    disband_team_on_cancel = COALESCE($4, event_preferences.disband_team_on_cancel),
+		    updated_at = CURRENT_TIMESTAMP
+		RETURNING event_id, waitlist_promotion_mode, allow_reregister, disband_team_on_cancel, updated_at
+	`, eventID, waitlistMode, allowReregister, disbandOnCancel).Scan(
+		&ep.EventID, &ep.WaitlistPromotionMode, &ep.AllowReregister, &ep.DisbandTeamOnCancel, &ep.UpdatedAt,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("upsert event preferences: %w", err)
+	}
+	return &ep, nil
+}
+
+func getEventPreferencesTx(ctx context.Context, tx pgx.Tx, eventID string, fallbackUpdated time.Time) (*EventPreferences, error) {
+	var ep EventPreferences
+	err := tx.QueryRow(ctx, `
+		SELECT event_id, waitlist_promotion_mode, allow_reregister, disband_team_on_cancel, updated_at
+		FROM event_preferences
+		WHERE event_id = $1
+	`, eventID).Scan(&ep.EventID, &ep.WaitlistPromotionMode, &ep.AllowReregister, &ep.DisbandTeamOnCancel, &ep.UpdatedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return &EventPreferences{
+				EventID:               eventID,
+				WaitlistPromotionMode: WaitlistPromoteManual,
+				AllowReregister:       true,
+				DisbandTeamOnCancel:   false,
+				UpdatedAt:             fallbackUpdated,
+			}, nil
+		}
+		return nil, fmt.Errorf("get event preferences: %w", err)
+	}
+	return &ep, nil
+}
+
+func (r *Repository) UpdateEventPreferences(ctx context.Context, fest *fests.Fest, ev *Event, req EventPreferencesRequest) (*EventPreferences, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin update event preferences tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	ep, err := upsertEventPreferencesTx(ctx, tx, ev.ID, req.WaitlistPromotionMode, req.AllowReregister, req.DisbandTeamOnCancel)
+	if err != nil {
+		return nil, err
+	}
+
+	if r.auditor != nil {
+		aev, err := pkgAudit.NewEvent(
+			pkgAudit.ActionFestEventPrefsUpdated,
+			pkgAudit.TargetFestEventPrefs,
+			ev.ID,
+			fmt.Sprintf("Updated preferences for event %s", ev.Name),
+			pkgAudit.FestEventPreferencesMetadata{
+				FestID:                fest.ID,
+				Slug:                  fest.Slug,
+				EventID:               ev.ID,
+				EventSlug:             ev.Slug,
+				WaitlistPromotionMode: ep.WaitlistPromotionMode,
+				AllowReregister:       ep.AllowReregister,
+				DisbandTeamOnCancel:   ep.DisbandTeamOnCancel,
+			},
+		)
+		if err != nil {
+			return nil, err
+		}
+		if err := r.auditor.RecordTx(ctx, tx, aev); err != nil {
+			return nil, fmt.Errorf("record event prefs audit: %w", err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit update event preferences tx: %w", err)
+	}
+	return ep, nil
+}
+
+// --- Registrations Repository ---
+
+func (r *Repository) RegisterSolo(ctx context.Context, fest *fests.Fest, ev *Event, userID string) (*Registration, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin solo register tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Lock event row to serialize capacity checks across concurrent registrations.
+	if _, err := tx.Exec(ctx, `SELECT id FROM events WHERE id = $1 FOR UPDATE`, ev.ID); err != nil {
+		return nil, fmt.Errorf("lock event for solo register: %w", err)
+	}
+
+	if !ev.Preferences.AllowReregister {
+		var priorCancelled bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS(
+				SELECT 1 FROM event_registrations
+				WHERE event_id = $1 AND user_id = $2 AND status = 'cancelled'
+			)
+		`, ev.ID, userID).Scan(&priorCancelled); err != nil {
+			return nil, fmt.Errorf("check prior solo cancellation: %w", err)
+		}
+		if priorCancelled {
+			return nil, ErrReregisterNotAllowed
+		}
+	}
+
+	status, err := claimCapacitySlotTx(ctx, tx, ev)
+	if err != nil {
+		return nil, err
+	}
+
+	var regID string
+	err = tx.QueryRow(ctx, `
+		INSERT INTO event_registrations (event_id, user_id, registered_by, status)
+		VALUES ($1, $2, $2, $3)
+		RETURNING id
+	`, ev.ID, userID, status).Scan(&regID)
+	if err != nil {
+		return nil, mapPgError(err, "insert solo registration")
+	}
+
+	reg, err := loadRegistrationTx(ctx, tx, regID)
+	if err != nil {
+		return nil, err
+	}
+
+	if r.auditor != nil {
+		aev, err := pkgAudit.NewEvent(
+			pkgAudit.ActionFestRegCreated,
+			pkgAudit.TargetFestRegistration,
+			reg.ID,
+			fmt.Sprintf("Registered for event %s (%s)", ev.Name, reg.Status),
+			pkgAudit.FestRegistrationMetadata{
+				FestID:         fest.ID,
+				Slug:           fest.Slug,
+				EventID:        ev.ID,
+				EventSlug:      ev.Slug,
+				RegistrationID: reg.ID,
+				UserID:         userID,
+				Status:         reg.Status,
+			},
+		)
+		if err != nil {
+			return nil, err
+		}
+		if err := r.auditor.RecordTx(ctx, tx, aev); err != nil {
+			return nil, fmt.Errorf("record solo registration audit: %w", err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit solo register tx: %w", err)
+	}
+	return reg, nil
+}
+
+func (r *Repository) RegisterTeam(ctx context.Context, fest *fests.Fest, ev *Event, teamID, leaderID string) (*Registration, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin team register tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Lock event row first (consistent lock order: events -> event_teams) to avoid deadlocks.
+	if _, err := tx.Exec(ctx, `SELECT id FROM events WHERE id = $1 FOR UPDATE`, ev.ID); err != nil {
+		return nil, fmt.Errorf("lock event for team register: %w", err)
+	}
+
+	var (
+		teamLeaderID string
+		teamStatus   string
+	)
+	err = tx.QueryRow(ctx, `
+		SELECT leader_id, status
+		FROM event_teams
+		WHERE id = $1 AND event_id = $2
+		FOR UPDATE
+	`, teamID, ev.ID).Scan(&teamLeaderID, &teamStatus)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrTeamNotFound
+		}
+		return nil, fmt.Errorf("lock team for register: %w", err)
+	}
+	if teamLeaderID != leaderID {
+		return nil, ErrOnlyLeaderOrOrganiser
+	}
+	if teamStatus == TeamStatusRejected {
+		return nil, ErrTeamRejected
+	}
+
+	var memberCount int
+	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM event_team_members WHERE team_id = $1`, teamID).Scan(&memberCount); err != nil {
+		return nil, fmt.Errorf("count team members for register: %w", err)
+	}
+	if memberCount < ev.MinTeamSize || memberCount > ev.MaxTeamSize {
+		return nil, ErrTeamSizeOutOfBounds
+	}
+
+	if !ev.Preferences.AllowReregister {
+		var priorCancelled bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS(
+				SELECT 1 FROM event_registrations
+				WHERE event_id = $1 AND team_id = $2 AND status = 'cancelled'
+			)
+		`, ev.ID, teamID).Scan(&priorCancelled); err != nil {
+			return nil, fmt.Errorf("check prior team cancellation: %w", err)
+		}
+		if priorCancelled {
+			return nil, ErrReregisterNotAllowed
+		}
+	}
+
+	var status string
+	if ev.TeamsRequireApproval {
+		// Pending approval does NOT consume capacity yet; slot is claimed on organiser approval.
+		status = RegStatusPendingApproval
+	} else {
+		status, err = claimCapacitySlotTx(ctx, tx, ev)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var regID string
+	err = tx.QueryRow(ctx, `
+		INSERT INTO event_registrations (event_id, team_id, registered_by, status)
+		VALUES ($1, $2, $3, $4)
+		RETURNING id
+	`, ev.ID, teamID, leaderID, status).Scan(&regID)
+	if err != nil {
+		return nil, mapPgError(err, "insert team registration")
+	}
+
+	reg, err := loadRegistrationTx(ctx, tx, regID)
+	if err != nil {
+		return nil, err
+	}
+
+	if r.auditor != nil {
+		aev, err := pkgAudit.NewEvent(
+			pkgAudit.ActionFestRegCreated,
+			pkgAudit.TargetFestRegistration,
+			reg.ID,
+			fmt.Sprintf("Submitted team registration for event %s (%s)", ev.Name, reg.Status),
+			pkgAudit.FestRegistrationMetadata{
+				FestID:         fest.ID,
+				Slug:           fest.Slug,
+				EventID:        ev.ID,
+				EventSlug:      ev.Slug,
+				RegistrationID: reg.ID,
+				TeamID:         teamID,
+				Status:         reg.Status,
+			},
+		)
+		if err != nil {
+			return nil, err
+		}
+		if err := r.auditor.RecordTx(ctx, tx, aev); err != nil {
+			return nil, fmt.Errorf("record team registration audit: %w", err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit team register tx: %w", err)
+	}
+	return reg, nil
+}
+
+func (r *Repository) ListRegistrations(ctx context.Context, eventID, statusFilter, onlyUserID string) ([]Registration, error) {
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	const baseSelect = `
+		SELECT er.id, er.event_id, er.user_id, u.email, u.name, er.team_id, t.name,
+		       er.registered_by, er.status, er.rejection_reason,
+		       er.reviewed_by, er.reviewed_at, er.cancelled_at, er.cancelled_by,
+		       er.promoted_at, er.created_at, er.updated_at
+		FROM event_registrations er
+		LEFT JOIN users u ON u.id = er.user_id
+		LEFT JOIN event_teams t ON t.id = er.team_id
+	`
+	if onlyUserID != "" {
+		rows, err = r.db.Query(ctx, baseSelect+`
+			WHERE er.event_id = $1
+			  AND (
+			      er.user_id = $2::uuid
+			      OR er.registered_by = $2::uuid
+			      OR EXISTS (
+			          SELECT 1 FROM event_team_members tm
+			          WHERE tm.team_id = er.team_id AND tm.user_id = $2::uuid
+			      )
+			  )
+			ORDER BY er.created_at DESC
+		`, eventID, onlyUserID)
+	} else if statusFilter != "" {
+		rows, err = r.db.Query(ctx, baseSelect+`
+			WHERE er.event_id = $1 AND er.status = $2
+			ORDER BY er.created_at ASC
+		`, eventID, statusFilter)
+	} else {
+		rows, err = r.db.Query(ctx, baseSelect+`
+			WHERE er.event_id = $1
+			ORDER BY er.created_at ASC
+		`, eventID)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("list registrations: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]Registration, 0)
+	for rows.Next() {
+		var reg Registration
+		if err := rows.Scan(
+			&reg.ID, &reg.EventID, &reg.UserID, &reg.UserEmail, &reg.UserName, &reg.TeamID, &reg.TeamName,
+			&reg.RegisteredBy, &reg.Status, &reg.RejectionReason,
+			&reg.ReviewedBy, &reg.ReviewedAt, &reg.CancelledAt, &reg.CancelledBy,
+			&reg.PromotedAt, &reg.CreatedAt, &reg.UpdatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan registration: %w", err)
+		}
+		out = append(out, reg)
+	}
+	return out, rows.Err()
+}
+
+func (r *Repository) CancelRegistration(
+	ctx context.Context,
+	fest *fests.Fest,
+	ev *Event,
+	regID, callerID string,
+	isOrganiser bool,
+) (cancelled *Registration, autoPromoted *Registration, teamDisbanded bool, err error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, nil, false, fmt.Errorf("begin cancel registration tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Lock event row to serialize waitlist promotion if a confirmed slot is freed.
+	if _, err := tx.Exec(ctx, `SELECT id FROM events WHERE id = $1 FOR UPDATE`, ev.ID); err != nil {
+		return nil, nil, false, fmt.Errorf("lock event for cancel: %w", err)
+	}
+
+	var (
+		userID       *string
+		teamID       *string
+		registeredBy string
+		prevStatus   string
+	)
+	err = tx.QueryRow(ctx, `
+		SELECT user_id, team_id, registered_by, status
+		FROM event_registrations
+		WHERE id = $1 AND event_id = $2
+		FOR UPDATE
+	`, regID, ev.ID).Scan(&userID, &teamID, &registeredBy, &prevStatus)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil, false, ErrRegistrationNotFound
+		}
+		return nil, nil, false, fmt.Errorf("lock registration for cancel: %w", err)
+	}
+
+	if prevStatus == RegStatusCancelled || prevStatus == RegStatusRejected {
+		return nil, nil, false, ErrCannotCancelStatus
+	}
+
+	// Authorization: solo owner, current team leader, or organiser with fest.registrations.manage.
+	if !isOrganiser {
+		if userID != nil && *userID != callerID {
+			return nil, nil, false, ErrForbidden
+		}
+		if teamID != nil {
+			var leaderID string
+			if err := tx.QueryRow(ctx, `SELECT leader_id FROM event_teams WHERE id = $1`, *teamID).Scan(&leaderID); err != nil {
+				return nil, nil, false, fmt.Errorf("lookup team leader for cancel: %w", err)
+			}
+			if leaderID != callerID {
+				return nil, nil, false, ErrOnlyLeaderOrOrganiser
+			}
+		}
+	}
+
+	now := time.Now().UTC()
+	if _, err := tx.Exec(ctx, `
+		UPDATE event_registrations
+		SET status = $2, cancelled_at = $3, cancelled_by = $4, updated_at = CURRENT_TIMESTAMP
+		WHERE id = $1
+	`, regID, RegStatusCancelled, now, callerID); err != nil {
+		return nil, nil, false, fmt.Errorf("mark registration cancelled: %w", err)
+	}
+
+	// Handle team state according to event_preferences.disband_team_on_cancel.
+	if teamID != nil {
+		if ev.Preferences.DisbandTeamOnCancel {
+			// Load cancelled snapshot BEFORE deleting team (ON DELETE CASCADE removes team_id rows).
+			cancelled, err = loadRegistrationTx(ctx, tx, regID)
+			if err != nil {
+				return nil, nil, false, err
+			}
+			if _, err := tx.Exec(ctx, `DELETE FROM event_teams WHERE id = $1`, *teamID); err != nil {
+				return nil, nil, false, fmt.Errorf("disband team on cancel: %w", err)
+			}
+			teamDisbanded = true
+		} else {
+			// Unlock team back to pending so members can edit/resubmit if desired.
+			if _, err := tx.Exec(ctx, `
+				UPDATE event_teams
+				SET status = $2, reviewed_by = NULL, reviewed_at = NULL, updated_at = CURRENT_TIMESTAMP
+				WHERE id = $1 AND status = $3
+			`, *teamID, TeamStatusPending, TeamStatusApproved); err != nil {
+				return nil, nil, false, fmt.Errorf("unlock team on cancel: %w", err)
+			}
+		}
+	}
+
+	if cancelled == nil {
+		cancelled, err = loadRegistrationTx(ctx, tx, regID)
+		if err != nil {
+			return nil, nil, false, err
+		}
+	}
+
+	if r.auditor != nil {
+		meta := pkgAudit.FestRegistrationMetadata{
+			FestID:         fest.ID,
+			Slug:           fest.Slug,
+			EventID:        ev.ID,
+			EventSlug:      ev.Slug,
+			RegistrationID: cancelled.ID,
+			Status:         RegStatusCancelled,
+		}
+		if teamID != nil {
+			meta.TeamID = *teamID
+		}
+		if userID != nil {
+			meta.UserID = *userID
+		}
+		aev, err := pkgAudit.NewEvent(
+			pkgAudit.ActionFestRegCancelled,
+			pkgAudit.TargetFestRegistration,
+			cancelled.ID,
+			fmt.Sprintf("Cancelled registration for event %s", ev.Name),
+			meta,
+		)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		if err := r.auditor.RecordTx(ctx, tx, aev); err != nil {
+			return nil, nil, false, fmt.Errorf("record cancel registration audit: %w", err)
+		}
+	}
+
+	// Auto-FIFO waitlist promotion if a confirmed slot was freed and event preference is auto_fifo.
+	if prevStatus == RegStatusConfirmed && ev.Preferences.WaitlistPromotionMode == WaitlistPromoteAutoFIFO {
+		var nextID string
+		err := tx.QueryRow(ctx, `
+			SELECT id FROM event_registrations
+			WHERE event_id = $1 AND status = $2
+			ORDER BY created_at ASC
+			LIMIT 1
+			FOR UPDATE SKIP LOCKED
+		`, ev.ID, RegStatusWaitlisted).Scan(&nextID)
+		if err == nil {
+			if _, err := tx.Exec(ctx, `
+				UPDATE event_registrations
+				SET status = $2, promoted_at = $3, updated_at = CURRENT_TIMESTAMP
+				WHERE id = $1
+			`, nextID, RegStatusConfirmed, now); err != nil {
+				return nil, nil, false, fmt.Errorf("auto-promote waitlisted registration: %w", err)
+			}
+			promoted, err := loadRegistrationTx(ctx, tx, nextID)
+			if err != nil {
+				return nil, nil, false, err
+			}
+			autoPromoted = promoted
+
+			if r.auditor != nil {
+				pmeta := pkgAudit.FestRegistrationMetadata{
+					FestID:         fest.ID,
+					Slug:           fest.Slug,
+					EventID:        ev.ID,
+					EventSlug:      ev.Slug,
+					RegistrationID: promoted.ID,
+					Status:         RegStatusConfirmed,
+					AutoPromoted:   true,
+				}
+				if promoted.TeamID != nil {
+					pmeta.TeamID = *promoted.TeamID
+				}
+				if promoted.UserID != nil {
+					pmeta.UserID = *promoted.UserID
+				}
+				pev, err := pkgAudit.NewEvent(
+					pkgAudit.ActionFestRegPromoted,
+					pkgAudit.TargetFestRegistration,
+					promoted.ID,
+					fmt.Sprintf("Auto-promoted waitlisted registration for event %s", ev.Name),
+					pmeta,
+				)
+				if err != nil {
+					return nil, nil, false, err
+				}
+				if err := r.auditor.RecordTx(ctx, tx, pev); err != nil {
+					return nil, nil, false, fmt.Errorf("record auto-promote audit: %w", err)
+				}
+			}
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil, false, fmt.Errorf("find next waitlisted registration: %w", err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, nil, false, fmt.Errorf("commit cancel registration tx: %w", err)
+	}
+	return cancelled, autoPromoted, teamDisbanded, nil
+}
+
+func (r *Repository) PromoteRegistration(ctx context.Context, fest *fests.Fest, ev *Event, regID string) (*Registration, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin promote registration tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `SELECT id FROM events WHERE id = $1 FOR UPDATE`, ev.ID); err != nil {
+		return nil, fmt.Errorf("lock event for promote: %w", err)
+	}
+
+	var status string
+	err = tx.QueryRow(ctx, `
+		SELECT status FROM event_registrations
+		WHERE id = $1 AND event_id = $2
+		FOR UPDATE
+	`, regID, ev.ID).Scan(&status)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrRegistrationNotFound
+		}
+		return nil, fmt.Errorf("lock registration for promote: %w", err)
+	}
+	if status != RegStatusWaitlisted {
+		return nil, ErrNotWaitlisted
+	}
+
+	if ev.MaxCapacity != nil {
+		var confirmed int
+		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM event_registrations WHERE event_id = $1 AND status = $2`, ev.ID, RegStatusConfirmed).Scan(&confirmed); err != nil {
+			return nil, fmt.Errorf("count confirmed registrations: %w", err)
+		}
+		if confirmed >= *ev.MaxCapacity {
+			return nil, ErrEventFull
+		}
+	}
+
+	now := time.Now().UTC()
+	if _, err := tx.Exec(ctx, `
+		UPDATE event_registrations
+		SET status = $2, promoted_at = $3, updated_at = CURRENT_TIMESTAMP
+		WHERE id = $1
+	`, regID, RegStatusConfirmed, now); err != nil {
+		return nil, fmt.Errorf("promote registration: %w", err)
+	}
+
+	reg, err := loadRegistrationTx(ctx, tx, regID)
+	if err != nil {
+		return nil, err
+	}
+
+	if r.auditor != nil {
+		meta := pkgAudit.FestRegistrationMetadata{
+			FestID:         fest.ID,
+			Slug:           fest.Slug,
+			EventID:        ev.ID,
+			EventSlug:      ev.Slug,
+			RegistrationID: reg.ID,
+			Status:         RegStatusConfirmed,
+		}
+		if reg.TeamID != nil {
+			meta.TeamID = *reg.TeamID
+		}
+		if reg.UserID != nil {
+			meta.UserID = *reg.UserID
+		}
+		aev, err := pkgAudit.NewEvent(
+			pkgAudit.ActionFestRegPromoted,
+			pkgAudit.TargetFestRegistration,
+			reg.ID,
+			fmt.Sprintf("Promoted waitlisted registration for event %s", ev.Name),
+			meta,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if err := r.auditor.RecordTx(ctx, tx, aev); err != nil {
+			return nil, fmt.Errorf("record promote audit: %w", err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit promote registration tx: %w", err)
+	}
+	return reg, nil
+}
+
+func (r *Repository) ReviewRegistration(
+	ctx context.Context,
+	fest *fests.Fest,
+	ev *Event,
+	regID, reviewerID, decision string,
+	rejectionReason *string,
+) (*Registration, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin review registration tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `SELECT id FROM events WHERE id = $1 FOR UPDATE`, ev.ID); err != nil {
+		return nil, fmt.Errorf("lock event for review registration: %w", err)
+	}
+
+	var (
+		teamID *string
+		status string
+	)
+	err = tx.QueryRow(ctx, `
+		SELECT team_id, status
+		FROM event_registrations
+		WHERE id = $1 AND event_id = $2
+		FOR UPDATE
+	`, regID, ev.ID).Scan(&teamID, &status)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrRegistrationNotFound
+		}
+		return nil, fmt.Errorf("lock registration for review: %w", err)
+	}
+	if status != RegStatusPendingApproval {
+		return nil, ErrCannotReviewStatus
+	}
+
+	now := time.Now().UTC()
+	var (
+		newStatus string
+		rej       *string
+	)
+	if decision == "approved" {
+		if teamID != nil {
+			var memberCount int
+			if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM event_team_members WHERE team_id = $1`, *teamID).Scan(&memberCount); err != nil {
+				return nil, fmt.Errorf("count team members on reg approval: %w", err)
+			}
+			if memberCount < ev.MinTeamSize || memberCount > ev.MaxTeamSize {
+				return nil, ErrTeamSizeOutOfBounds
+			}
+		}
+		newStatus, err = claimCapacitySlotTx(ctx, tx, ev)
+		if err != nil {
+			return nil, err
+		}
+		if teamID != nil {
+			if _, err := tx.Exec(ctx, `
+				UPDATE event_teams
+				SET status = $2, reviewed_by = $3, reviewed_at = $4, rejection_reason = NULL, updated_at = CURRENT_TIMESTAMP
+				WHERE id = $1
+			`, *teamID, TeamStatusApproved, reviewerID, now); err != nil {
+				return nil, fmt.Errorf("sync team approved on reg approval: %w", err)
+			}
+		}
+	} else {
+		newStatus = RegStatusRejected
+		if rejectionReason != nil {
+			if trimmed := strings.TrimSpace(*rejectionReason); trimmed != "" {
+				rej = &trimmed
+			}
+		}
+		if teamID != nil {
+			if _, err := tx.Exec(ctx, `
+				UPDATE event_teams
+				SET status = $2, reviewed_by = $3, reviewed_at = $4, rejection_reason = $5, updated_at = CURRENT_TIMESTAMP
+				WHERE id = $1
+			`, *teamID, TeamStatusRejected, reviewerID, now, rej); err != nil {
+				return nil, fmt.Errorf("sync team rejected on reg rejection: %w", err)
+			}
+		}
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE event_registrations
+		SET status = $2, rejection_reason = $3, reviewed_by = $4, reviewed_at = $5, updated_at = CURRENT_TIMESTAMP
+		WHERE id = $1
+	`, regID, newStatus, rej, reviewerID, now); err != nil {
+		return nil, fmt.Errorf("update reviewed registration: %w", err)
+	}
+
+	reg, err := loadRegistrationTx(ctx, tx, regID)
+	if err != nil {
+		return nil, err
+	}
+
+	if r.auditor != nil {
+		reasonStr := ""
+		if rej != nil {
+			reasonStr = *rej
+		}
+		meta := pkgAudit.FestRegistrationMetadata{
+			FestID:         fest.ID,
+			Slug:           fest.Slug,
+			EventID:        ev.ID,
+			EventSlug:      ev.Slug,
+			RegistrationID: reg.ID,
+			Status:         reg.Status,
+			Reason:         reasonStr,
+		}
+		if teamID != nil {
+			meta.TeamID = *teamID
+		}
+		aev, err := pkgAudit.NewEvent(
+			pkgAudit.ActionFestRegReviewed,
+			pkgAudit.TargetFestRegistration,
+			reg.ID,
+			fmt.Sprintf("Reviewed registration for event %s -> %s", ev.Name, reg.Status),
+			meta,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if err := r.auditor.RecordTx(ctx, tx, aev); err != nil {
+			return nil, fmt.Errorf("record review registration audit: %w", err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit review registration tx: %w", err)
+	}
+	return reg, nil
+}
+
+func claimCapacitySlotTx(ctx context.Context, tx pgx.Tx, ev *Event) (string, error) {
+	if ev.MaxCapacity == nil {
+		return RegStatusConfirmed, nil
+	}
+	var confirmed int
+	if err := tx.QueryRow(ctx, `
+		SELECT COUNT(*) FROM event_registrations WHERE event_id = $1 AND status = $2
+	`, ev.ID, RegStatusConfirmed).Scan(&confirmed); err != nil {
+		return "", fmt.Errorf("count confirmed registrations: %w", err)
+	}
+	if confirmed < *ev.MaxCapacity {
+		return RegStatusConfirmed, nil
+	}
+	if ev.WaitlistEnabled {
+		return RegStatusWaitlisted, nil
+	}
+	return "", ErrEventFull
+}
+
+func loadRegistrationTx(ctx context.Context, tx pgx.Tx, regID string) (*Registration, error) {
+	var reg Registration
+	err := tx.QueryRow(ctx, `
+		SELECT er.id, er.event_id, er.user_id, u.email, u.name, er.team_id, t.name,
+		       er.registered_by, er.status, er.rejection_reason,
+		       er.reviewed_by, er.reviewed_at, er.cancelled_at, er.cancelled_by,
+		       er.promoted_at, er.created_at, er.updated_at
+		FROM event_registrations er
+		LEFT JOIN users u ON u.id = er.user_id
+		LEFT JOIN event_teams t ON t.id = er.team_id
+		WHERE er.id = $1
+	`, regID).Scan(
+		&reg.ID, &reg.EventID, &reg.UserID, &reg.UserEmail, &reg.UserName, &reg.TeamID, &reg.TeamName,
+		&reg.RegisteredBy, &reg.Status, &reg.RejectionReason,
+		&reg.ReviewedBy, &reg.ReviewedAt, &reg.CancelledAt, &reg.CancelledBy,
+		&reg.PromotedAt, &reg.CreatedAt, &reg.UpdatedAt,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("load registration %s: %w", regID, err)
+	}
+	return &reg, nil
+}
+
+// --- Service ---
+
+func (s *Service) GetEventPreferences(ctx context.Context, festSlug, eventSlug, userID string) (*EventPreferences, error) {
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestEventsRead)
+	if err != nil {
+		return nil, mapFestErr(err)
+	}
+	ev, err := s.repo.GetEventBySlug(ctx, fest.ID, fests.NormalizeSlug(eventSlug), false)
+	if err != nil {
+		return nil, err
+	}
+	ep := ev.Preferences
+	return &ep, nil
+}
+
+func (s *Service) UpdateEventPreferences(ctx context.Context, festSlug, eventSlug, userID string, req EventPreferencesRequest) (*EventPreferences, error) {
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestEventsUpdate)
+	if err != nil {
+		return nil, mapFestErr(err)
+	}
+	ev, err := s.repo.GetEventBySlug(ctx, fest.ID, fests.NormalizeSlug(eventSlug), false)
+	if err != nil {
+		return nil, err
+	}
+	if req.WaitlistPromotionMode != nil {
+		m := strings.ToLower(strings.TrimSpace(*req.WaitlistPromotionMode))
+		if m != WaitlistPromoteManual && m != WaitlistPromoteAutoFIFO {
+			return nil, ErrInvalidWaitlistMode
+		}
+		req.WaitlistPromotionMode = &m
+	}
+	return s.repo.UpdateEventPreferences(ctx, fest, ev, req)
+}
+
+func (s *Service) RegisterSolo(ctx context.Context, festSlug, eventSlug, userID, userEmail string) (*Registration, error) {
+	fest, _, ev, err := s.resolveEventForViewer(ctx, festSlug, eventSlug, userID, userEmail)
+	if err != nil {
+		return nil, err
+	}
+	if ev.ParticipationMode != ParticipationSolo {
+		return nil, ErrSoloEventOnly
+	}
+	if err := checkRegistrationOpen(ev, time.Now().UTC()); err != nil {
+		return nil, err
+	}
+	return s.repo.RegisterSolo(ctx, fest, ev, userID)
+}
+
+func (s *Service) RegisterTeam(ctx context.Context, festSlug, eventSlug, teamID, userID, userEmail string) (*Registration, error) {
+	fest, _, ev, err := s.resolveEventForViewer(ctx, festSlug, eventSlug, userID, userEmail)
+	if err != nil {
+		return nil, err
+	}
+	if ev.ParticipationMode != ParticipationTeam {
+		return nil, ErrTeamEventOnly
+	}
+	if err := checkRegistrationOpen(ev, time.Now().UTC()); err != nil {
+		return nil, err
+	}
+	return s.repo.RegisterTeam(ctx, fest, ev, teamID, userID)
+}
+
+func (s *Service) ListRegistrations(ctx context.Context, festSlug, eventSlug, userID, userEmail, statusFilter string, mineOnly bool) ([]Registration, error) {
+	_, access, ev, err := s.resolveEventForViewer(ctx, festSlug, eventSlug, userID, userEmail)
+	if err != nil {
+		return nil, err
+	}
+	canReadAll := access != nil && access.HasPermission(fests.PermFestRegistrationsRead)
+	if mineOnly || !canReadAll {
+		return s.repo.ListRegistrations(ctx, ev.ID, "", userID)
+	}
+	return s.repo.ListRegistrations(ctx, ev.ID, strings.ToLower(strings.TrimSpace(statusFilter)), "")
+}
+
+func (s *Service) CancelRegistration(ctx context.Context, festSlug, eventSlug, regID, callerID, callerEmail string) (*Registration, *Registration, bool, error) {
+	fest, access, ev, err := s.resolveEventForViewer(ctx, festSlug, eventSlug, callerID, callerEmail)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	isOrganiser := access != nil && access.HasPermission(fests.PermFestRegistrationsManage)
+	return s.repo.CancelRegistration(ctx, fest, ev, regID, callerID, isOrganiser)
+}
+
+func (s *Service) PromoteRegistration(ctx context.Context, festSlug, eventSlug, regID, organiserID string) (*Registration, error) {
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, organiserID, fests.PermFestRegistrationsManage)
+	if err != nil {
+		return nil, mapFestErr(err)
+	}
+	ev, err := s.repo.GetEventBySlug(ctx, fest.ID, fests.NormalizeSlug(eventSlug), false)
+	if err != nil {
+		return nil, err
+	}
+	return s.repo.PromoteRegistration(ctx, fest, ev, regID)
+}
+
+func (s *Service) ReviewRegistration(ctx context.Context, festSlug, eventSlug, regID, reviewerID string, req ReviewRegistrationRequest) (*Registration, error) {
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, reviewerID, fests.PermFestRegistrationsManage)
+	if err != nil {
+		return nil, mapFestErr(err)
+	}
+	ev, err := s.repo.GetEventBySlug(ctx, fest.ID, fests.NormalizeSlug(eventSlug), false)
+	if err != nil {
+		return nil, err
+	}
+	decision := strings.ToLower(strings.TrimSpace(req.Status))
+	if decision != "approved" && decision != "rejected" {
+		return nil, ErrInvalidReviewStatus
+	}
+	return s.repo.ReviewRegistration(ctx, fest, ev, regID, reviewerID, decision, req.RejectionReason)
+}
+
+func checkRegistrationOpen(ev *Event, now time.Time) error {
+	if ev.Status != StatusPublished {
+		return ErrRegistrationClosed
+	}
+	if ev.RegStart != nil && now.Before(*ev.RegStart) {
+		return ErrRegistrationClosed
+	}
+	if ev.RegEnd != nil && now.After(*ev.RegEnd) {
+		return ErrRegistrationClosed
+	}
+	if now.After(ev.EndTime) {
+		return ErrRegistrationClosed
+	}
+	return nil
+}
+
+// --- Handlers ---
+
+func (h *Handler) HandleGetEventPreferences(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.GetUserID(r.Context())
+	if !ok || userID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	ep, err := h.service.GetEventPreferences(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "eventSlug"), userID)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, toEventPreferencesResponse(*ep))
+}
+
+func (h *Handler) HandleUpdateEventPreferences(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.GetUserID(r.Context())
+	if !ok || userID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	var req EventPreferencesRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	ep, err := h.service.UpdateEventPreferences(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "eventSlug"), userID, req)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, toEventPreferencesResponse(*ep))
+}
+
+func (h *Handler) HandleListRegistrations(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.GetUserClaims(r.Context())
+	if !ok || claims == nil || claims.UserID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	regs, err := h.service.ListRegistrations(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "eventSlug"), claims.UserID, claims.Email, r.URL.Query().Get("status"), false)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	out := make([]RegistrationResponse, 0, len(regs))
+	for _, rg := range regs {
+		out = append(out, toRegistrationResponse(rg))
+	}
+	utils.JSON(w, http.StatusOK, RegistrationsResponse{Registrations: out})
+}
+
+func (h *Handler) HandleMyRegistrations(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.GetUserClaims(r.Context())
+	if !ok || claims == nil || claims.UserID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	regs, err := h.service.ListRegistrations(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "eventSlug"), claims.UserID, claims.Email, "", true)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	out := make([]RegistrationResponse, 0, len(regs))
+	for _, rg := range regs {
+		out = append(out, toRegistrationResponse(rg))
+	}
+	utils.JSON(w, http.StatusOK, RegistrationsResponse{Registrations: out})
+}
+
+func (h *Handler) HandleRegisterSolo(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.GetUserClaims(r.Context())
+	if !ok || claims == nil || claims.UserID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	reg, err := h.service.RegisterSolo(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "eventSlug"), claims.UserID, claims.Email)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusCreated, toRegistrationResponse(*reg))
+}
+
+func (h *Handler) HandleRegisterTeam(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.GetUserClaims(r.Context())
+	if !ok || claims == nil || claims.UserID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	teamID := chi.URLParam(r, "teamId")
+	if _, err := uuid.Parse(teamID); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid team id")
+		return
+	}
+	reg, err := h.service.RegisterTeam(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "eventSlug"), teamID, claims.UserID, claims.Email)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusCreated, toRegistrationResponse(*reg))
+}
+
+func (h *Handler) HandleCancelRegistration(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.GetUserClaims(r.Context())
+	if !ok || claims == nil || claims.UserID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	regID := chi.URLParam(r, "regId")
+	if _, err := uuid.Parse(regID); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid registration id")
+		return
+	}
+	cancelled, autoPromoted, disbanded, err := h.service.CancelRegistration(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "eventSlug"), regID, claims.UserID, claims.Email)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	resp := CancelRegistrationResponse{
+		Registration:  toRegistrationResponse(*cancelled),
+		TeamDisbanded: disbanded,
+	}
+	if autoPromoted != nil {
+		pr := toRegistrationResponse(*autoPromoted)
+		resp.AutoPromoted = &pr
+	}
+	utils.JSON(w, http.StatusOK, resp)
+}
+
+func (h *Handler) HandlePromoteRegistration(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.GetUserClaims(r.Context())
+	if !ok || claims == nil || claims.UserID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	regID := chi.URLParam(r, "regId")
+	if _, err := uuid.Parse(regID); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid registration id")
+		return
+	}
+	reg, err := h.service.PromoteRegistration(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "eventSlug"), regID, claims.UserID)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, toRegistrationResponse(*reg))
+}
+
+func (h *Handler) HandleReviewRegistration(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.GetUserClaims(r.Context())
+	if !ok || claims == nil || claims.UserID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	regID := chi.URLParam(r, "regId")
+	if _, err := uuid.Parse(regID); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid registration id")
+		return
+	}
+	var req ReviewRegistrationRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	reg, err := h.service.ReviewRegistration(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "eventSlug"), regID, claims.UserID, req)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, toRegistrationResponse(*reg))
+}
+
+func toEventPreferencesResponse(ep EventPreferences) EventPreferencesResponse {
+	mode := ep.WaitlistPromotionMode
+	if mode == "" {
+		mode = WaitlistPromoteManual
+	}
+	return EventPreferencesResponse{
+		WaitlistPromotionMode: mode,
+		AllowReregister:       ep.AllowReregister,
+		DisbandTeamOnCancel:   ep.DisbandTeamOnCancel,
+		UpdatedAt:             ep.UpdatedAt,
+	}
+}
+
+func toRegistrationResponse(reg Registration) RegistrationResponse {
+	return RegistrationResponse{
+		ID:              reg.ID,
+		EventID:         reg.EventID,
+		UserID:          reg.UserID,
+		UserEmail:       reg.UserEmail,
+		UserName:        reg.UserName,
+		TeamID:          reg.TeamID,
+		TeamName:        reg.TeamName,
+		RegisteredBy:    reg.RegisteredBy,
+		Status:          reg.Status,
+		RejectionReason: reg.RejectionReason,
+		ReviewedBy:      reg.ReviewedBy,
+		ReviewedAt:      reg.ReviewedAt,
+		CancelledAt:     reg.CancelledAt,
+		CancelledBy:     reg.CancelledBy,
+		PromotedAt:      reg.PromotedAt,
+		CreatedAt:       reg.CreatedAt,
+		UpdatedAt:       reg.UpdatedAt,
+	}
+}

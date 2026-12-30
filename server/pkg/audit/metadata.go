@@ -167,6 +167,37 @@ type FestTeamMetadata struct {
 func (FestTeamMetadata) auditMetadata()       {}
 func (FestTeamMetadata) MetadataKind() string { return "fest_team" }
 
+// FestEventPreferencesMetadata captures structured details for per-event preference updates.
+type FestEventPreferencesMetadata struct {
+	FestID                string `json:"fest_id"`
+	Slug                  string `json:"slug"`
+	EventID               string `json:"event_id"`
+	EventSlug             string `json:"event_slug,omitempty"`
+	WaitlistPromotionMode string `json:"waitlist_promotion_mode"`
+	AllowReregister       bool   `json:"allow_reregister"`
+	DisbandTeamOnCancel   bool   `json:"disband_team_on_cancel"`
+}
+
+func (FestEventPreferencesMetadata) auditMetadata()       {}
+func (FestEventPreferencesMetadata) MetadataKind() string { return "fest_event_preferences" }
+
+// FestRegistrationMetadata captures structured details for event registration lifecycle events.
+type FestRegistrationMetadata struct {
+	FestID         string `json:"fest_id"`
+	Slug           string `json:"slug"`
+	EventID        string `json:"event_id"`
+	EventSlug      string `json:"event_slug,omitempty"`
+	RegistrationID string `json:"registration_id"`
+	TeamID         string `json:"team_id,omitempty"`
+	UserID         string `json:"user_id,omitempty"`
+	Status         string `json:"status,omitempty"`
+	Reason         string `json:"reason,omitempty"`
+	AutoPromoted   bool   `json:"auto_promoted,omitempty"`
+}
+
+func (FestRegistrationMetadata) auditMetadata()       {}
+func (FestRegistrationMetadata) MetadataKind() string { return "fest_registration" }
+
 // NewEvent constructs a strongly-typed Event with compile-time checked Metadata.
 func NewEvent[M Metadata](action Action, targetType TargetType, targetID string, description string, meta M) (Event, error) {
 	raw, err := json.Marshal(meta)
@@ -289,6 +320,18 @@ func DecodeMetadata(event Event) (Metadata, error) {
 		var m FestTeamMetadata
 		if err := json.Unmarshal(event.Metadata, &m); err != nil {
 			return nil, fmt.Errorf("decode FestTeamMetadata: %w", err)
+		}
+		return m, nil
+	case ActionFestEventPrefsUpdated:
+		var m FestEventPreferencesMetadata
+		if err := json.Unmarshal(event.Metadata, &m); err != nil {
+			return nil, fmt.Errorf("decode FestEventPreferencesMetadata: %w", err)
+		}
+		return m, nil
+	case ActionFestRegCreated, ActionFestRegCancelled, ActionFestRegPromoted, ActionFestRegReviewed:
+		var m FestRegistrationMetadata
+		if err := json.Unmarshal(event.Metadata, &m); err != nil {
+			return nil, fmt.Errorf("decode FestRegistrationMetadata: %w", err)
 		}
 		return m, nil
 	default:

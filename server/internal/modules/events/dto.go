@@ -2,47 +2,73 @@ package events
 
 import "time"
 
+type EventPreferencesRequest struct {
+	WaitlistPromotionMode *string `json:"waitlist_promotion_mode,omitempty"`
+	AllowReregister       *bool   `json:"allow_reregister,omitempty"`
+	DisbandTeamOnCancel   *bool   `json:"disband_team_on_cancel,omitempty"`
+}
+
+type EventPreferencesResponse struct {
+	WaitlistPromotionMode string    `json:"waitlist_promotion_mode"`
+	AllowReregister       bool      `json:"allow_reregister"`
+	DisbandTeamOnCancel   bool      `json:"disband_team_on_cancel"`
+	UpdatedAt             time.Time `json:"updated_at"`
+}
+
 type CreateEventRequest struct {
-	Name                 string    `json:"name"`
-	Slug                 *string   `json:"slug,omitempty"`
-	Description          string    `json:"description"`
-	Venue                string    `json:"venue"`
-	StartTime            time.Time `json:"start_time"`
-	EndTime              time.Time `json:"end_time"`
-	Status               string    `json:"status,omitempty"`
-	Visibility           string    `json:"visibility,omitempty"`
-	ParticipationMode    string    `json:"participation_mode,omitempty"`
-	CanFormTeams         *bool     `json:"can_form_teams,omitempty"`
-	MinTeamSize          *int      `json:"min_team_size,omitempty"`
-	MaxTeamSize          *int      `json:"max_team_size,omitempty"`
-	TeamsRequireApproval bool      `json:"teams_require_approval,omitempty"`
-	AllowMultipleTeams   bool      `json:"allow_multiple_teams,omitempty"`
-	POCMemberIDs         []string  `json:"poc_member_ids,omitempty"`
-	SponsorIDs           []string  `json:"sponsor_ids,omitempty"`
-	AllowedEmails        []string  `json:"allowed_emails,omitempty"`
-	AllowedRoleIDs       []string  `json:"allowed_role_ids,omitempty"`
+	Name                 string                   `json:"name"`
+	Slug                 *string                  `json:"slug,omitempty"`
+	Description          string                   `json:"description"`
+	Venue                string                   `json:"venue"`
+	StartTime            time.Time                `json:"start_time"`
+	EndTime              time.Time                `json:"end_time"`
+	RegStart             *time.Time               `json:"reg_start,omitempty"`
+	RegEnd               *time.Time               `json:"reg_end,omitempty"`
+	MaxCapacity          *int                     `json:"max_capacity,omitempty"`
+	WaitlistEnabled      bool                     `json:"waitlist_enabled,omitempty"`
+	Status               string                   `json:"status,omitempty"`
+	Visibility           string                   `json:"visibility,omitempty"`
+	ParticipationMode    string                   `json:"participation_mode,omitempty"`
+	CanFormTeams         *bool                    `json:"can_form_teams,omitempty"`
+	MinTeamSize          *int                     `json:"min_team_size,omitempty"`
+	MaxTeamSize          *int                     `json:"max_team_size,omitempty"`
+	TeamsRequireApproval bool                     `json:"teams_require_approval,omitempty"`
+	AllowMultipleTeams   bool                     `json:"allow_multiple_teams,omitempty"`
+	Preferences          *EventPreferencesRequest `json:"preferences,omitempty"`
+	POCMemberIDs         []string                 `json:"poc_member_ids,omitempty"`
+	SponsorIDs           []string                 `json:"sponsor_ids,omitempty"`
+	AllowedEmails        []string                 `json:"allowed_emails,omitempty"`
+	AllowedRoleIDs       []string                 `json:"allowed_role_ids,omitempty"`
 }
 
 type UpdateEventRequest struct {
-	Name                 *string    `json:"name,omitempty"`
-	Slug                 *string    `json:"slug,omitempty"`
-	Description          *string    `json:"description,omitempty"`
-	Venue                *string    `json:"venue,omitempty"`
-	StartTime            *time.Time `json:"start_time,omitempty"`
-	EndTime              *time.Time `json:"end_time,omitempty"`
-	Status               *string    `json:"status,omitempty"`
-	Visibility           *string    `json:"visibility,omitempty"`
-	ParticipationMode    *string    `json:"participation_mode,omitempty"`
-	CanFormTeams         *bool      `json:"can_form_teams,omitempty"`
-	MinTeamSize          *int       `json:"min_team_size,omitempty"`
-	MaxTeamSize          *int       `json:"max_team_size,omitempty"`
-	TeamsRequireApproval *bool      `json:"teams_require_approval,omitempty"`
-	AllowMultipleTeams   *bool      `json:"allow_multiple_teams,omitempty"`
-	POCMemberIDs         []string   `json:"poc_member_ids,omitempty"`
-	SponsorIDs           []string   `json:"sponsor_ids,omitempty"`
-	AllowedEmails        []string   `json:"allowed_emails,omitempty"`
-	AllowedRoleIDs       []string   `json:"allowed_role_ids,omitempty"`
+	Name                 *string                  `json:"name,omitempty"`
+	Slug                 *string                  `json:"slug,omitempty"`
+	Description          *string                  `json:"description,omitempty"`
+	Venue                *string                  `json:"venue,omitempty"`
+	StartTime            *time.Time               `json:"start_time,omitempty"`
+	EndTime              *time.Time               `json:"end_time,omitempty"`
+	RegStart             *time.Time               `json:"reg_start,omitempty"`
+	RegEnd               *time.Time               `json:"reg_end,omitempty"`
+	MaxCapacity          *int                     `json:"max_capacity,omitempty"`
+	WaitlistEnabled      *bool                    `json:"waitlist_enabled,omitempty"`
+	Status               *string                  `json:"status,omitempty"`
+	Visibility           *string                  `json:"visibility,omitempty"`
+	ParticipationMode    *string                  `json:"participation_mode,omitempty"`
+	CanFormTeams         *bool                    `json:"can_form_teams,omitempty"`
+	MinTeamSize          *int                     `json:"min_team_size,omitempty"`
+	MaxTeamSize          *int                     `json:"max_team_size,omitempty"`
+	TeamsRequireApproval *bool                    `json:"teams_require_approval,omitempty"`
+	AllowMultipleTeams   *bool                    `json:"allow_multiple_teams,omitempty"`
+	Preferences          *EventPreferencesRequest `json:"preferences,omitempty"`
+	POCMemberIDs         []string                 `json:"poc_member_ids,omitempty"`
+	SponsorIDs           []string                 `json:"sponsor_ids,omitempty"`
+	AllowedEmails        []string                 `json:"allowed_emails,omitempty"`
+	AllowedRoleIDs       []string                 `json:"allowed_role_ids,omitempty"`
 
+	HasRegStart      bool `json:"-"`
+	HasRegEnd        bool `json:"-"`
+	HasMaxCapacity   bool `json:"-"`
 	HasPOCs          bool `json:"-"`
 	HasSponsors      bool `json:"-"`
 	HasAllowedEmails bool `json:"-"`
@@ -85,18 +111,23 @@ type EventResponse struct {
 	Name                 string                  `json:"name"`
 	Description          string                  `json:"description"`
 	Venue                string                  `json:"venue"`
-	StartTime            time.Time               `json:"start_time"`
-	EndTime              time.Time               `json:"end_time"`
-	BannerURL            *string                 `json:"banner_url"`
-	BannerStatus         string                  `json:"banner_status"`
-	Status               string                  `json:"status"`
-	Visibility           string                  `json:"visibility"`
-	ParticipationMode    string                  `json:"participation_mode"`
-	CanFormTeams         bool                    `json:"can_form_teams"`
-	MinTeamSize          int                     `json:"min_team_size"`
-	MaxTeamSize          int                     `json:"max_team_size"`
-	TeamsRequireApproval bool                    `json:"teams_require_approval"`
-	AllowMultipleTeams   bool                    `json:"allow_multiple_teams"`
+	StartTime            time.Time                `json:"start_time"`
+	EndTime              time.Time                `json:"end_time"`
+	RegStart             *time.Time               `json:"reg_start"`
+	RegEnd               *time.Time               `json:"reg_end"`
+	MaxCapacity          *int                     `json:"max_capacity"`
+	WaitlistEnabled      bool                     `json:"waitlist_enabled"`
+	BannerURL            *string                  `json:"banner_url"`
+	BannerStatus         string                   `json:"banner_status"`
+	Status               string                   `json:"status"`
+	Visibility           string                   `json:"visibility"`
+	ParticipationMode    string                   `json:"participation_mode"`
+	CanFormTeams         bool                     `json:"can_form_teams"`
+	MinTeamSize          int                      `json:"min_team_size"`
+	MaxTeamSize          int                      `json:"max_team_size"`
+	TeamsRequireApproval bool                     `json:"teams_require_approval"`
+	AllowMultipleTeams   bool                     `json:"allow_multiple_teams"`
+	Preferences          EventPreferencesResponse `json:"preferences"`
 	POCs                 []POCResponse           `json:"pocs"`
 	Sponsors             []LinkedSponsorResponse `json:"sponsors"`
 	AllowedUsers         []AllowedUserResponse   `json:"allowed_users,omitempty"`
@@ -158,4 +189,41 @@ type TeamResponse struct {
 
 type TeamsResponse struct {
 	Teams []TeamResponse `json:"teams"`
+}
+
+// --- Registration DTOs ---
+
+type ReviewRegistrationRequest struct {
+	Status          string  `json:"status"`
+	RejectionReason *string `json:"rejection_reason,omitempty"`
+}
+
+type RegistrationResponse struct {
+	ID              string     `json:"id"`
+	EventID         string     `json:"event_id"`
+	UserID          *string    `json:"user_id,omitempty"`
+	UserEmail       *string    `json:"user_email,omitempty"`
+	UserName        *string    `json:"user_name,omitempty"`
+	TeamID          *string    `json:"team_id,omitempty"`
+	TeamName        *string    `json:"team_name,omitempty"`
+	RegisteredBy    string     `json:"registered_by"`
+	Status          string     `json:"status"`
+	RejectionReason *string    `json:"rejection_reason,omitempty"`
+	ReviewedBy      *string    `json:"reviewed_by,omitempty"`
+	ReviewedAt      *time.Time `json:"reviewed_at,omitempty"`
+	CancelledAt     *time.Time `json:"cancelled_at,omitempty"`
+	CancelledBy     *string    `json:"cancelled_by,omitempty"`
+	PromotedAt      *time.Time `json:"promoted_at,omitempty"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+}
+
+type RegistrationsResponse struct {
+	Registrations []RegistrationResponse `json:"registrations"`
+}
+
+type CancelRegistrationResponse struct {
+	Registration       RegistrationResponse  `json:"registration"`
+	AutoPromoted       *RegistrationResponse `json:"auto_promoted,omitempty"`
+	TeamDisbanded      bool                  `json:"team_disbanded,omitempty"`
 }

@@ -71,6 +71,11 @@ const (
 	ActionFestTeamLeaderTransfer Action = "fest.team_leader_transferred"
 	ActionFestTeamReviewed       Action = "fest.team_reviewed"
 	ActionFestTeamDisbanded      Action = "fest.team_disbanded"
+	ActionFestEventPrefsUpdated  Action = "fest.event_preferences_updated"
+	ActionFestRegCreated         Action = "fest.registration_created"
+	ActionFestRegCancelled       Action = "fest.registration_cancelled"
+	ActionFestRegPromoted        Action = "fest.registration_promoted"
+	ActionFestRegReviewed        Action = "fest.registration_reviewed"
 
 	// System actions (no human actor)
 	ActionSystemBackupFailed    Action = "system.backup_failed"
@@ -86,9 +91,11 @@ const (
 	TargetFestRole        TargetType = "fest_role"
 	TargetFestPreferences TargetType = "fest_preferences"
 	TargetFestSponsor     TargetType = "fest_sponsor"
-	TargetFestEvent       TargetType = "fest_event"
-	TargetFestTeam        TargetType = "fest_team"
-	TargetSystem          TargetType = "system"
+	TargetFestEvent        TargetType = "fest_event"
+	TargetFestEventPrefs   TargetType = "fest_event_preferences"
+	TargetFestTeam         TargetType = "fest_team"
+	TargetFestRegistration TargetType = "fest_registration"
+	TargetSystem           TargetType = "system"
 )
 
 var (

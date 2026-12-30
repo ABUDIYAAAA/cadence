@@ -477,7 +477,13 @@ func (h *Handler) HandleListMembers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	members, err := h.service.ListMembers(r.Context(), chi.URLParam(r, "slug"), userID)
+	limit, offset, err := parsePageParams(r)
+	if err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	members, limit, offset, err := h.service.ListMembers(r.Context(), chi.URLParam(r, "slug"), userID, limit, offset)
 	if err != nil {
 		writeServiceError(w, err)
 		return
@@ -487,7 +493,27 @@ func (h *Handler) HandleListMembers(w http.ResponseWriter, r *http.Request) {
 	for _, m := range members {
 		out = append(out, toMemberResponse(m))
 	}
-	utils.JSON(w, http.StatusOK, MembersResponse{Members: out})
+	utils.JSON(w, http.StatusOK, MembersResponse{Members: out, Limit: limit, Offset: offset})
+}
+
+func parsePageParams(r *http.Request) (int, int, error) {
+	q := r.URL.Query()
+	var limit, offset int
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v <= 0 {
+			return 0, 0, errors.New("invalid limit")
+		}
+		limit = v
+	}
+	if raw := strings.TrimSpace(q.Get("offset")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 0 {
+			return 0, 0, errors.New("invalid offset")
+		}
+		offset = v
+	}
+	return limit, offset, nil
 }
 
 func (h *Handler) HandleAddMember(w http.ResponseWriter, r *http.Request) {

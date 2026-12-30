@@ -52,17 +52,21 @@ type SponsorResponse struct {
 
 type SponsorsResponse struct {
 	Sponsors []SponsorResponse `json:"sponsors"`
+	Limit    int               `json:"limit"`
+	Offset   int               `json:"offset"`
 }
 
 // --- Repository ---
 
-func (r *Repository) ListSponsors(ctx context.Context, festID string) ([]Sponsor, error) {
+func (r *Repository) ListSponsors(ctx context.Context, festID string, limit, offset int) ([]Sponsor, error) {
+	limit, offset = clampPage(limit, offset)
 	rows, err := r.db.Query(ctx, `
 		SELECT id, fest_id, name, title, website_url, logo_url, logo_key, logo_status, sort_order, created_at, updated_at
 		FROM fest_sponsors
 		WHERE fest_id = $1
 		ORDER BY sort_order ASC, created_at ASC
-	`, festID)
+		LIMIT $2 OFFSET $3
+	`, festID, limit, offset)
 	if err != nil {
 		return nil, fmt.Errorf("list fest sponsors: %w", err)
 	}
@@ -318,12 +322,14 @@ func (u sponsorLogoUpdater) MarkImageFailed(ctx context.Context, sponsorID strin
 
 // --- Service ---
 
-func (s *Service) ListSponsors(ctx context.Context, slug, userID string) ([]Sponsor, error) {
+func (s *Service) ListSponsors(ctx context.Context, slug, userID string, limit, offset int) ([]Sponsor, int, int, error) {
 	fest, _, err := s.authorize(ctx, slug, userID, PermFestSponsorsRead)
 	if err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
-	return s.repo.ListSponsors(ctx, fest.ID)
+	limit, offset = clampPage(limit, offset)
+	sponsors, err := s.repo.ListSponsors(ctx, fest.ID, limit, offset)
+	return sponsors, limit, offset, err
 }
 
 func (s *Service) CreateSponsor(ctx context.Context, slug, userID string, req CreateSponsorRequest) (*Sponsor, error) {
@@ -444,7 +450,12 @@ func (h *Handler) HandleListSponsors(w http.ResponseWriter, r *http.Request) {
 		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	sponsors, err := h.service.ListSponsors(r.Context(), chi.URLParam(r, "slug"), userID)
+	limit, offset, err := parsePageParams(r)
+	if err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	sponsors, limit, offset, err := h.service.ListSponsors(r.Context(), chi.URLParam(r, "slug"), userID, limit, offset)
 	if err != nil {
 		writeServiceError(w, err)
 		return
@@ -453,7 +464,7 @@ func (h *Handler) HandleListSponsors(w http.ResponseWriter, r *http.Request) {
 	for _, sp := range sponsors {
 		out = append(out, toSponsorResponse(sp))
 	}
-	utils.JSON(w, http.StatusOK, SponsorsResponse{Sponsors: out})
+	utils.JSON(w, http.StatusOK, SponsorsResponse{Sponsors: out, Limit: limit, Offset: offset})
 }
 
 func (h *Handler) HandleCreateSponsor(w http.ResponseWriter, r *http.Request) {

@@ -169,6 +169,8 @@ type MemberResponse struct {
 
 type MembersResponse struct {
 	Members []MemberResponse `json:"members"`
+	Limit   int              `json:"limit"`
+	Offset  int              `json:"offset"`
 }
 
 type LogoUploadResponse struct {

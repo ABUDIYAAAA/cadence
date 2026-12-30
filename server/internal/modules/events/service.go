@@ -181,18 +181,20 @@ func (s *Service) CreateEvent(ctx context.Context, festSlug, userID string, req 
 	return nil, lastErr
 }
 
-func (s *Service) ListEvents(ctx context.Context, festSlug, userID, userEmail, statusFilter string) ([]Event, error) {
+func (s *Service) ListEvents(ctx context.Context, festSlug, userID, userEmail, statusFilter string, limit, offset int) ([]Event, int, int, error) {
 	fest, access, err := s.festsSvc.GetFestWithAccess(ctx, festSlug, userID)
 	if err != nil {
-		return nil, mapFestErr(err)
+		return nil, 0, 0, mapFestErr(err)
 	}
 	canReadAll := access != nil && access.HasPermission(fests.PermFestEventsRead)
 	if !canReadAll {
 		if !isFestVisibleToNonOrganiser(fest, access) {
-			return nil, ErrForbidden
+			return nil, 0, 0, ErrForbidden
 		}
 	}
-	return s.repo.ListEvents(ctx, fest.ID, strings.ToLower(strings.TrimSpace(statusFilter)), canReadAll, userID, userEmail)
+	limit, offset = clampPage(limit, offset)
+	items, err := s.repo.ListEvents(ctx, fest.ID, strings.ToLower(strings.TrimSpace(statusFilter)), canReadAll, userID, userEmail, limit, offset)
+	return items, limit, offset, err
 }
 
 func (s *Service) GetEvent(ctx context.Context, festSlug, eventSlug, userID, userEmail string) (*Event, error) {

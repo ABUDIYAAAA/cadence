@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
+	"strings"
 
 	"devclubxnst.com/cadence/internal/media"
 	"devclubxnst.com/cadence/internal/modules/auth"
@@ -29,7 +31,12 @@ func (h *Handler) HandleListEvents(w http.ResponseWriter, r *http.Request) {
 		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	items, err := h.service.ListEvents(r.Context(), chi.URLParam(r, "slug"), claims.UserID, claims.Email, r.URL.Query().Get("status"))
+	limit, offset, err := parsePageParams(r)
+	if err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	items, limit, offset, err := h.service.ListEvents(r.Context(), chi.URLParam(r, "slug"), claims.UserID, claims.Email, r.URL.Query().Get("status"), limit, offset)
 	if err != nil {
 		writeServiceError(w, err)
 		return
@@ -38,7 +45,27 @@ func (h *Handler) HandleListEvents(w http.ResponseWriter, r *http.Request) {
 	for _, ev := range items {
 		out = append(out, toEventResponse(ev))
 	}
-	utils.JSON(w, http.StatusOK, EventsResponse{Events: out})
+	utils.JSON(w, http.StatusOK, EventsResponse{Events: out, Limit: limit, Offset: offset})
+}
+
+func parsePageParams(r *http.Request) (int, int, error) {
+	q := r.URL.Query()
+	var limit, offset int
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v <= 0 {
+			return 0, 0, errors.New("invalid limit")
+		}
+		limit = v
+	}
+	if raw := strings.TrimSpace(q.Get("offset")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 0 {
+			return 0, 0, errors.New("invalid offset")
+		}
+		offset = v
+	}
+	return limit, offset, nil
 }
 
 func (h *Handler) HandleCreateEvent(w http.ResponseWriter, r *http.Request) {

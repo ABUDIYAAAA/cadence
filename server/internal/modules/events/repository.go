@@ -205,7 +205,8 @@ func (r *Repository) GetEventBySlug(ctx context.Context, festID, eventSlug strin
 	return &out, nil
 }
 
-func (r *Repository) ListEvents(ctx context.Context, festID, statusFilter string, includeAll bool, userID, userEmail string) ([]Event, error) {
+func (r *Repository) ListEvents(ctx context.Context, festID, statusFilter string, includeAll bool, userID, userEmail string, limit, offset int) ([]Event, error) {
+	limit, offset = clampPage(limit, offset)
 	var (
 		rows pgx.Rows
 		err  error
@@ -226,7 +227,8 @@ func (r *Repository) ListEvents(ctx context.Context, festID, statusFilter string
 				LEFT JOIN event_preferences ep ON ep.event_id = e.id
 				WHERE e.fest_id = $1 AND e.status = $2
 				ORDER BY e.start_time ASC, e.created_at ASC
-			`, festID, statusFilter)
+				LIMIT $3 OFFSET $4
+			`, festID, statusFilter, limit, offset)
 		} else {
 			rows, err = r.db.Query(ctx, `
 				SELECT e.id, e.fest_id, e.slug, e.name, e.description, e.venue, e.start_time, e.end_time,
@@ -242,7 +244,8 @@ func (r *Repository) ListEvents(ctx context.Context, festID, statusFilter string
 				LEFT JOIN event_preferences ep ON ep.event_id = e.id
 				WHERE e.fest_id = $1
 				ORDER BY e.start_time ASC, e.created_at ASC
-			`, festID)
+				LIMIT $2 OFFSET $3
+			`, festID, limit, offset)
 		}
 	} else {
 		rows, err = r.db.Query(ctx, `
@@ -277,7 +280,8 @@ func (r *Repository) ListEvents(ctx context.Context, festID, statusFilter string
 			      )
 			  )
 			ORDER BY e.start_time ASC, e.created_at ASC
-		`, festID, userID, strings.ToLower(strings.TrimSpace(userEmail)))
+			LIMIT $4 OFFSET $5
+		`, festID, userID, strings.ToLower(strings.TrimSpace(userEmail)), limit, offset)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("list events: %w", err)
@@ -309,18 +313,159 @@ func (r *Repository) ListEvents(ctx context.Context, festID, statusFilter string
 		return events, nil
 	}
 
-	tx, err := r.db.Begin(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("begin hydrate events tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	for i := range events {
-		if err := hydrateEventTx(ctx, tx, &events[i], includeAll); err != nil {
-			return nil, err
-		}
+	if err := r.batchHydrateEvents(ctx, events, includeAll); err != nil {
+		return nil, err
 	}
 	return events, nil
+}
+
+// batchHydrateEvents loads POCs, sponsors, and optional allowlists for all events in O(1) batched queries
+// instead of per-row N+1 queries.
+func (r *Repository) batchHydrateEvents(ctx context.Context, events []Event, includeAllowlist bool) error {
+	ids := make([]string, len(events))
+	byID := make(map[string]*Event, len(events))
+	for i := range events {
+		events[i].POCs = make([]POC, 0)
+		events[i].Sponsors = make([]LinkedSponsor, 0)
+		if includeAllowlist {
+			events[i].AllowedUsers = make([]AllowedUser, 0)
+			events[i].AllowedRoles = make([]AllowedRole, 0)
+		}
+		ids[i] = events[i].ID
+		byID[events[i].ID] = &events[i]
+	}
+
+	// 1. Batched POCs
+	pocRows, err := r.db.Query(ctx, `
+		SELECT ep.event_id, fm.id, fm.user_id, fm.email, COALESCE(u.name, fm.invited_name)
+		FROM event_pocs ep
+		JOIN fest_members fm ON fm.id = ep.member_id
+		LEFT JOIN users u ON u.id = fm.user_id
+		WHERE ep.event_id = ANY($1::uuid[])
+		ORDER BY fm.email ASC
+	`, ids)
+	if err != nil {
+		return fmt.Errorf("batch load event pocs: %w", err)
+	}
+	for pocRows.Next() {
+		var (
+			evID string
+			p    POC
+		)
+		if err := pocRows.Scan(&evID, &p.MemberID, &p.UserID, &p.Email, &p.Name); err != nil {
+			pocRows.Close()
+			return fmt.Errorf("scan batched event poc: %w", err)
+		}
+		if ev, ok := byID[evID]; ok {
+			ev.POCs = append(ev.POCs, p)
+		}
+	}
+	pocRows.Close()
+	if err := pocRows.Err(); err != nil {
+		return err
+	}
+
+	// 2. Batched sponsors
+	spRows, err := r.db.Query(ctx, `
+		SELECT es.event_id, s.id, s.name, s.title, s.website_url, s.logo_url, s.logo_status, es.sort_order
+		FROM event_sponsors es
+		JOIN fest_sponsors s ON s.id = es.sponsor_id
+		WHERE es.event_id = ANY($1::uuid[])
+		ORDER BY es.sort_order ASC, s.sort_order ASC, s.name ASC
+	`, ids)
+	if err != nil {
+		return fmt.Errorf("batch load event sponsors: %w", err)
+	}
+	for spRows.Next() {
+		var (
+			evID string
+			sp   LinkedSponsor
+		)
+		if err := spRows.Scan(&evID, &sp.ID, &sp.Name, &sp.Title, &sp.WebsiteURL, &sp.LogoURL, &sp.LogoStatus, &sp.SortOrder); err != nil {
+			spRows.Close()
+			return fmt.Errorf("scan batched event sponsor: %w", err)
+		}
+		if ev, ok := byID[evID]; ok {
+			ev.Sponsors = append(ev.Sponsors, sp)
+		}
+	}
+	spRows.Close()
+	if err := spRows.Err(); err != nil {
+		return err
+	}
+
+	if !includeAllowlist {
+		return nil
+	}
+
+	// 3. Batched allowed users
+	auRows, err := r.db.Query(ctx, `
+		SELECT event_id, id, user_id, email
+		FROM event_allowed_users
+		WHERE event_id = ANY($1::uuid[])
+		ORDER BY email ASC
+	`, ids)
+	if err != nil {
+		return fmt.Errorf("batch load event allowed users: %w", err)
+	}
+	for auRows.Next() {
+		var (
+			evID string
+			au   AllowedUser
+		)
+		if err := auRows.Scan(&evID, &au.ID, &au.UserID, &au.Email); err != nil {
+			auRows.Close()
+			return fmt.Errorf("scan batched event allowed user: %w", err)
+		}
+		au.Pending = au.UserID == nil
+		if ev, ok := byID[evID]; ok {
+			ev.AllowedUsers = append(ev.AllowedUsers, au)
+		}
+	}
+	auRows.Close()
+	if err := auRows.Err(); err != nil {
+		return err
+	}
+
+	// 4. Batched allowed roles
+	arRows, err := r.db.Query(ctx, `
+		SELECT ar.event_id, g.id, g.name
+		FROM event_allowed_roles ar
+		JOIN fest_permission_groups g ON g.id = ar.group_id
+		WHERE ar.event_id = ANY($1::uuid[])
+		ORDER BY g.name ASC
+	`, ids)
+	if err != nil {
+		return fmt.Errorf("batch load event allowed roles: %w", err)
+	}
+	for arRows.Next() {
+		var (
+			evID string
+			ar   AllowedRole
+		)
+		if err := arRows.Scan(&evID, &ar.ID, &ar.Name); err != nil {
+			arRows.Close()
+			return fmt.Errorf("scan batched event allowed role: %w", err)
+		}
+		if ev, ok := byID[evID]; ok {
+			ev.AllowedRoles = append(ev.AllowedRoles, ar)
+		}
+	}
+	arRows.Close()
+	return arRows.Err()
+}
+
+func clampPage(limit, offset int) (int, int) {
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	return limit, offset
 }
 
 func (r *Repository) IsUserAllowedForRestrictedEvent(ctx context.Context, festID, eventID, userID, userEmail string) (bool, error) {

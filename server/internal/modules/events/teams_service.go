@@ -61,16 +61,19 @@ func (s *Service) JoinTeam(ctx context.Context, festSlug, eventSlug, userID, use
 	return s.repo.JoinTeamByCode(ctx, fest, ev, code, userID)
 }
 
-func (s *Service) ListTeams(ctx context.Context, festSlug, eventSlug, userID, userEmail string, mineOnly bool) ([]Team, error) {
+func (s *Service) ListTeams(ctx context.Context, festSlug, eventSlug, userID, userEmail string, mineOnly bool, limit, offset int) ([]Team, int, int, error) {
 	_, access, ev, err := s.resolveEventForViewer(ctx, festSlug, eventSlug, userID, userEmail)
 	if err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
+	limit, offset = clampPage(limit, offset)
 	canReadAll := access != nil && access.HasPermission(fests.PermFestTeamsRead)
 	if mineOnly || !canReadAll {
-		return s.repo.ListTeams(ctx, ev.ID, userID)
+		items, err := s.repo.ListTeams(ctx, ev.ID, userID, limit, offset)
+		return items, limit, offset, err
 	}
-	return s.repo.ListTeams(ctx, ev.ID, "")
+	items, err := s.repo.ListTeams(ctx, ev.ID, "", limit, offset)
+	return items, limit, offset, err
 }
 
 func (s *Service) GetTeam(ctx context.Context, festSlug, eventSlug, teamID, userID, userEmail string) (*Team, error) {

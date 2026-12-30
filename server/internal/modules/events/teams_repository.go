@@ -174,7 +174,8 @@ func (r *Repository) JoinTeamByCode(ctx context.Context, fest *fests.Fest, ev *E
 	return &t, nil
 }
 
-func (r *Repository) ListTeams(ctx context.Context, eventID string, onlyUserID string) ([]Team, error) {
+func (r *Repository) ListTeams(ctx context.Context, eventID string, onlyUserID string, limit, offset int) ([]Team, error) {
+	limit, offset = clampPage(limit, offset)
 	var (
 		rows pgx.Rows
 		err  error
@@ -190,12 +191,14 @@ func (r *Repository) ListTeams(ctx context.Context, eventID string, onlyUserID s
 			JOIN event_team_members tm ON tm.team_id = t.id
 			WHERE t.event_id = $1 AND tm.user_id = $2
 			ORDER BY t.created_at ASC
-		`, eventID, onlyUserID)
+			LIMIT $3 OFFSET $4
+		`, eventID, onlyUserID, limit, offset)
 	} else {
 		rows, err = r.db.Query(ctx, selectCols+`
 			WHERE t.event_id = $1
 			ORDER BY t.created_at ASC
-		`, eventID)
+			LIMIT $2 OFFSET $3
+		`, eventID, limit, offset)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("list event teams: %w", err)
@@ -221,18 +224,52 @@ func (r *Repository) ListTeams(ctx context.Context, eventID string, onlyUserID s
 		return teams, nil
 	}
 
-	tx, err := r.db.Begin(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("begin hydrate teams tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	for i := range teams {
-		if err := hydrateTeamMembersTx(ctx, tx, &teams[i]); err != nil {
-			return nil, err
-		}
+	if err := r.batchHydrateTeams(ctx, teams); err != nil {
+		return nil, err
 	}
 	return teams, nil
+}
+
+// batchHydrateTeams loads members for all teams in a single batched query (eliminating N+1).
+func (r *Repository) batchHydrateTeams(ctx context.Context, teams []Team) error {
+	ids := make([]string, len(teams))
+	byID := make(map[string]*Team, len(teams))
+	for i := range teams {
+		teams[i].Members = make([]TeamMember, 0)
+		ids[i] = teams[i].ID
+		byID[teams[i].ID] = &teams[i]
+	}
+
+	rows, err := r.db.Query(ctx, `
+		SELECT tm.team_id, tm.user_id, u.email, u.name, tm.joined_at
+		FROM event_team_members tm
+		JOIN users u ON u.id = tm.user_id
+		WHERE tm.team_id = ANY($1::uuid[])
+		ORDER BY tm.joined_at ASC
+	`, ids)
+	if err != nil {
+		return fmt.Errorf("batch load team members: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			teamID string
+			m      TeamMember
+		)
+		if err := rows.Scan(&teamID, &m.UserID, &m.Email, &m.Name, &m.JoinedAt); err != nil {
+			return fmt.Errorf("scan batched team member: %w", err)
+		}
+		if t, ok := byID[teamID]; ok {
+			m.IsLeader = m.UserID == t.LeaderID
+			if m.IsLeader {
+				t.Members = append([]TeamMember{m}, t.Members...)
+			} else {
+				t.Members = append(t.Members, m)
+			}
+		}
+	}
+	return rows.Err()
 }
 
 func (r *Repository) GetTeamByID(ctx context.Context, eventID, teamID string) (*Team, error) {

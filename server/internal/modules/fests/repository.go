@@ -1171,8 +1171,22 @@ func (r *Repository) ListAuditLogs(ctx context.Context, festID string, filter Au
 	return entries, total, nil
 }
 
-// ListMembers returns all members (including lazy pending invites) and their assigned groups.
-func (r *Repository) ListMembers(ctx context.Context, festID string) ([]Member, error) {
+func clampPage(limit, offset int) (int, int) {
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	return limit, offset
+}
+
+// ListMembers returns paginated members (including lazy pending invites) and their assigned role.
+func (r *Repository) ListMembers(ctx context.Context, festID string, limit, offset int) ([]Member, error) {
+	limit, offset = clampPage(limit, offset)
 	const q = `
 		SELECT fm.id, fm.fest_id, fm.user_id, fm.email, COALESCE(u.name, fm.invited_name), fm.created_at,
 		       g.id, g.name, g.is_system, g.is_organiser
@@ -1182,8 +1196,9 @@ func (r *Repository) ListMembers(ctx context.Context, festID string) ([]Member, 
 		LEFT JOIN fest_permission_groups g ON g.id = mg.group_id
 		WHERE fm.fest_id = $1
 		ORDER BY fm.created_at ASC
+		LIMIT $2 OFFSET $3
 	`
-	rows, err := r.db.Query(ctx, q, festID)
+	rows, err := r.db.Query(ctx, q, festID, limit, offset)
 	if err != nil {
 		return nil, fmt.Errorf("list fest members: %w", err)
 	}

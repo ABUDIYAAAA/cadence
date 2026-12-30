@@ -374,13 +374,15 @@ func (s *Service) ListAuditLogs(ctx context.Context, slug, userID string, filter
 	return entries, total, filter.Limit, filter.Offset, nil
 }
 
-// ListMembers returns all members (including lazy pending invites) for a fest.
-func (s *Service) ListMembers(ctx context.Context, slug, userID string) ([]Member, error) {
+// ListMembers returns paginated members (including lazy pending invites) for a fest.
+func (s *Service) ListMembers(ctx context.Context, slug, userID string, limit, offset int) ([]Member, int, int, error) {
 	fest, _, err := s.authorize(ctx, slug, userID, PermFestMembersRead)
 	if err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
-	return s.repo.ListMembers(ctx, fest.ID)
+	limit, offset = clampPage(limit, offset)
+	members, err := s.repo.ListMembers(ctx, fest.ID, limit, offset)
+	return members, limit, offset, err
 }
 
 // AddMember adds a user by email (binding immediately or creating a pending invite).

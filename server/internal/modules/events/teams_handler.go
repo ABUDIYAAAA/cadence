@@ -16,7 +16,12 @@ func (h *Handler) HandleListTeams(w http.ResponseWriter, r *http.Request) {
 		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	teams, err := h.service.ListTeams(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "eventSlug"), claims.UserID, claims.Email, false)
+	limit, offset, err := parsePageParams(r)
+	if err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	teams, limit, offset, err := h.service.ListTeams(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "eventSlug"), claims.UserID, claims.Email, false, limit, offset)
 	if err != nil {
 		writeServiceError(w, err)
 		return
@@ -25,7 +30,7 @@ func (h *Handler) HandleListTeams(w http.ResponseWriter, r *http.Request) {
 	for _, t := range teams {
 		out = append(out, toTeamResponse(t))
 	}
-	utils.JSON(w, http.StatusOK, TeamsResponse{Teams: out})
+	utils.JSON(w, http.StatusOK, TeamsResponse{Teams: out, Limit: limit, Offset: offset})
 }
 
 func (h *Handler) HandleMyTeams(w http.ResponseWriter, r *http.Request) {
@@ -34,7 +39,12 @@ func (h *Handler) HandleMyTeams(w http.ResponseWriter, r *http.Request) {
 		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	teams, err := h.service.ListTeams(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "eventSlug"), claims.UserID, claims.Email, true)
+	limit, offset, err := parsePageParams(r)
+	if err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	teams, limit, offset, err := h.service.ListTeams(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "eventSlug"), claims.UserID, claims.Email, true, limit, offset)
 	if err != nil {
 		writeServiceError(w, err)
 		return
@@ -43,7 +53,7 @@ func (h *Handler) HandleMyTeams(w http.ResponseWriter, r *http.Request) {
 	for _, t := range teams {
 		out = append(out, toTeamResponse(t))
 	}
-	utils.JSON(w, http.StatusOK, TeamsResponse{Teams: out})
+	utils.JSON(w, http.StatusOK, TeamsResponse{Teams: out, Limit: limit, Offset: offset})
 }
 
 func (h *Handler) HandleCreateTeam(w http.ResponseWriter, r *http.Request) {

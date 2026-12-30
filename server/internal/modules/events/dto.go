@@ -138,6 +138,8 @@ type EventResponse struct {
 
 type EventsResponse struct {
 	Events []EventResponse `json:"events"`
+	Limit  int             `json:"limit"`
+	Offset int             `json:"offset"`
 }
 
 type BannerUploadResponse struct {
@@ -180,7 +182,9 @@ type TeamResponse struct {
 }
 
 type TeamsResponse struct {
-	Teams []TeamResponse `json:"teams"`
+	Teams  []TeamResponse `json:"teams"`
+	Limit  int            `json:"limit"`
+	Offset int            `json:"offset"`
 }
 
 // --- Registration DTOs ---
@@ -212,6 +216,8 @@ type RegistrationResponse struct {
 
 type RegistrationsResponse struct {
 	Registrations []RegistrationResponse `json:"registrations"`
+	Limit         int                    `json:"limit"`
+	Offset        int                    `json:"offset"`
 }
 
 type CancelRegistrationResponse struct {

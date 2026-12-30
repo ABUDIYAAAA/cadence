@@ -351,7 +351,8 @@ func (r *Repository) RegisterTeam(ctx context.Context, fest *fests.Fest, ev *Eve
 	return reg, nil
 }
 
-func (r *Repository) ListRegistrations(ctx context.Context, eventID, statusFilter, onlyUserID string) ([]Registration, error) {
+func (r *Repository) ListRegistrations(ctx context.Context, eventID, statusFilter, onlyUserID string, limit, offset int) ([]Registration, error) {
+	limit, offset = clampPage(limit, offset)
 	var (
 		rows pgx.Rows
 		err  error
@@ -377,17 +378,20 @@ func (r *Repository) ListRegistrations(ctx context.Context, eventID, statusFilte
 			      )
 			  )
 			ORDER BY er.created_at DESC
-		`, eventID, onlyUserID)
+			LIMIT $3 OFFSET $4
+		`, eventID, onlyUserID, limit, offset)
 	} else if statusFilter != "" {
 		rows, err = r.db.Query(ctx, baseSelect+`
 			WHERE er.event_id = $1 AND er.status = $2
 			ORDER BY er.created_at ASC
-		`, eventID, statusFilter)
+			LIMIT $3 OFFSET $4
+		`, eventID, statusFilter, limit, offset)
 	} else {
 		rows, err = r.db.Query(ctx, baseSelect+`
 			WHERE er.event_id = $1
 			ORDER BY er.created_at ASC
-		`, eventID)
+			LIMIT $2 OFFSET $3
+		`, eventID, limit, offset)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("list registrations: %w", err)
@@ -941,16 +945,19 @@ func (s *Service) RegisterTeam(ctx context.Context, festSlug, eventSlug, teamID,
 	return s.repo.RegisterTeam(ctx, fest, ev, teamID, userID)
 }
 
-func (s *Service) ListRegistrations(ctx context.Context, festSlug, eventSlug, userID, userEmail, statusFilter string, mineOnly bool) ([]Registration, error) {
+func (s *Service) ListRegistrations(ctx context.Context, festSlug, eventSlug, userID, userEmail, statusFilter string, mineOnly bool, limit, offset int) ([]Registration, int, int, error) {
 	_, access, ev, err := s.resolveEventForViewer(ctx, festSlug, eventSlug, userID, userEmail)
 	if err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
+	limit, offset = clampPage(limit, offset)
 	canReadAll := access != nil && access.HasPermission(fests.PermFestRegistrationsRead)
 	if mineOnly || !canReadAll {
-		return s.repo.ListRegistrations(ctx, ev.ID, "", userID)
+		items, err := s.repo.ListRegistrations(ctx, ev.ID, "", userID, limit, offset)
+		return items, limit, offset, err
 	}
-	return s.repo.ListRegistrations(ctx, ev.ID, strings.ToLower(strings.TrimSpace(statusFilter)), "")
+	items, err := s.repo.ListRegistrations(ctx, ev.ID, strings.ToLower(strings.TrimSpace(statusFilter)), "", limit, offset)
+	return items, limit, offset, err
 }
 
 func (s *Service) CancelRegistration(ctx context.Context, festSlug, eventSlug, regID, callerID, callerEmail string) (*Registration, *Registration, bool, error) {
@@ -1047,7 +1054,12 @@ func (h *Handler) HandleListRegistrations(w http.ResponseWriter, r *http.Request
 		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	regs, err := h.service.ListRegistrations(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "eventSlug"), claims.UserID, claims.Email, r.URL.Query().Get("status"), false)
+	limit, offset, err := parsePageParams(r)
+	if err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	regs, limit, offset, err := h.service.ListRegistrations(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "eventSlug"), claims.UserID, claims.Email, r.URL.Query().Get("status"), false, limit, offset)
 	if err != nil {
 		writeServiceError(w, err)
 		return
@@ -1056,7 +1068,7 @@ func (h *Handler) HandleListRegistrations(w http.ResponseWriter, r *http.Request
 	for _, rg := range regs {
 		out = append(out, toRegistrationResponse(rg))
 	}
-	utils.JSON(w, http.StatusOK, RegistrationsResponse{Registrations: out})
+	utils.JSON(w, http.StatusOK, RegistrationsResponse{Registrations: out, Limit: limit, Offset: offset})
 }
 
 func (h *Handler) HandleMyRegistrations(w http.ResponseWriter, r *http.Request) {
@@ -1065,7 +1077,12 @@ func (h *Handler) HandleMyRegistrations(w http.ResponseWriter, r *http.Request) 
 		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	regs, err := h.service.ListRegistrations(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "eventSlug"), claims.UserID, claims.Email, "", true)
+	limit, offset, err := parsePageParams(r)
+	if err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	regs, limit, offset, err := h.service.ListRegistrations(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "eventSlug"), claims.UserID, claims.Email, "", true, limit, offset)
 	if err != nil {
 		writeServiceError(w, err)
 		return
@@ -1074,7 +1091,7 @@ func (h *Handler) HandleMyRegistrations(w http.ResponseWriter, r *http.Request) 
 	for _, rg := range regs {
 		out = append(out, toRegistrationResponse(rg))
 	}
-	utils.JSON(w, http.StatusOK, RegistrationsResponse{Registrations: out})
+	utils.JSON(w, http.StatusOK, RegistrationsResponse{Registrations: out, Limit: limit, Offset: offset})
 }
 
 func (h *Handler) HandleRegisterSolo(w http.ResponseWriter, r *http.Request) {

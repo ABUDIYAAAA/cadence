@@ -6,8 +6,10 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
-// RegisterRoutes mounts fest-scoped event and team endpoints under /fests/{slug}/events.
+// RegisterRoutes mounts fest-scoped timeline, event, and team endpoints under /fests/{slug}.
 func RegisterRoutes(r chi.Router, h *Handler, authMiddleware func(http.Handler) http.Handler) {
+	r.With(authMiddleware).Get("/fests/{slug}/timeline", h.HandleGetFestTimeline)
+
 	r.Route("/fests/{slug}/events", func(r chi.Router) {
 		r.Use(authMiddleware)
 
@@ -26,6 +28,27 @@ func RegisterRoutes(r chi.Router, h *Handler, authMiddleware func(http.Handler) 
 				r.Get("/", h.HandleListEventOrganisers)
 				r.Post("/", h.HandleAddEventOrganiser)
 				r.Delete("/{memberId}", h.HandleRemoveEventOrganiser)
+			})
+
+			r.Route("/links", func(r chi.Router) {
+				r.Get("/", h.HandleListEventLinks)
+				r.Post("/", h.HandleCreateEventLink)
+				r.Patch("/{linkId}", h.HandleUpdateEventLink)
+				r.Delete("/{linkId}", h.HandleDeleteEventLink)
+			})
+
+			r.Route("/files", func(r chi.Router) {
+				r.Get("/", h.HandleListEventFiles)
+				r.Post("/", h.HandleUploadEventFile)
+				r.Delete("/{fileId}", h.HandleDeleteEventFile)
+			})
+
+			r.Route("/timeline", func(r chi.Router) {
+				r.Get("/", h.HandleGetEventTimeline)
+				r.Post("/", h.HandleCreateTimelineItem)
+				r.Patch("/visibility", h.HandleUpdateTimelineVisibility)
+				r.Patch("/{itemId}", h.HandleUpdateTimelineItem)
+				r.Delete("/{itemId}", h.HandleDeleteTimelineItem)
 			})
 
 			r.Route("/registrations", func(r chi.Router) {

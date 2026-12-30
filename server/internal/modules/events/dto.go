@@ -26,6 +26,10 @@ type CreateEventRequest struct {
 	RegEnd               *time.Time               `json:"reg_end,omitempty"`
 	MaxCapacity          *int                     `json:"max_capacity,omitempty"`
 	WaitlistEnabled      bool                     `json:"waitlist_enabled,omitempty"`
+	FirstPrize           *string                  `json:"first_prize,omitempty"`
+	SecondPrize          *string                  `json:"second_prize,omitempty"`
+	ThirdPrize           *string                  `json:"third_prize,omitempty"`
+	TimelinePublic       bool                     `json:"timeline_public,omitempty"`
 	Status               string                   `json:"status,omitempty"`
 	Visibility           string                   `json:"visibility,omitempty"`
 	ParticipationMode    string                   `json:"participation_mode,omitempty"`
@@ -52,6 +56,10 @@ type UpdateEventRequest struct {
 	RegEnd               *time.Time               `json:"reg_end,omitempty"`
 	MaxCapacity          *int                     `json:"max_capacity,omitempty"`
 	WaitlistEnabled      *bool                    `json:"waitlist_enabled,omitempty"`
+	FirstPrize           *string                  `json:"first_prize,omitempty"`
+	SecondPrize          *string                  `json:"second_prize,omitempty"`
+	ThirdPrize           *string                  `json:"third_prize,omitempty"`
+	TimelinePublic       *bool                    `json:"timeline_public,omitempty"`
 	Status               *string                  `json:"status,omitempty"`
 	Visibility           *string                  `json:"visibility,omitempty"`
 	ParticipationMode    *string                  `json:"participation_mode,omitempty"`
@@ -69,6 +77,9 @@ type UpdateEventRequest struct {
 	HasRegStart      bool `json:"-"`
 	HasRegEnd        bool `json:"-"`
 	HasMaxCapacity   bool `json:"-"`
+	HasFirstPrize    bool `json:"-"`
+	HasSecondPrize   bool `json:"-"`
+	HasThirdPrize    bool `json:"-"`
 	HasPOCs          bool `json:"-"`
 	HasSponsors      bool `json:"-"`
 	HasAllowedEmails bool `json:"-"`
@@ -119,6 +130,10 @@ type EventResponse struct {
 	WaitlistEnabled      bool                     `json:"waitlist_enabled"`
 	BannerURL            *string                  `json:"banner_url"`
 	BannerStatus         string                   `json:"banner_status"`
+	FirstPrize           *string                  `json:"first_prize"`
+	SecondPrize          *string                  `json:"second_prize"`
+	ThirdPrize           *string                  `json:"third_prize"`
+	TimelinePublic       bool                     `json:"timeline_public"`
 	Status               string                   `json:"status"`
 	Visibility           string                   `json:"visibility"`
 	ParticipationMode    string                   `json:"participation_mode"`
@@ -128,10 +143,12 @@ type EventResponse struct {
 	TeamsRequireApproval bool                     `json:"teams_require_approval"`
 	AllowMultipleTeams   bool                     `json:"allow_multiple_teams"`
 	Preferences          EventPreferencesResponse `json:"preferences"`
-	POCs                 []POCResponse           `json:"pocs"`
-	Sponsors             []LinkedSponsorResponse `json:"sponsors"`
-	AllowedUsers         []AllowedUserResponse   `json:"allowed_users,omitempty"`
-	AllowedRoles         []AllowedRoleResponse   `json:"allowed_roles,omitempty"`
+	POCs                 []POCResponse            `json:"pocs"`
+	Sponsors             []LinkedSponsorResponse  `json:"sponsors"`
+	Links                []EventLinkResponse      `json:"links"`
+	Files                []EventFileResponse      `json:"files"`
+	AllowedUsers         []AllowedUserResponse    `json:"allowed_users,omitempty"`
+	AllowedRoles         []AllowedRoleResponse    `json:"allowed_roles,omitempty"`
 	CreatedAt            time.Time               `json:"created_at"`
 	UpdatedAt            time.Time               `json:"updated_at"`
 }

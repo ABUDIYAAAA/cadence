@@ -86,24 +86,30 @@ func (r *Repository) CreateEvent(
 		INSERT INTO events (
 			id, fest_id, slug, name, description, venue, start_time, end_time,
 			reg_start, reg_end, max_capacity, waitlist_enabled,
+			first_prize, second_prize, third_prize, timeline_public,
 			status, visibility, participation_mode, can_form_teams,
 			min_team_size, max_team_size, teams_require_approval, allow_multiple_teams, created_by
 		)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)
 		RETURNING id, fest_id, slug, name, description, venue, start_time, end_time,
 		          reg_start, reg_end, max_capacity, waitlist_enabled,
-		          banner_url, banner_key, banner_status, status, visibility,
+		          banner_url, banner_key, banner_status,
+		          first_prize, second_prize, third_prize, timeline_public,
+		          status, visibility,
 		          participation_mode, can_form_teams, min_team_size, max_team_size,
 		          teams_require_approval, allow_multiple_teams, created_by, created_at, updated_at
 	`,
 		ev.ID, fest.ID, ev.Slug, ev.Name, ev.Description, ev.Venue, ev.StartTime, ev.EndTime,
 		ev.RegStart, ev.RegEnd, ev.MaxCapacity, ev.WaitlistEnabled,
+		ev.FirstPrize, ev.SecondPrize, ev.ThirdPrize, ev.TimelinePublic,
 		ev.Status, ev.Visibility, ev.ParticipationMode, ev.CanFormTeams,
 		ev.MinTeamSize, ev.MaxTeamSize, ev.TeamsRequireApproval, ev.AllowMultipleTeams, ev.CreatedBy,
 	).Scan(
 		&out.ID, &out.FestID, &out.Slug, &out.Name, &out.Description, &out.Venue, &out.StartTime, &out.EndTime,
 		&out.RegStart, &out.RegEnd, &out.MaxCapacity, &out.WaitlistEnabled,
-		&out.BannerURL, &out.BannerKey, &out.BannerStatus, &out.Status, &out.Visibility,
+		&out.BannerURL, &out.BannerKey, &out.BannerStatus,
+		&out.FirstPrize, &out.SecondPrize, &out.ThirdPrize, &out.TimelinePublic,
+		&out.Status, &out.Visibility,
 		&out.ParticipationMode, &out.CanFormTeams, &out.MinTeamSize, &out.MaxTeamSize,
 		&out.TeamsRequireApproval, &out.AllowMultipleTeams, &out.CreatedBy, &out.CreatedAt, &out.UpdatedAt,
 	)
@@ -174,7 +180,9 @@ func (r *Repository) GetEventBySlug(ctx context.Context, festID, eventSlug strin
 	err = tx.QueryRow(ctx, `
 		SELECT e.id, e.fest_id, e.slug, e.name, e.description, e.venue, e.start_time, e.end_time,
 		       e.reg_start, e.reg_end, e.max_capacity, e.waitlist_enabled,
-		       e.banner_url, e.banner_key, e.banner_status, e.status, e.visibility,
+		       e.banner_url, e.banner_key, e.banner_status,
+		       e.first_prize, e.second_prize, e.third_prize, e.timeline_public,
+		       e.status, e.visibility,
 		       e.participation_mode, e.can_form_teams, e.min_team_size, e.max_team_size,
 		       e.teams_require_approval, e.allow_multiple_teams, e.created_by, e.created_at, e.updated_at,
 		       COALESCE(ep.waitlist_promotion_mode, 'manual'),
@@ -187,7 +195,9 @@ func (r *Repository) GetEventBySlug(ctx context.Context, festID, eventSlug strin
 	`, festID, eventSlug).Scan(
 		&out.ID, &out.FestID, &out.Slug, &out.Name, &out.Description, &out.Venue, &out.StartTime, &out.EndTime,
 		&out.RegStart, &out.RegEnd, &out.MaxCapacity, &out.WaitlistEnabled,
-		&out.BannerURL, &out.BannerKey, &out.BannerStatus, &out.Status, &out.Visibility,
+		&out.BannerURL, &out.BannerKey, &out.BannerStatus,
+		&out.FirstPrize, &out.SecondPrize, &out.ThirdPrize, &out.TimelinePublic,
+		&out.Status, &out.Visibility,
 		&out.ParticipationMode, &out.CanFormTeams, &out.MinTeamSize, &out.MaxTeamSize,
 		&out.TeamsRequireApproval, &out.AllowMultipleTeams, &out.CreatedBy, &out.CreatedAt, &out.UpdatedAt,
 		&out.Preferences.WaitlistPromotionMode, &out.Preferences.AllowReregister, &out.Preferences.DisbandTeamOnCancel, &out.Preferences.UpdatedAt,
@@ -217,7 +227,9 @@ func (r *Repository) ListEvents(ctx context.Context, festID, statusFilter string
 			rows, err = r.db.Query(ctx, `
 				SELECT e.id, e.fest_id, e.slug, e.name, e.description, e.venue, e.start_time, e.end_time,
 				       e.reg_start, e.reg_end, e.max_capacity, e.waitlist_enabled,
-				       e.banner_url, e.banner_key, e.banner_status, e.status, e.visibility,
+				       e.banner_url, e.banner_key, e.banner_status,
+				       e.first_prize, e.second_prize, e.third_prize, e.timeline_public,
+				       e.status, e.visibility,
 				       e.participation_mode, e.can_form_teams, e.min_team_size, e.max_team_size,
 				       e.teams_require_approval, e.allow_multiple_teams, e.created_by, e.created_at, e.updated_at,
 				       COALESCE(ep.waitlist_promotion_mode, 'manual'),
@@ -234,7 +246,9 @@ func (r *Repository) ListEvents(ctx context.Context, festID, statusFilter string
 			rows, err = r.db.Query(ctx, `
 				SELECT e.id, e.fest_id, e.slug, e.name, e.description, e.venue, e.start_time, e.end_time,
 				       e.reg_start, e.reg_end, e.max_capacity, e.waitlist_enabled,
-				       e.banner_url, e.banner_key, e.banner_status, e.status, e.visibility,
+				       e.banner_url, e.banner_key, e.banner_status,
+				       e.first_prize, e.second_prize, e.third_prize, e.timeline_public,
+				       e.status, e.visibility,
 				       e.participation_mode, e.can_form_teams, e.min_team_size, e.max_team_size,
 				       e.teams_require_approval, e.allow_multiple_teams, e.created_by, e.created_at, e.updated_at,
 				       COALESCE(ep.waitlist_promotion_mode, 'manual'),
@@ -252,7 +266,9 @@ func (r *Repository) ListEvents(ctx context.Context, festID, statusFilter string
 		rows, err = r.db.Query(ctx, `
 			SELECT e.id, e.fest_id, e.slug, e.name, e.description, e.venue, e.start_time, e.end_time,
 			       e.reg_start, e.reg_end, e.max_capacity, e.waitlist_enabled,
-			       e.banner_url, e.banner_key, e.banner_status, e.status, e.visibility,
+			       e.banner_url, e.banner_key, e.banner_status,
+			       e.first_prize, e.second_prize, e.third_prize, e.timeline_public,
+			       e.status, e.visibility,
 			       e.participation_mode, e.can_form_teams, e.min_team_size, e.max_team_size,
 			       e.teams_require_approval, e.allow_multiple_teams, e.created_by, e.created_at, e.updated_at,
 			       COALESCE(ep.waitlist_promotion_mode, 'manual'),
@@ -307,7 +323,9 @@ func (r *Repository) ListEvents(ctx context.Context, festID, statusFilter string
 		if err := rows.Scan(
 			&ev.ID, &ev.FestID, &ev.Slug, &ev.Name, &ev.Description, &ev.Venue, &ev.StartTime, &ev.EndTime,
 			&ev.RegStart, &ev.RegEnd, &ev.MaxCapacity, &ev.WaitlistEnabled,
-			&ev.BannerURL, &ev.BannerKey, &ev.BannerStatus, &ev.Status, &ev.Visibility,
+			&ev.BannerURL, &ev.BannerKey, &ev.BannerStatus,
+			&ev.FirstPrize, &ev.SecondPrize, &ev.ThirdPrize, &ev.TimelinePublic,
+			&ev.Status, &ev.Visibility,
 			&ev.ParticipationMode, &ev.CanFormTeams, &ev.MinTeamSize, &ev.MaxTeamSize,
 			&ev.TeamsRequireApproval, &ev.AllowMultipleTeams, &ev.CreatedBy, &ev.CreatedAt, &ev.UpdatedAt,
 			&ev.Preferences.WaitlistPromotionMode, &ev.Preferences.AllowReregister, &ev.Preferences.DisbandTeamOnCancel, &ev.Preferences.UpdatedAt,
@@ -340,6 +358,8 @@ func (r *Repository) batchHydrateEvents(ctx context.Context, events []Event, inc
 	for i := range events {
 		events[i].POCs = make([]POC, 0)
 		events[i].Sponsors = make([]LinkedSponsor, 0)
+		events[i].Links = make([]EventLink, 0)
+		events[i].Files = make([]EventFile, 0)
 		if includeAllowlist {
 			events[i].AllowedUsers = make([]AllowedUser, 0)
 			events[i].AllowedRoles = make([]AllowedRole, 0)
@@ -404,6 +424,56 @@ func (r *Repository) batchHydrateEvents(ctx context.Context, events []Event, inc
 	}
 	spRows.Close()
 	if err := spRows.Err(); err != nil {
+		return err
+	}
+
+	// 2b. Batched links
+	linkRows, err := r.db.Query(ctx, `
+		SELECT event_id, id, name, url, sort_order, created_at, updated_at
+		FROM event_links
+		WHERE event_id = ANY($1::uuid[])
+		ORDER BY sort_order ASC, created_at ASC
+	`, ids)
+	if err != nil {
+		return fmt.Errorf("batch load event links: %w", err)
+	}
+	for linkRows.Next() {
+		var l EventLink
+		if err := linkRows.Scan(&l.EventID, &l.ID, &l.Name, &l.URL, &l.SortOrder, &l.CreatedAt, &l.UpdatedAt); err != nil {
+			linkRows.Close()
+			return fmt.Errorf("scan batched event link: %w", err)
+		}
+		if ev, ok := byID[l.EventID]; ok {
+			ev.Links = append(ev.Links, l)
+		}
+	}
+	linkRows.Close()
+	if err := linkRows.Err(); err != nil {
+		return err
+	}
+
+	// 2c. Batched files
+	fileRows, err := r.db.Query(ctx, `
+		SELECT event_id, id, name, file_url, file_key, content_type, size_bytes, uploaded_by, created_at
+		FROM event_files
+		WHERE event_id = ANY($1::uuid[])
+		ORDER BY created_at ASC
+	`, ids)
+	if err != nil {
+		return fmt.Errorf("batch load event files: %w", err)
+	}
+	for fileRows.Next() {
+		var f EventFile
+		if err := fileRows.Scan(&f.EventID, &f.ID, &f.Name, &f.FileURL, &f.FileKey, &f.ContentType, &f.SizeBytes, &f.UploadedBy, &f.CreatedAt); err != nil {
+			fileRows.Close()
+			return fmt.Errorf("scan batched event file: %w", err)
+		}
+		if ev, ok := byID[f.EventID]; ok {
+			ev.Files = append(ev.Files, f)
+		}
+	}
+	fileRows.Close()
+	if err := fileRows.Err(); err != nil {
 		return err
 	}
 
@@ -525,6 +595,20 @@ func (r *Repository) UpdateEvent(
 		return nil, err
 	}
 
+	// Ensure shrinking event timings does not orphan existing timeline items outside [start_time, end_time].
+	var outsideTimelineCount int
+	if err := tx.QueryRow(ctx, `
+		SELECT COUNT(*)
+		FROM event_timeline_items
+		WHERE event_id = $1
+		  AND (start_time < $2 OR COALESCE(end_time, start_time) > $3)
+	`, ev.ID, ev.StartTime, ev.EndTime).Scan(&outsideTimelineCount); err != nil {
+		return nil, fmt.Errorf("check timeline bounds on event update: %w", err)
+	}
+	if outsideTimelineCount > 0 {
+		return nil, ErrTimelineOutsideEventTimes
+	}
+
 	var out Event
 	err = tx.QueryRow(ctx, `
 		UPDATE events
@@ -538,30 +622,39 @@ func (r *Repository) UpdateEvent(
 		    reg_end = $10,
 		    max_capacity = $11,
 		    waitlist_enabled = $12,
-		    status = $13,
-		    visibility = $14,
-		    participation_mode = $15,
-		    can_form_teams = $16,
-		    min_team_size = $17,
-		    max_team_size = $18,
-		    teams_require_approval = $19,
-		    allow_multiple_teams = $20,
+		    first_prize = $13,
+		    second_prize = $14,
+		    third_prize = $15,
+		    timeline_public = $16,
+		    status = $17,
+		    visibility = $18,
+		    participation_mode = $19,
+		    can_form_teams = $20,
+		    min_team_size = $21,
+		    max_team_size = $22,
+		    teams_require_approval = $23,
+		    allow_multiple_teams = $24,
 		    updated_at = CURRENT_TIMESTAMP
 		WHERE id = $1 AND fest_id = $2
 		RETURNING id, fest_id, slug, name, description, venue, start_time, end_time,
 		          reg_start, reg_end, max_capacity, waitlist_enabled,
-		          banner_url, banner_key, banner_status, status, visibility,
+		          banner_url, banner_key, banner_status,
+		          first_prize, second_prize, third_prize, timeline_public,
+		          status, visibility,
 		          participation_mode, can_form_teams, min_team_size, max_team_size,
 		          teams_require_approval, allow_multiple_teams, created_by, created_at, updated_at
 	`,
 		ev.ID, fest.ID, ev.Slug, ev.Name, ev.Description, ev.Venue, ev.StartTime, ev.EndTime,
 		ev.RegStart, ev.RegEnd, ev.MaxCapacity, ev.WaitlistEnabled,
+		ev.FirstPrize, ev.SecondPrize, ev.ThirdPrize, ev.TimelinePublic,
 		ev.Status, ev.Visibility, ev.ParticipationMode, ev.CanFormTeams,
 		ev.MinTeamSize, ev.MaxTeamSize, ev.TeamsRequireApproval, ev.AllowMultipleTeams,
 	).Scan(
 		&out.ID, &out.FestID, &out.Slug, &out.Name, &out.Description, &out.Venue, &out.StartTime, &out.EndTime,
 		&out.RegStart, &out.RegEnd, &out.MaxCapacity, &out.WaitlistEnabled,
-		&out.BannerURL, &out.BannerKey, &out.BannerStatus, &out.Status, &out.Visibility,
+		&out.BannerURL, &out.BannerKey, &out.BannerStatus,
+		&out.FirstPrize, &out.SecondPrize, &out.ThirdPrize, &out.TimelinePublic,
+		&out.Status, &out.Visibility,
 		&out.ParticipationMode, &out.CanFormTeams, &out.MinTeamSize, &out.MaxTeamSize,
 		&out.TeamsRequireApproval, &out.AllowMultipleTeams, &out.CreatedBy, &out.CreatedAt, &out.UpdatedAt,
 	)
@@ -640,6 +733,24 @@ func (r *Repository) DeleteEvent(ctx context.Context, fest *fests.Fest, ev *Even
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	var deleteKeys []string
+	fileRows, err := tx.Query(ctx, `SELECT file_key FROM event_files WHERE event_id = $1 AND file_key <> ''`, ev.ID)
+	if err != nil {
+		return fmt.Errorf("collect event file keys for delete: %w", err)
+	}
+	for fileRows.Next() {
+		var k string
+		if err := fileRows.Scan(&k); err != nil {
+			fileRows.Close()
+			return fmt.Errorf("scan event file key for delete: %w", err)
+		}
+		deleteKeys = append(deleteKeys, k)
+	}
+	fileRows.Close()
+	if err := fileRows.Err(); err != nil {
+		return fmt.Errorf("iterate event file keys for delete: %w", err)
+	}
+
 	var bannerKey *string
 	err = tx.QueryRow(ctx, `DELETE FROM events WHERE id = $1 AND fest_id = $2 RETURNING banner_key`, ev.ID, fest.ID).Scan(&bannerKey)
 	if err != nil {
@@ -648,16 +759,19 @@ func (r *Repository) DeleteEvent(ctx context.Context, fest *fests.Fest, ev *Even
 		}
 		return fmt.Errorf("delete event: %w", err)
 	}
+	if bannerKey != nil && *bannerKey != "" {
+		deleteKeys = append(deleteKeys, *bannerKey)
+	}
 
-	if r.outboxWriter != nil && bannerKey != nil && *bannerKey != "" {
+	if r.outboxWriter != nil && len(deleteKeys) > 0 {
 		jobID := uuid.NewString()
 		if err := r.outboxWriter.EnqueueTx(ctx, tx, jobID, media.QueueName, "media.delete_objects", media.FestLogoJob{
 			JobID:      jobID,
 			Kind:       media.KindDeleteObjects,
 			FestID:     fest.ID,
-			DeleteKeys: []string{*bannerKey},
+			DeleteKeys: deleteKeys,
 		}); err != nil {
-			return fmt.Errorf("enqueue event banner cleanup: %w", err)
+			return fmt.Errorf("enqueue event media cleanup: %w", err)
 		}
 	}
 
@@ -949,6 +1063,54 @@ func hydrateEventTx(ctx context.Context, tx pgx.Tx, ev *Event, includeAllowlist 
 		return err
 	}
 
+	// Links
+	linkRows, err := tx.Query(ctx, `
+		SELECT id, event_id, name, url, sort_order, created_at, updated_at
+		FROM event_links
+		WHERE event_id = $1
+		ORDER BY sort_order ASC, created_at ASC
+	`, ev.ID)
+	if err != nil {
+		return fmt.Errorf("load event links: %w", err)
+	}
+	ev.Links = make([]EventLink, 0)
+	for linkRows.Next() {
+		var l EventLink
+		if err := linkRows.Scan(&l.ID, &l.EventID, &l.Name, &l.URL, &l.SortOrder, &l.CreatedAt, &l.UpdatedAt); err != nil {
+			linkRows.Close()
+			return fmt.Errorf("scan event link: %w", err)
+		}
+		ev.Links = append(ev.Links, l)
+	}
+	linkRows.Close()
+	if err := linkRows.Err(); err != nil {
+		return err
+	}
+
+	// Files
+	fileRows, err := tx.Query(ctx, `
+		SELECT id, event_id, name, file_url, file_key, content_type, size_bytes, uploaded_by, created_at
+		FROM event_files
+		WHERE event_id = $1
+		ORDER BY created_at ASC
+	`, ev.ID)
+	if err != nil {
+		return fmt.Errorf("load event files: %w", err)
+	}
+	ev.Files = make([]EventFile, 0)
+	for fileRows.Next() {
+		var f EventFile
+		if err := fileRows.Scan(&f.ID, &f.EventID, &f.Name, &f.FileURL, &f.FileKey, &f.ContentType, &f.SizeBytes, &f.UploadedBy, &f.CreatedAt); err != nil {
+			fileRows.Close()
+			return fmt.Errorf("scan event file: %w", err)
+		}
+		ev.Files = append(ev.Files, f)
+	}
+	fileRows.Close()
+	if err := fileRows.Err(); err != nil {
+		return err
+	}
+
 	if !includeAllowlist {
 		return nil
 	}
@@ -1018,10 +1180,14 @@ func (r *Repository) HasEventsOutsideBoundsTx(ctx context.Context, tx pgx.Tx, fe
 	return count > 0, nil
 }
 
-// CollectFestBannerKeysTx returns all R2 banner keys for events belonging to festID.
+// CollectFestBannerKeysTx returns all R2 banner and file keys for events belonging to festID.
 // Wired into fests.Repository via WithExtraMediaKeysCollector so fests never queries events directly.
 func (r *Repository) CollectFestBannerKeysTx(ctx context.Context, tx pgx.Tx, festID string) ([]string, error) {
-	rows, err := tx.Query(ctx, `SELECT banner_key FROM events WHERE fest_id = $1 AND banner_key IS NOT NULL`, festID)
+	rows, err := tx.Query(ctx, `
+		SELECT banner_key FROM events WHERE fest_id = $1 AND banner_key IS NOT NULL
+		UNION ALL
+		SELECT ef.file_key FROM event_files ef JOIN events e ON e.id = ef.event_id WHERE e.fest_id = $1 AND ef.file_key <> ''
+	`, festID)
 	if err != nil {
 		return nil, err
 	}

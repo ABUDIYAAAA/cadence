@@ -19,8 +19,9 @@ var (
 	ErrInvalidLink         = errors.New("linked_type and linked_id must both be provided (or both omitted), with a valid UUID linked_id")
 )
 
-// EventOrganiserChecker reports whether userID is an Event Organiser for eventID inside festID.
-type EventOrganiserChecker func(ctx context.Context, festID, eventID, userID string) (bool, error)
+// EventOrganiserChecker reports whether userID is an Event Organiser for the given linked resource
+// (e.g. linkedType="event" with linkedID=eventID, or linkedType="timeline_item" with linkedID=timelineItemID).
+type EventOrganiserChecker func(ctx context.Context, festID, linkedType, linkedID, userID string) (bool, error)
 
 type Service struct {
 	repo                  *Repository
@@ -36,17 +37,17 @@ func NewService(repo *Repository, festsSvc *fests.Service) *Service {
 }
 
 // WithEventOrganiserChecker injects the cross-module seam so Event Organisers have full access
-// to tasks linked to their event (linked_type="event", linked_id=eventID) without fest-wide task perms.
+// to tasks linked to their event or any of its timeline items without fest-wide task perms.
 func (s *Service) WithEventOrganiserChecker(fn EventOrganiserChecker) *Service {
 	s.eventOrganiserChecker = fn
 	return s
 }
 
 func (s *Service) isEventOrganiserForLink(ctx context.Context, festID string, linkedType, linkedID *string, userID string) (bool, error) {
-	if s.eventOrganiserChecker == nil || linkedType == nil || linkedID == nil || *linkedType != "event" || *linkedID == "" {
+	if s.eventOrganiserChecker == nil || linkedType == nil || linkedID == nil || *linkedType == "" || *linkedID == "" {
 		return false, nil
 	}
-	return s.eventOrganiserChecker(ctx, festID, *linkedID, userID)
+	return s.eventOrganiserChecker(ctx, festID, *linkedType, *linkedID, userID)
 }
 
 func (s *Service) CreateTask(ctx context.Context, festSlug, userID string, req CreateTaskRequest) (*Task, error) {
@@ -212,10 +213,14 @@ func (s *Service) UpdateTask(ctx context.Context, festSlug, taskID, userID strin
 		if err != nil {
 			return nil, err
 		}
-		// Event-only organisers cannot re-link or detach a task away from their event.
+		// Event-only organisers can move a task between their event and its timeline items,
+		// but cannot detach it or re-link it to a resource they do not organise.
 		if !hasFestUpdate {
-			if lt == nil || lid == nil || existing.LinkedType == nil || existing.LinkedID == nil ||
-				*lt != *existing.LinkedType || *lid != *existing.LinkedID {
+			ok, err := s.isEventOrganiserForLink(ctx, fest.ID, lt, lid, userID)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
 				return nil, ErrForbidden
 			}
 		}

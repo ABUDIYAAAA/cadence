@@ -52,6 +52,10 @@ type Event struct {
 	BannerURL            *string
 	BannerKey            *string
 	BannerStatus         string
+	FirstPrize           *string
+	SecondPrize          *string
+	ThirdPrize           *string
+	TimelinePublic       bool
 	Status               string
 	Visibility           string
 	ParticipationMode    string
@@ -64,10 +68,47 @@ type Event struct {
 	Preferences          EventPreferences
 	POCs                 []POC
 	Sponsors             []LinkedSponsor
+	Links                []EventLink
+	Files                []EventFile
 	AllowedUsers         []AllowedUser
 	AllowedRoles         []AllowedRole
 	CreatedAt            time.Time
 	UpdatedAt            time.Time
+}
+
+type EventLink struct {
+	ID        string
+	EventID   string
+	Name      string
+	URL       string
+	SortOrder int
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+type EventFile struct {
+	ID          string
+	EventID     string
+	Name        string
+	FileURL     string
+	FileKey     string
+	ContentType string
+	SizeBytes   int64
+	UploadedBy  *string
+	CreatedAt   time.Time
+}
+
+type TimelineItem struct {
+	ID          string
+	EventID     string
+	Title       string
+	Description string
+	Venue       string
+	StartTime   time.Time
+	EndTime     *time.Time
+	SortOrder   int
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
 }
 
 type POC struct {

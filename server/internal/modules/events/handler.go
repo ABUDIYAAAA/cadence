@@ -120,6 +120,9 @@ func (h *Handler) HandleUpdateEvent(w http.ResponseWriter, r *http.Request) {
 		_, req.HasRegStart = raw["reg_start"]
 		_, req.HasRegEnd = raw["reg_end"]
 		_, req.HasMaxCapacity = raw["max_capacity"]
+		_, req.HasFirstPrize = raw["first_prize"]
+		_, req.HasSecondPrize = raw["second_prize"]
+		_, req.HasThirdPrize = raw["third_prize"]
 		_, req.HasPOCs = raw["poc_member_ids"]
 		_, req.HasSponsors = raw["sponsor_ids"]
 		_, req.HasAllowedEmails = raw["allowed_emails"]
@@ -179,7 +182,10 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		errors.Is(err, ErrInvalidJoinCode),
 		errors.Is(err, ErrNotTeamMember),
 		errors.Is(err, ErrRegistrationNotFound),
-		errors.Is(err, ErrEventOrganiserNotFound):
+		errors.Is(err, ErrEventOrganiserNotFound),
+		errors.Is(err, ErrEventLinkNotFound),
+		errors.Is(err, ErrEventFileNotFound),
+		errors.Is(err, ErrTimelineItemNotFound):
 		utils.ErrorJSON(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, ErrForbidden),
 		errors.Is(err, fests.ErrForbidden),
@@ -200,9 +206,10 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		errors.Is(err, ErrEventFull),
 		errors.Is(err, ErrNotWaitlisted),
 		errors.Is(err, ErrCannotCancelStatus),
-		errors.Is(err, ErrCannotReviewStatus):
+		errors.Is(err, ErrCannotReviewStatus),
+		errors.Is(err, ErrTimelineOutsideEventTimes):
 		utils.ErrorJSON(w, http.StatusConflict, err.Error())
-	case errors.Is(err, ErrImageTooLarge), errors.Is(err, media.ErrImageTooLarge):
+	case errors.Is(err, ErrImageTooLarge), errors.Is(err, media.ErrImageTooLarge), errors.Is(err, ErrFileTooLarge):
 		utils.ErrorJSON(w, http.StatusRequestEntityTooLarge, err.Error())
 	case errors.Is(err, ErrMediaNotConfigured), errors.Is(err, media.ErrStorageNotConfigured):
 		utils.ErrorJSON(w, http.StatusServiceUnavailable, err.Error())
@@ -232,7 +239,14 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		errors.Is(err, ErrRegistrationClosed),
 		errors.Is(err, ErrSoloEventOnly),
 		errors.Is(err, ErrTeamEventOnly),
-		errors.Is(err, ErrInvalidEventOrganiser):
+		errors.Is(err, ErrInvalidEventOrganiser),
+		errors.Is(err, ErrInvalidLinkName),
+		errors.Is(err, ErrInvalidLinkURL),
+		errors.Is(err, ErrInvalidFileName),
+		errors.Is(err, ErrInvalidFileType),
+		errors.Is(err, ErrInvalidTimelineTitle),
+		errors.Is(err, ErrInvalidTimelineTimes),
+		errors.Is(err, ErrInvalidTimelineFilter):
 		utils.ErrorJSON(w, http.StatusBadRequest, err.Error())
 	default:
 		utils.ErrorJSON(w, http.StatusInternalServerError, "internal server error")
@@ -298,6 +312,10 @@ func toEventResponse(ev Event) EventResponse {
 		WaitlistEnabled:      ev.WaitlistEnabled,
 		BannerURL:            ev.BannerURL,
 		BannerStatus:         ev.BannerStatus,
+		FirstPrize:           ev.FirstPrize,
+		SecondPrize:          ev.SecondPrize,
+		ThirdPrize:           ev.ThirdPrize,
+		TimelinePublic:       ev.TimelinePublic,
 		Status:               ev.Status,
 		Visibility:           ev.Visibility,
 		ParticipationMode:    ev.ParticipationMode,
@@ -309,6 +327,8 @@ func toEventResponse(ev Event) EventResponse {
 		Preferences:          toEventPreferencesResponse(ev.Preferences),
 		POCs:                 pocs,
 		Sponsors:             sponsors,
+		Links:                toEventLinkResponses(ev.Links),
+		Files:                toEventFileResponses(ev.Files),
 		AllowedUsers:         allowedUsers,
 		AllowedRoles:         allowedRoles,
 		CreatedAt:            ev.CreatedAt,

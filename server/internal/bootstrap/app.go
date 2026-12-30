@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -195,11 +196,39 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	eventsService := events.NewService(eventsRepo, festsService, mediaStore)
 	eventsHandler := events.NewHandler(eventsService)
 
-	// Fest-wide Tasks module (plugs into events, sponsors, or any future entity via polymorphic links)
+	// Fest-wide Tasks module (plugs into events, timeline items, sponsors, or any future entity via polymorphic links)
 	tasksRepo := tasks.NewRepository(dbPool, auditRecorder)
 	tasksService := tasks.NewService(tasksRepo, festsService).
-		WithEventOrganiserChecker(eventsService.IsEventOrganiser)
+		WithEventOrganiserChecker(eventsService.IsEventOrganiserForLink)
 	tasksHandler := tasks.NewHandler(tasksService)
+
+	eventsService.WithFestTasksProvider(func(
+		ctx context.Context,
+		festID, userID string,
+		canReadAllTasks bool,
+		organiserEventIDs, organiserItemIDs []string,
+		from, to *time.Time,
+		includeUnscheduled bool,
+	) ([]events.FestTimelineTask, error) {
+		rows, err := tasksService.ListTasksForFestTimeline(ctx, festID, userID, canReadAllTasks, organiserEventIDs, organiserItemIDs, from, to, includeUnscheduled)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]events.FestTimelineTask, 0, len(rows))
+		for _, row := range rows {
+			out = append(out, events.FestTimelineTask{
+				ID:          row.ID,
+				Title:       row.Title,
+				Description: row.Description,
+				Status:      row.Status,
+				Priority:    row.Priority,
+				Deadline:    row.Deadline,
+				LinkedType:  row.LinkedType,
+				LinkedID:    row.LinkedID,
+			})
+		}
+		return out, nil
+	})
 
 	// v3 Auth module (Kael for identity, Cadence-owned JWT + refresh tokens, minimal users: id, email, name)
 	authRepo := auth.NewRepository(dbPool)

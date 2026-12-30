@@ -83,8 +83,36 @@ func TestEventsSponsorsTeams_FullStackWithTestcontainers(t *testing.T) {
 
 	tasksRepo := tasks.NewRepository(stack.PGPool, auditRecorder)
 	tasksSvc := tasks.NewService(tasksRepo, festsSvc).
-		WithEventOrganiserChecker(eventsSvc.IsEventOrganiser)
+		WithEventOrganiserChecker(eventsSvc.IsEventOrganiserForLink)
 	tasksHandler := tasks.NewHandler(tasksSvc)
+
+	eventsSvc.WithFestTasksProvider(func(
+		ctx context.Context,
+		festID, userID string,
+		canReadAllTasks bool,
+		organiserEventIDs, organiserItemIDs []string,
+		from, to *time.Time,
+		includeUnscheduled bool,
+	) ([]FestTimelineTask, error) {
+		rows, err := tasksSvc.ListTasksForFestTimeline(ctx, festID, userID, canReadAllTasks, organiserEventIDs, organiserItemIDs, from, to, includeUnscheduled)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]FestTimelineTask, 0, len(rows))
+		for _, row := range rows {
+			out = append(out, FestTimelineTask{
+				ID:          row.ID,
+				Title:       row.Title,
+				Description: row.Description,
+				Status:      row.Status,
+				Priority:    row.Priority,
+				Deadline:    row.Deadline,
+				LinkedType:  row.LinkedType,
+				LinkedID:    row.LinkedID,
+			})
+		}
+		return out, nil
+	})
 
 	r := chi.NewRouter()
 	r.Use(ratelimit.DeviceIDMiddleware(cm))
@@ -1137,6 +1165,455 @@ func TestEventsSponsorsTeams_FullStackWithTestcontainers(t *testing.T) {
 		r.ServeHTTP(patchAfterRmRec, patchAfterRm)
 		if patchAfterRmRec.Code != http.StatusForbidden {
 			t.Fatalf("expected 403 after event organiser removed, got %d", patchAfterRmRec.Code)
+		}
+	})
+
+	t.Run("Prizes_Links_Files_Timeline_And_TimelineTasks", func(t *testing.T) {
+		evStart := festStart.Add(6 * time.Hour)
+		evEnd := evStart.Add(24 * time.Hour)
+
+		// 1. Create event with optional text prizes.
+		createBody, _ := json.Marshal(map[string]any{
+			"name":         "Hackathon 2026",
+			"venue":        "Main Auditorium",
+			"start_time":   evStart,
+			"end_time":     evEnd,
+			"status":       "published",
+			"visibility":   "public",
+			"first_prize":  "₹50,000 + MacBook Air",
+			"second_prize": "₹25,000",
+			"third_prize":  "₹10,000 + Swag Kit",
+		})
+		ceReq := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+fest.Slug+"/events", bytes.NewReader(createBody))
+		authOrg(ceReq)
+		ceRec := httptest.NewRecorder()
+		r.ServeHTTP(ceRec, ceReq)
+		if ceRec.Code != http.StatusCreated {
+			t.Fatalf("create hackathon status=%d body=%s", ceRec.Code, ceRec.Body.String())
+		}
+		var ev EventResponse
+		_ = json.Unmarshal(ceRec.Body.Bytes(), &ev)
+		if ev.FirstPrize == nil || *ev.FirstPrize != "₹50,000 + MacBook Air" ||
+			ev.SecondPrize == nil || *ev.SecondPrize != "₹25,000" ||
+			ev.ThirdPrize == nil || *ev.ThirdPrize != "₹10,000 + Swag Kit" {
+			t.Fatalf("unexpected prizes: %+v %+v %+v", ev.FirstPrize, ev.SecondPrize, ev.ThirdPrize)
+		}
+		if ev.TimelinePublic {
+			t.Fatalf("expected timeline_public to default to false")
+		}
+
+		// Clear third_prize to null via PATCH.
+		patchPrize := httptest.NewRequest(http.MethodPatch, "/api/v3/fests/"+fest.Slug+"/events/"+ev.Slug,
+			bytes.NewReader([]byte(`{"third_prize":null}`)))
+		authOrg(patchPrize)
+		patchPrizeRec := httptest.NewRecorder()
+		r.ServeHTTP(patchPrizeRec, patchPrize)
+		if patchPrizeRec.Code != http.StatusOK {
+			t.Fatalf("clear third_prize status=%d body=%s", patchPrizeRec.Code, patchPrizeRec.Body.String())
+		}
+		var evPatched EventResponse
+		_ = json.Unmarshal(patchPrizeRec.Body.Bytes(), &evPatched)
+		if evPatched.ThirdPrize != nil || evPatched.FirstPrize == nil {
+			t.Fatalf("expected third_prize nil and first_prize preserved, got first=%v third=%v", evPatched.FirstPrize, evPatched.ThirdPrize)
+		}
+
+		// Promote a fresh participant user to Event Organiser for this event (zero fest-level perms).
+		_, authLead := seedUser("tl-lead@example.com", "Timeline Lead")
+		leadMember := addMember("tl-lead@example.com", partRoleID)
+
+		addEOReq := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+fest.Slug+"/events/"+ev.Slug+"/organisers",
+			bytes.NewReader([]byte(`{"member_id":"`+leadMember.ID+`"}`)))
+		authOrg(addEOReq)
+		addEORec := httptest.NewRecorder()
+		r.ServeHTTP(addEORec, addEOReq)
+		if addEORec.Code != http.StatusCreated {
+			t.Fatalf("add event organiser status=%d body=%s", addEORec.Code, addEORec.Body.String())
+		}
+
+		evBase := "/api/v3/fests/" + fest.Slug + "/events/" + ev.Slug
+
+		// 2. Event Links CRUD (performed by Event Organiser).
+		addLinkReq := httptest.NewRequest(http.MethodPost, evBase+"/links",
+			bytes.NewReader([]byte(`{"name":"Rulebook","url":"https://example.com/rules","sort_order":1}`)))
+		authLead(addLinkReq)
+		addLinkRec := httptest.NewRecorder()
+		r.ServeHTTP(addLinkRec, addLinkReq)
+		if addLinkRec.Code != http.StatusCreated {
+			t.Fatalf("create event link status=%d body=%s", addLinkRec.Code, addLinkRec.Body.String())
+		}
+		var link EventLinkResponse
+		_ = json.Unmarshal(addLinkRec.Body.Bytes(), &link)
+
+		updLinkReq := httptest.NewRequest(http.MethodPatch, evBase+"/links/"+link.ID,
+			bytes.NewReader([]byte(`{"name":"Official Rulebook"}`)))
+		authLead(updLinkReq)
+		updLinkRec := httptest.NewRecorder()
+		r.ServeHTTP(updLinkRec, updLinkReq)
+		if updLinkRec.Code != http.StatusOK {
+			t.Fatalf("update event link status=%d body=%s", updLinkRec.Code, updLinkRec.Body.String())
+		}
+
+		// 3. Event File Uploads (PDF allowed -> stored in MinIO -> served via /api/v3/media/*; .html rejected).
+		uploadMultipart := func(filename, displayName string, content []byte, authFn func(*http.Request)) *httptest.ResponseRecorder {
+			var body bytes.Buffer
+			mw := multipart.NewWriter(&body)
+			if displayName != "" {
+				_ = mw.WriteField("name", displayName)
+			}
+			fw, err := mw.CreateFormFile("file", filename)
+			if err != nil {
+				t.Fatalf("create form file: %v", err)
+			}
+			_, _ = fw.Write(content)
+			_ = mw.Close()
+
+			req := httptest.NewRequest(http.MethodPost, evBase+"/files", &body)
+			req.Header.Set("Content-Type", mw.FormDataContentType())
+			authFn(req)
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+			return rec
+		}
+
+		// Reject disallowed .html file (400).
+		badRec := uploadMultipart("xss.html", "Bad File", []byte("<html><script>alert(1)</script></html>"), authLead)
+		if badRec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for .html upload, got %d body=%s", badRec.Code, badRec.Body.String())
+		}
+
+		// Upload valid PDF.
+		pdfPayload := []byte("%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n")
+		pdfRec := uploadMultipart("problem-statement.pdf", "Problem Statement", pdfPayload, authLead)
+		if pdfRec.Code != http.StatusCreated {
+			t.Fatalf("upload pdf status=%d body=%s", pdfRec.Code, pdfRec.Body.String())
+		}
+		var uploadedFile EventFileResponse
+		_ = json.Unmarshal(pdfRec.Body.Bytes(), &uploadedFile)
+		if uploadedFile.ContentType != "application/pdf" || uploadedFile.SizeBytes != int64(len(pdfPayload)) {
+			t.Fatalf("unexpected uploaded file metadata: %+v", uploadedFile)
+		}
+
+		// Verify GET /api/v3/media/* streams the uploaded PDF with application/pdf.
+		mediaReq := httptest.NewRequest(http.MethodGet, uploadedFile.FileURL, nil)
+		mediaRec := httptest.NewRecorder()
+		r.ServeHTTP(mediaRec, mediaReq)
+		if mediaRec.Code != http.StatusOK {
+			t.Fatalf("GET media proxy for uploaded PDF status=%d body=%s", mediaRec.Code, mediaRec.Body.String())
+		}
+		if ct := mediaRec.Header().Get("Content-Type"); ct != "application/pdf" {
+			t.Fatalf("expected Content-Type application/pdf, got %q", ct)
+		}
+		if !bytes.Equal(mediaRec.Body.Bytes(), pdfPayload) {
+			t.Fatalf("downloaded PDF bytes do not match uploaded payload")
+		}
+
+		// Verify GET /events/{eventSlug} hydrates both links and files.
+		getEvReq := httptest.NewRequest(http.MethodGet, evBase, nil)
+		authPart1(getEvReq)
+		getEvRec := httptest.NewRecorder()
+		r.ServeHTTP(getEvRec, getEvReq)
+		if getEvRec.Code != http.StatusOK {
+			t.Fatalf("GET event status=%d body=%s", getEvRec.Code, getEvRec.Body.String())
+		}
+		var hydrated EventResponse
+		_ = json.Unmarshal(getEvRec.Body.Bytes(), &hydrated)
+		if len(hydrated.Links) != 1 || hydrated.Links[0].Name != "Official Rulebook" {
+			t.Fatalf("expected 1 hydrated link, got %+v", hydrated.Links)
+		}
+		if len(hydrated.Files) != 1 || hydrated.Files[0].ID != uploadedFile.ID {
+			t.Fatalf("expected 1 hydrated file, got %+v", hydrated.Files)
+		}
+
+		// Delete file -> succeeds and enqueues R2 cleanup job.
+		delFileReq := httptest.NewRequest(http.MethodDelete, evBase+"/files/"+uploadedFile.ID, nil)
+		authLead(delFileReq)
+		delFileRec := httptest.NewRecorder()
+		r.ServeHTTP(delFileRec, delFileReq)
+		if delFileRec.Code != http.StatusOK {
+			t.Fatalf("delete event file status=%d body=%s", delFileRec.Code, delFileRec.Body.String())
+		}
+
+		// 4. Event Timeline CRUD & boundary enforcement.
+		// Out-of-bounds timeline item rejected with 409.
+		oobBody, _ := json.Marshal(map[string]any{
+			"title":      "Too Late Ceremony",
+			"start_time": evEnd.Add(1 * time.Hour),
+		})
+		oobReq := httptest.NewRequest(http.MethodPost, evBase+"/timeline", bytes.NewReader(oobBody))
+		authLead(oobReq)
+		oobRec := httptest.NewRecorder()
+		r.ServeHTTP(oobRec, oobReq)
+		if oobRec.Code != http.StatusConflict {
+			t.Fatalf("expected 409 for out-of-bounds timeline item, got %d body=%s", oobRec.Code, oobRec.Body.String())
+		}
+
+		// Create two timeline steps inside [evStart, evEnd].
+		step1Start := evStart.Add(1 * time.Hour)
+		step1End := evStart.Add(2 * time.Hour)
+		step1Body, _ := json.Marshal(map[string]any{
+			"title":       "Opening Ceremony",
+			"description": "Kickoff & theme reveal",
+			"venue":       "Auditorium A",
+			"start_time":  step1Start,
+			"end_time":    step1End,
+		})
+		s1Req := httptest.NewRequest(http.MethodPost, evBase+"/timeline", bytes.NewReader(step1Body))
+		authLead(s1Req)
+		s1Rec := httptest.NewRecorder()
+		r.ServeHTTP(s1Rec, s1Req)
+		if s1Rec.Code != http.StatusCreated {
+			t.Fatalf("create timeline step 1 status=%d body=%s", s1Rec.Code, s1Rec.Body.String())
+		}
+		var step1 TimelineItemResponse
+		_ = json.Unmarshal(s1Rec.Body.Bytes(), &step1)
+
+		step2Start := evStart.Add(18 * time.Hour)
+		step2Body, _ := json.Marshal(map[string]any{
+			"title":      "Final Judging",
+			"start_time": step2Start,
+		})
+		s2Req := httptest.NewRequest(http.MethodPost, evBase+"/timeline", bytes.NewReader(step2Body))
+		authLead(s2Req)
+		s2Rec := httptest.NewRecorder()
+		r.ServeHTTP(s2Rec, s2Req)
+		if s2Rec.Code != http.StatusCreated {
+			t.Fatalf("create timeline step 2 status=%d body=%s", s2Rec.Code, s2Rec.Body.String())
+		}
+		var step2 TimelineItemResponse
+		_ = json.Unmarshal(s2Rec.Body.Bytes(), &step2)
+
+		// Shrinking event end_time before step2Start must fail with 409.
+		shrinkBody, _ := json.Marshal(map[string]any{"end_time": evStart.Add(12 * time.Hour)})
+		shrinkReq := httptest.NewRequest(http.MethodPatch, evBase, bytes.NewReader(shrinkBody))
+		authLead(shrinkReq)
+		shrinkRec := httptest.NewRecorder()
+		r.ServeHTTP(shrinkRec, shrinkReq)
+		if shrinkRec.Code != http.StatusConflict {
+			t.Fatalf("expected 409 shrinking event end_time across timeline item, got %d body=%s", shrinkRec.Code, shrinkRec.Body.String())
+		}
+
+		// 5. Timeline visibility gating: participant gets 403 while private, 200 after making public.
+		partTLReq := httptest.NewRequest(http.MethodGet, evBase+"/timeline", nil)
+		authPart1(partTLReq)
+		partTLRec := httptest.NewRecorder()
+		r.ServeHTTP(partTLRec, partTLReq)
+		if partTLRec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for participant reading private timeline, got %d body=%s", partTLRec.Code, partTLRec.Body.String())
+		}
+
+		// Event Organiser CAN read private timeline (200).
+		leadTLReq := httptest.NewRequest(http.MethodGet, evBase+"/timeline", nil)
+		authLead(leadTLReq)
+		leadTLRec := httptest.NewRecorder()
+		r.ServeHTTP(leadTLRec, leadTLReq)
+		if leadTLRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for event organiser reading private timeline, got %d", leadTLRec.Code)
+		}
+
+		// Toggle timeline_public = true.
+		pubReq := httptest.NewRequest(http.MethodPatch, evBase+"/timeline/visibility", bytes.NewReader([]byte(`{"timeline_public":true}`)))
+		authLead(pubReq)
+		pubRec := httptest.NewRecorder()
+		r.ServeHTTP(pubRec, pubReq)
+		if pubRec.Code != http.StatusOK {
+			t.Fatalf("toggle timeline visibility status=%d body=%s", pubRec.Code, pubRec.Body.String())
+		}
+
+		// Participant can now read timeline (200) and sees both items in chronological order.
+		partTLReq2 := httptest.NewRequest(http.MethodGet, evBase+"/timeline", nil)
+		authPart1(partTLReq2)
+		partTLRec2 := httptest.NewRecorder()
+		r.ServeHTTP(partTLRec2, partTLReq2)
+		if partTLRec2.Code != http.StatusOK {
+			t.Fatalf("expected 200 for participant reading public timeline, got %d body=%s", partTLRec2.Code, partTLRec2.Body.String())
+		}
+		var tlResp EventTimelineResponse
+		_ = json.Unmarshal(partTLRec2.Body.Bytes(), &tlResp)
+		if !tlResp.TimelinePublic || len(tlResp.Items) != 2 || tlResp.Items[0].ID != step1.ID || tlResp.Items[1].ID != step2.ID {
+			t.Fatalf("unexpected timeline response: %+v", tlResp)
+		}
+
+		// 6. Tasks on the timeline: Event Organiser creates a task ON step1 AND a task IN BETWEEN steps on the event.
+		taskBase := "/api/v3/fests/" + fest.Slug + "/tasks"
+		stepTaskBody, _ := json.Marshal(map[string]any{
+			"title":       "Mic check for Opening Ceremony",
+			"deadline":    step1Start.Add(-15 * time.Minute),
+			"linked_type": "timeline_item",
+			"linked_id":   step1.ID,
+		})
+		stReq := httptest.NewRequest(http.MethodPost, taskBase, bytes.NewReader(stepTaskBody))
+		authLead(stReq)
+		stRec := httptest.NewRecorder()
+		r.ServeHTTP(stRec, stReq)
+		if stRec.Code != http.StatusCreated {
+			t.Fatalf("event organiser create timeline_item task status=%d body=%s", stRec.Code, stRec.Body.String())
+		}
+		var stepTask tasks.TaskResponse
+		_ = json.Unmarshal(stRec.Body.Bytes(), &stepTask)
+
+		// Event Organiser can list tasks filtered by linked_type=timeline_item&linked_id=step1.ID.
+		listStepTasks := httptest.NewRequest(http.MethodGet, taskBase+"?linked_type=timeline_item&linked_id="+step1.ID, nil)
+		authLead(listStepTasks)
+		listStepTasksRec := httptest.NewRecorder()
+		r.ServeHTTP(listStepTasksRec, listStepTasks)
+		if listStepTasksRec.Code != http.StatusOK {
+			t.Fatalf("event organiser list timeline_item tasks status=%d body=%s", listStepTasksRec.Code, listStepTasksRec.Body.String())
+		}
+
+		// Create an in-between task linked to the parent event with deadline between step1 and step2.
+		midTaskBody, _ := json.Marshal(map[string]any{
+			"title":       "Distribute midnight snacks",
+			"deadline":    evStart.Add(10 * time.Hour),
+			"linked_type": "event",
+			"linked_id":   ev.ID,
+		})
+		mtReq := httptest.NewRequest(http.MethodPost, taskBase, bytes.NewReader(midTaskBody))
+		authLead(mtReq)
+		mtRec := httptest.NewRecorder()
+		r.ServeHTTP(mtRec, mtReq)
+		if mtRec.Code != http.StatusCreated {
+			t.Fatalf("event organiser create in-between event task status=%d body=%s", mtRec.Code, mtRec.Body.String())
+		}
+		var midTask tasks.TaskResponse
+		_ = json.Unmarshal(mtRec.Body.Bytes(), &midTask)
+
+		// Event Organiser can re-link midTask onto step2 (within their same event), but CANNOT detach it to fest-wide (403).
+		relinkBody, _ := json.Marshal(map[string]any{"linked_type": "timeline_item", "linked_id": step2.ID})
+		relinkReq := httptest.NewRequest(http.MethodPatch, taskBase+"/"+midTask.ID, bytes.NewReader(relinkBody))
+		authLead(relinkReq)
+		relinkRec := httptest.NewRecorder()
+		r.ServeHTTP(relinkRec, relinkReq)
+		if relinkRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 re-linking task to step2 in same event, got %d body=%s", relinkRec.Code, relinkRec.Body.String())
+		}
+
+		detachReq := httptest.NewRequest(http.MethodPatch, taskBase+"/"+midTask.ID, bytes.NewReader([]byte(`{"linked_type":null,"linked_id":null}`)))
+		authLead(detachReq)
+		detachRec := httptest.NewRecorder()
+		r.ServeHTTP(detachRec, detachReq)
+		if detachRec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 detaching event task to fest-wide, got %d body=%s", detachRec.Code, detachRec.Body.String())
+		}
+
+		// Cleanup link & timeline item.
+		delLinkReq := httptest.NewRequest(http.MethodDelete, evBase+"/links/"+link.ID, nil)
+		authLead(delLinkReq)
+		delLinkRec := httptest.NewRecorder()
+		r.ServeHTTP(delLinkRec, delLinkReq)
+		if delLinkRec.Code != http.StatusOK {
+			t.Fatalf("delete event link status=%d", delLinkRec.Code)
+		}
+
+		delStepReq := httptest.NewRequest(http.MethodDelete, evBase+"/timeline/"+step2.ID, nil)
+		authLead(delStepReq)
+		delStepRec := httptest.NewRecorder()
+		r.ServeHTTP(delStepRec, delStepReq)
+		if delStepRec.Code != http.StatusOK {
+			t.Fatalf("delete timeline step status=%d", delStepRec.Code)
+		}
+
+		// 7. Fest-level Unified Timeline & Tasks Calendar View.
+		// Create an unscheduled fest-wide ops task + a scheduled fest-wide task on day 2.
+		unschedBody, _ := json.Marshal(map[string]any{"title": "Order extra lanyards", "priority": "low"})
+		uReq := httptest.NewRequest(http.MethodPost, taskBase, bytes.NewReader(unschedBody))
+		authOrg(uReq)
+		uRec := httptest.NewRecorder()
+		r.ServeHTTP(uRec, uReq)
+		if uRec.Code != http.StatusCreated {
+			t.Fatalf("create unscheduled task status=%d body=%s", uRec.Code, uRec.Body.String())
+		}
+
+		day2Deadline := evStart.Add(30 * time.Hour)
+		day2Body, _ := json.Marshal(map[string]any{"title": "Print certificates", "deadline": day2Deadline, "priority": "high"})
+		d2Req := httptest.NewRequest(http.MethodPost, taskBase, bytes.NewReader(day2Body))
+		authOrg(d2Req)
+		d2Rec := httptest.NewRecorder()
+		r.ServeHTTP(d2Rec, d2Req)
+		if d2Rec.Code != http.StatusCreated {
+			t.Fatalf("create day2 task status=%d body=%s", d2Rec.Code, d2Rec.Body.String())
+		}
+
+		// Fest Organiser GET /fests/{slug}/timeline?include_unscheduled=true sees events, timeline_items, scheduled tasks, and unscheduled tasks.
+		festTLReq := httptest.NewRequest(http.MethodGet, "/api/v3/fests/"+fest.Slug+"/timeline?include_unscheduled=true", nil)
+		authOrg(festTLReq)
+		festTLRec := httptest.NewRecorder()
+		r.ServeHTTP(festTLRec, festTLReq)
+		if festTLRec.Code != http.StatusOK {
+			t.Fatalf("fest timeline status=%d body=%s", festTLRec.Code, festTLRec.Body.String())
+		}
+		var festTL FestTimelineResponse
+		_ = json.Unmarshal(festTLRec.Body.Bytes(), &festTL)
+		var sawEvent, sawStep, sawTask bool
+		for _, it := range festTL.Items {
+			switch it.Kind {
+			case TimelineKindEvent:
+				if it.ID == ev.ID {
+					sawEvent = true
+				}
+			case TimelineKindTimelineItem:
+				if it.ID == step1.ID {
+					sawStep = true
+				}
+			case TimelineKindTask:
+				if it.ID == stepTask.ID {
+					sawTask = true
+				}
+			}
+		}
+		if !sawEvent || !sawStep || !sawTask {
+			t.Fatalf("expected fest timeline to contain event (%v), timeline_item (%v), and task (%v)", sawEvent, sawStep, sawTask)
+		}
+		if len(festTL.UnscheduledTasks) == 0 {
+			t.Fatalf("expected unscheduled_tasks when include_unscheduled=true")
+		}
+
+		// Participant GET /fests/{slug}/timeline sees published events & public timeline items, but ZERO internal ops tasks.
+		partFestTLReq := httptest.NewRequest(http.MethodGet, "/api/v3/fests/"+fest.Slug+"/timeline", nil)
+		authPart1(partFestTLReq)
+		partFestTLRec := httptest.NewRecorder()
+		r.ServeHTTP(partFestTLRec, partFestTLReq)
+		if partFestTLRec.Code != http.StatusOK {
+			t.Fatalf("participant fest timeline status=%d body=%s", partFestTLRec.Code, partFestTLRec.Body.String())
+		}
+		var partFestTL FestTimelineResponse
+		_ = json.Unmarshal(partFestTLRec.Body.Bytes(), &partFestTL)
+		for _, it := range partFestTL.Items {
+			if it.Kind == TimelineKindTask {
+				t.Fatalf("participant should not see unassigned internal task %q on fest timeline", it.Title)
+			}
+		}
+
+		// Tasks Calendar View: GET /fests/{slug}/tasks/calendar?from=...&to=...&tz=Asia/Kolkata&include_unscheduled=true
+		calFrom := festStart.Format("2006-01-02")
+		calTo := festEnd.Format("2006-01-02")
+		calReq := httptest.NewRequest(http.MethodGet, taskBase+"/calendar?from="+calFrom+"&to="+calTo+"&tz=Asia/Kolkata&include_unscheduled=true", nil)
+		authOrg(calReq)
+		calRec := httptest.NewRecorder()
+		r.ServeHTTP(calRec, calReq)
+		if calRec.Code != http.StatusOK {
+			t.Fatalf("task calendar status=%d body=%s", calRec.Code, calRec.Body.String())
+		}
+		var calResp tasks.TaskCalendarResponse
+		_ = json.Unmarshal(calRec.Body.Bytes(), &calResp)
+		if calResp.Timezone != "Asia/Kolkata" || calResp.TotalScheduled < 2 || len(calResp.Days) == 0 || calResp.UnscheduledCount < 1 || len(calResp.Unscheduled) < 1 {
+			t.Fatalf("unexpected calendar response: tz=%s scheduled=%d days=%d unschedCount=%d unschedLen=%d",
+				calResp.Timezone, calResp.TotalScheduled, len(calResp.Days), calResp.UnscheduledCount, len(calResp.Unscheduled))
+		}
+
+		// Event Organiser can view calendar filtered to their timeline_item (200), but NOT unfiltered fest calendar (403).
+		evOrgCalReq := httptest.NewRequest(http.MethodGet, taskBase+"/calendar?from="+calFrom+"&to="+calTo+"&linked_type=timeline_item&linked_id="+step1.ID, nil)
+		authLead(evOrgCalReq)
+		evOrgCalRec := httptest.NewRecorder()
+		r.ServeHTTP(evOrgCalRec, evOrgCalReq)
+		if evOrgCalRec.Code != http.StatusOK {
+			t.Fatalf("event organiser scoped task calendar status=%d body=%s", evOrgCalRec.Code, evOrgCalRec.Body.String())
+		}
+		unscopedCalReq := httptest.NewRequest(http.MethodGet, taskBase+"/calendar?from="+calFrom+"&to="+calTo, nil)
+		authLead(unscopedCalReq)
+		unscopedCalRec := httptest.NewRecorder()
+		r.ServeHTTP(unscopedCalRec, unscopedCalReq)
+		if unscopedCalRec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for event organiser accessing unscoped fest task calendar, got %d", unscopedCalRec.Code)
 		}
 	})
 }

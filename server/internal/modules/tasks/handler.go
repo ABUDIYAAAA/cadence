@@ -397,7 +397,9 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		errors.Is(err, ErrInvalidStatus),
 		errors.Is(err, ErrInvalidPriority),
 		errors.Is(err, ErrInvalidLink),
-		errors.Is(err, ErrInvalidAssignee):
+		errors.Is(err, ErrInvalidAssignee),
+		errors.Is(err, ErrInvalidDateRange),
+		errors.Is(err, ErrInvalidTimezone):
 		utils.ErrorJSON(w, http.StatusBadRequest, err.Error())
 	default:
 		utils.ErrorJSON(w, http.StatusInternalServerError, "internal server error")

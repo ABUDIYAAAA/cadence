@@ -38,9 +38,10 @@ var (
 )
 
 type Service struct {
-	repo     *Repository
-	festsSvc *fests.Service
-	store    storage.ObjectStore
+	repo          *Repository
+	festsSvc      *fests.Service
+	store         storage.ObjectStore
+	tasksProvider FestTasksProvider
 }
 
 func NewService(repo *Repository, festsSvc *fests.Service, store storage.ObjectStore) *Service {
@@ -49,6 +50,13 @@ func NewService(repo *Repository, festsSvc *fests.Service, store storage.ObjectS
 		festsSvc: festsSvc,
 		store:    store,
 	}
+}
+
+// WithFestTasksProvider injects a narrow read callback so the fest-level unified timeline
+// includes tasks without events importing the tasks package.
+func (s *Service) WithFestTasksProvider(fn FestTasksProvider) *Service {
+	s.tasksProvider = fn
+	return s
 }
 
 func (s *Service) CreateEvent(ctx context.Context, festSlug, userID string, req CreateEventRequest) (*Event, error) {
@@ -136,6 +144,10 @@ func (s *Service) CreateEvent(ctx context.Context, festSlug, userID string, req 
 		RegEnd:               req.RegEnd,
 		MaxCapacity:          req.MaxCapacity,
 		WaitlistEnabled:      req.WaitlistEnabled,
+		FirstPrize:           normalizeOptionalPrize(req.FirstPrize),
+		SecondPrize:          normalizeOptionalPrize(req.SecondPrize),
+		ThirdPrize:           normalizeOptionalPrize(req.ThirdPrize),
+		TimelinePublic:       req.TimelinePublic,
 		Status:               status,
 		Visibility:           visibility,
 		ParticipationMode:    mode,
@@ -252,6 +264,18 @@ func (s *Service) UpdateEvent(ctx context.Context, festSlug, eventSlug, userID s
 	}
 	if req.WaitlistEnabled != nil {
 		updated.WaitlistEnabled = *req.WaitlistEnabled
+	}
+	if req.HasFirstPrize {
+		updated.FirstPrize = normalizeOptionalPrize(req.FirstPrize)
+	}
+	if req.HasSecondPrize {
+		updated.SecondPrize = normalizeOptionalPrize(req.SecondPrize)
+	}
+	if req.HasThirdPrize {
+		updated.ThirdPrize = normalizeOptionalPrize(req.ThirdPrize)
+	}
+	if req.TimelinePublic != nil {
+		updated.TimelinePublic = *req.TimelinePublic
 	}
 	if err := validateRegConfig(updated.RegStart, updated.RegEnd, updated.EndTime, updated.MaxCapacity, req.Preferences); err != nil {
 		return nil, err

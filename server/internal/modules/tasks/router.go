@@ -13,6 +13,7 @@ func RegisterRoutes(r chi.Router, h *Handler, authMiddleware func(http.Handler) 
 
 		r.Get("/", h.HandleListTasks)
 		r.Post("/", h.HandleCreateTask)
+		r.Get("/calendar", h.HandleTaskCalendar)
 
 		r.Route("/{taskId}", func(r chi.Router) {
 			r.Get("/", h.HandleGetTask)

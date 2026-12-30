@@ -12,15 +12,18 @@ import (
 
 	"devclubxnst.com/cadence/internal/config"
 	"devclubxnst.com/cadence/internal/database"
+	"devclubxnst.com/cadence/internal/media"
 	"devclubxnst.com/cadence/internal/modules/audit"
+	"devclubxnst.com/cadence/internal/modules/fests"
 	"devclubxnst.com/cadence/internal/outbox"
+	"devclubxnst.com/cadence/internal/storage"
 	"devclubxnst.com/cadence/internal/worker"
 	"devclubxnst.com/cadence/pkg/amqpqueue"
 	"devclubxnst.com/cadence/pkg/logger"
 )
 
 func main() {
-	workerFlag := flag.String("worker", "", "Comma-separated worker names to run (e.g. outbox,audit) or 'all'")
+	workerFlag := flag.String("worker", "", "Comma-separated worker names to run (e.g. outbox,audit,media) or 'all'")
 	concurrencyFlag := flag.Int("concurrency", 0, "Number of concurrent consumers per queue worker")
 	flag.Parse()
 
@@ -67,11 +70,27 @@ func main() {
 	}
 	defer func() { _ = auditBroker.Close() }()
 
+	mediaBroker, err := amqpqueue.NewAMQPBroker(amqpqueue.Config{
+		URL:            cfg.RabbitMQURL,
+		QueueName:      media.QueueName,
+		DLQName:        media.DLQName,
+		ConsumerPrefix: "media-worker",
+		Prefetch:       2,
+		MaxRetries:     amqpqueue.DefaultMaxRetries,
+		PublishTimeout: 5 * time.Second,
+		Logger:         appLogger.With(slog.String("component", "media_amqp")),
+	})
+	if err != nil {
+		log.Fatalf("Failed to connect media AMQP broker: %v", err)
+	}
+	defer func() { _ = mediaBroker.Close() }()
+
 	reg := worker.NewRegistry()
 	reg.Register(outbox.NewRelay(
 		dbPool,
 		map[string]amqpqueue.Broker{
 			audit.QueueName: auditBroker,
+			media.QueueName: mediaBroker,
 		},
 		outbox.RelayConfig{
 			PollInterval: cfg.OutboxPollInterval,
@@ -81,6 +100,24 @@ func main() {
 		},
 	))
 	reg.Register(audit.NewWorker(auditBroker, audit.NewRepository(dbPool), concurrency, appLogger))
+
+	if cfg.MediaStorageEnabled() {
+		mediaStore, err := storage.NewR2Store(storage.R2Config{
+			Endpoint:        cfg.MediaEndpoint(),
+			AccessKeyID:     cfg.MediaAccessKeyID(),
+			SecretAccessKey: cfg.MediaSecretAccessKey(),
+			Bucket:          cfg.R2MediaBucket,
+			PublicBaseURL:   cfg.R2MediaPublicURL,
+			UseSSL:          cfg.R2MediaUseSSL,
+		})
+		if err != nil {
+			log.Fatalf("Failed to init media R2 store: %v", err)
+		}
+		festsRepo := fests.NewRepository(dbPool, nil, nil)
+		reg.Register(media.NewWorker(mediaBroker, mediaStore, festsRepo, concurrency, appLogger))
+	} else {
+		appLogger.Info("media worker not registered: R2_MEDIA_BUCKET not configured")
+	}
 
 	selected, err := reg.Resolve(workerSpec)
 	if err != nil {

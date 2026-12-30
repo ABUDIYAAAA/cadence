@@ -42,6 +42,14 @@ const (
 	ActionAuthSessionRevoked  Action = "auth.session_revoked"
 	ActionAuthSessionsRevoked Action = "auth.sessions_revoked"
 
+	// Fest actions
+	ActionFestCreate       Action = "fest.create"
+	ActionFestUpdate       Action = "fest.update"
+	ActionFestDelete       Action = "fest.delete"
+	ActionFestLogoQueued   Action = "fest.logo_queued"
+	ActionFestMemberAdded  Action = "fest.member_added"
+	ActionFestMemberRemove Action = "fest.member_removed"
+
 	// System actions (no human actor)
 	ActionSystemBackupFailed    Action = "system.backup_failed"
 	ActionSystemBackupRecovered Action = "system.backup_recovered"
@@ -51,6 +59,8 @@ const (
 	TargetUser        TargetType = "user"
 	TargetSession     TargetType = "session"
 	TargetPreferences TargetType = "preferences"
+	TargetFest        TargetType = "fest"
+	TargetFestMember  TargetType = "fest_member"
 	TargetSystem      TargetType = "system"
 )
 

@@ -72,6 +72,14 @@ type Config struct {
 	WorkerTypes        string        `env:"WORKER_TYPES" envDefault:"all"`
 	WorkerConcurrency  int           `env:"WORKER_CONCURRENCY" envDefault:"4"`
 
+	// Dedicated Cloudflare R2 Media Bucket (public fest logos, isolated from DB backups)
+	R2MediaBucket          string `env:"R2_MEDIA_BUCKET"`
+	R2MediaPublicURL       string `env:"R2_MEDIA_PUBLIC_URL"`
+	R2MediaEndpoint        string `env:"R2_MEDIA_ENDPOINT"`
+	R2MediaAccessKeyID     string `env:"R2_MEDIA_ACCESS_KEY_ID"`
+	R2MediaSecretAccessKey string `env:"R2_MEDIA_SECRET_ACCESS_KEY"`
+	R2MediaUseSSL          bool   `env:"R2_MEDIA_USE_SSL" envDefault:"true"`
+
 	// Scheduled Database Backups to Cloudflare R2 (disabled unless R2_BUCKET is set and BACKUP_DISABLED is false)
 	BackupDisabled    bool          `env:"BACKUP_DISABLED" envDefault:"false"`
 	R2AccountID       string        `env:"R2_ACCOUNT_ID"`
@@ -103,6 +111,39 @@ func (c *Config) BackupEndpoint() string {
 		return c.R2Endpoint
 	}
 	return c.R2AccountID + ".r2.cloudflarestorage.com"
+}
+
+// MediaStorageEnabled reports whether the dedicated R2 media bucket is configured.
+func (c *Config) MediaStorageEnabled() bool {
+	return c.R2MediaBucket != "" && c.MediaAccessKeyID() != "" && c.MediaSecretAccessKey() != "" && c.MediaEndpoint() != ""
+}
+
+// MediaEndpoint returns the R2 media S3 endpoint host, falling back to the shared R2 endpoint/account.
+func (c *Config) MediaEndpoint() string {
+	if c.R2MediaEndpoint != "" {
+		return c.R2MediaEndpoint
+	}
+	if c.R2Endpoint != "" {
+		return c.R2Endpoint
+	}
+	if c.R2AccountID != "" {
+		return c.R2AccountID + ".r2.cloudflarestorage.com"
+	}
+	return ""
+}
+
+func (c *Config) MediaAccessKeyID() string {
+	if c.R2MediaAccessKeyID != "" {
+		return c.R2MediaAccessKeyID
+	}
+	return c.R2AccessKeyID
+}
+
+func (c *Config) MediaSecretAccessKey() string {
+	if c.R2MediaSecretAccessKey != "" {
+		return c.R2MediaSecretAccessKey
+	}
+	return c.R2SecretAccessKey
 }
 
 // GetKaelIssuer returns the configured Kael OIDC issuer URL without trailing slash.

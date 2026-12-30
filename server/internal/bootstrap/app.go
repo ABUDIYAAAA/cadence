@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -17,8 +18,13 @@ import (
 	"devclubxnst.com/cadence/internal/config"
 	"devclubxnst.com/cadence/internal/database"
 	"devclubxnst.com/cadence/internal/mailer"
+	auditMod "devclubxnst.com/cadence/internal/modules/audit"
 	"devclubxnst.com/cadence/internal/modules/auth"
+	"devclubxnst.com/cadence/internal/modules/fests"
+	"devclubxnst.com/cadence/internal/outbox"
 	"devclubxnst.com/cadence/internal/ratelimit"
+	"devclubxnst.com/cadence/internal/storage"
+	pkgAudit "devclubxnst.com/cadence/pkg/audit"
 	"devclubxnst.com/cadence/pkg/logger"
 	"devclubxnst.com/cadence/pkg/utils"
 )
@@ -99,13 +105,14 @@ func NewApplication(ctx context.Context) (*Application, error) {
 
 	router.Use(middleware.RequestID)
 	router.Use(middleware.RealIP)
+	router.Use(pkgAudit.RequestMetaMiddleware)
 	router.Use(logger.HTTPMiddleware(appLogger))
 	router.Use(middleware.Recoverer)
 
-	// Global request body size limiter (2 MiB)
+	// Global request body size limiter (2 MiB default; logo upload endpoints enforce their own 10 MiB limit)
 	router.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Body != nil {
+			if r.Body != nil && !strings.HasSuffix(r.URL.Path, "/logo") {
 				r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
 			}
 			next.ServeHTTP(w, r)
@@ -149,14 +156,44 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	router.Use(ratelimit.DeviceIDMiddleware(cookieManager))
 	router.Use(ratelimit.RateLimitMiddleware(limiter, cfg, cookieManager, verifyAccessToken))
 
+	// Shared transactional outbox writer & strongly-typed audit recorder
+	outboxWriter := outbox.NewWriter(dbPool)
+	auditRecorder := auditMod.NewOutboxRecorder(outboxWriter)
+
+	// Dedicated R2 media store (optional until R2_MEDIA_BUCKET is configured)
+	var mediaStore storage.ObjectStore
+	if cfg.MediaStorageEnabled() {
+		r2Store, r2Err := storage.NewR2Store(storage.R2Config{
+			Endpoint:        cfg.MediaEndpoint(),
+			AccessKeyID:     cfg.MediaAccessKeyID(),
+			SecretAccessKey: cfg.MediaSecretAccessKey(),
+			Bucket:          cfg.R2MediaBucket,
+			PublicBaseURL:   cfg.R2MediaPublicURL,
+			UseSSL:          cfg.R2MediaUseSSL,
+		})
+		if r2Err != nil {
+			appLogger.Warn("media R2 store disabled", slog.Any("error", r2Err))
+		} else {
+			mediaStore = r2Store
+		}
+	} else {
+		appLogger.Info("media R2 store disabled: R2_MEDIA_BUCKET not configured")
+	}
+
+	// Fests, RBAC & lazy email invites module
+	festsRepo := fests.NewRepository(dbPool, outboxWriter, auditRecorder)
+	festsService := fests.NewService(festsRepo, mediaStore)
+	festsHandler := fests.NewHandler(festsService)
+
 	// v3 Auth module (Kael for identity, Cadence-owned JWT + refresh tokens, minimal users: id, email, name)
 	authRepo := auth.NewRepository(dbPool)
-	authService := auth.NewService(authRepo, kaelClient, cfg)
+	authService := auth.NewService(authRepo, kaelClient, cfg).
+		WithOnUserAuthenticated(festsService.ClaimPendingMemberships)
 	authHandler := auth.NewHandler(authService, cookieManager, cfg)
 	authMiddleware := auth.AuthMiddleware(cfg, cookieManager)
 
 	// Scheduled PostgreSQL backups to Cloudflare R2 (disabled when BACKUP_DISABLED=true or R2_* unset)
-	backupService, err := backup.New(cfg, appLogger, nil)
+	backupService, err := backup.New(cfg, appLogger, auditRecorder)
 	if err != nil {
 		appLogger.Warn("database backup disabled", slog.Any("error", err))
 	} else if backupService != nil {
@@ -170,6 +207,7 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	router.Route("/api/v3", func(r chi.Router) {
 		r.Get("/health", HealthHandler(cfg, dbPool, redisClient, mailQueue))
 		auth.RegisterRoutes(r, authHandler, authMiddleware)
+		fests.RegisterRoutes(r, festsHandler, authMiddleware)
 	})
 
 	return &Application{

@@ -1,0 +1,88 @@
+package fests
+
+import "time"
+
+type CreateFestRequest struct {
+	Name      string     `json:"name"`
+	Slug      *string    `json:"slug,omitempty"`
+	StartDate *time.Time `json:"start_date,omitempty"`
+	EndDate   *time.Time `json:"end_date,omitempty"`
+}
+
+type UpdateFestRequest struct {
+	Name      *string    `json:"name,omitempty"`
+	Slug      *string    `json:"slug,omitempty"`
+	StartDate *time.Time `json:"start_date,omitempty"`
+	EndDate   *time.Time `json:"end_date,omitempty"`
+}
+
+type AddMemberRequest struct {
+	Email    string   `json:"email"`
+	GroupIDs []string `json:"group_ids,omitempty"`
+}
+
+type CheckSlugResponse struct {
+	Slug       string  `json:"slug"`
+	Valid      bool    `json:"valid"`
+	Available  bool    `json:"available"`
+	Reason     *string `json:"reason,omitempty"`
+	Suggestion *string `json:"suggestion,omitempty"`
+}
+
+type FestResponse struct {
+	ID         string     `json:"id"`
+	Slug       string     `json:"slug"`
+	Name       string     `json:"name"`
+	LogoURL    *string    `json:"logo_url"`
+	LogoStatus string     `json:"logo_status"`
+	StartDate  *time.Time `json:"start_date"`
+	EndDate    *time.Time `json:"end_date"`
+	Status     string     `json:"status"`
+	OwnerID    string     `json:"owner_id"`
+	CreatedAt  time.Time  `json:"created_at"`
+	UpdatedAt  time.Time  `json:"updated_at"`
+}
+
+type MyFestResponse struct {
+	FestResponse
+	IsOwner     bool     `json:"is_owner"`
+	IsOrganiser bool     `json:"is_organiser"`
+	Groups      []string `json:"groups"`
+	Permissions []string `json:"permissions"`
+}
+
+type MyFestsResponse struct {
+	Fests []MyFestResponse `json:"fests"`
+}
+
+type GroupResponse struct {
+	ID          string    `json:"id"`
+	Name        string    `json:"name"`
+	IsSystem    bool      `json:"is_system"`
+	IsOrganiser bool      `json:"is_organiser"`
+	Permissions []string  `json:"permissions"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+type GroupsResponse struct {
+	Groups []GroupResponse `json:"groups"`
+}
+
+type MemberResponse struct {
+	ID        string          `json:"id"`
+	UserID    *string         `json:"user_id"`
+	Email     string          `json:"email"`
+	Name      *string         `json:"name,omitempty"`
+	Pending   bool            `json:"pending"`
+	Groups    []GroupResponse `json:"groups"`
+	CreatedAt time.Time       `json:"created_at"`
+}
+
+type MembersResponse struct {
+	Members []MemberResponse `json:"members"`
+}
+
+type LogoUploadResponse struct {
+	JobID  string `json:"job_id"`
+	Status string `json:"status"`
+}

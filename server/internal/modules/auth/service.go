@@ -20,9 +20,10 @@ var (
 
 // Service uses Kael strictly as the identity provider and issues/rotates Cadence-owned JWT & refresh tokens.
 type Service struct {
-	repo *Repository
-	kael *KaelClient
-	cfg  *config.Config
+	repo                *Repository
+	kael                *KaelClient
+	cfg                 *config.Config
+	onUserAuthenticated func(ctx context.Context, userID, email string) error
 }
 
 func NewService(repo *Repository, kael *KaelClient, cfg *config.Config) *Service {
@@ -31,6 +32,12 @@ func NewService(repo *Repository, kael *KaelClient, cfg *config.Config) *Service
 		kael: kael,
 		cfg:  cfg,
 	}
+}
+
+// WithOnUserAuthenticated registers a post-login hook (e.g. claiming pending email invites).
+func (s *Service) WithOnUserAuthenticated(fn func(ctx context.Context, userID, email string) error) *Service {
+	s.onUserAuthenticated = fn
+	return s
 }
 
 // GetAuthURL builds the Kael authorization URL with PKCE S256, state, and nonce.
@@ -67,6 +74,10 @@ func (s *Service) HandleCallback(ctx context.Context, code, codeVerifier, expect
 	user, err := s.repo.UpsertUser(ctx, identity.UserID, email, name)
 	if err != nil {
 		return nil, nil, err
+	}
+
+	if s.onUserAuthenticated != nil {
+		_ = s.onUserAuthenticated(ctx, user.ID, user.Email)
 	}
 
 	accessToken, err := s.generateAccessToken(user, deviceID)

@@ -1,0 +1,336 @@
+package fests
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+
+	"devclubxnst.com/cadence/internal/media"
+	"devclubxnst.com/cadence/internal/modules/auth"
+	"devclubxnst.com/cadence/pkg/utils"
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+)
+
+const multipartOverheadBytes = 1 << 20 // 1 MiB slack for multipart headers
+
+type Handler struct {
+	service *Service
+}
+
+func NewHandler(service *Service) *Handler {
+	return &Handler{service: service}
+}
+
+func (h *Handler) HandleCheckSlug(w http.ResponseWriter, r *http.Request) {
+	rawSlug := r.URL.Query().Get("slug")
+	resp, err := h.service.CheckSlug(r.Context(), rawSlug)
+	if err != nil {
+		utils.ErrorJSON(w, http.StatusInternalServerError, "failed to check slug")
+		return
+	}
+	utils.JSON(w, http.StatusOK, resp)
+}
+
+func (h *Handler) HandleCreateFest(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.GetUserClaims(r.Context())
+	if !ok || claims == nil || claims.UserID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	var req CreateFestRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+
+	fest, err := h.service.CreateFest(r.Context(), claims.UserID, claims.Email, req)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusCreated, toFestResponse(*fest))
+}
+
+func (h *Handler) HandleMyFests(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.GetUserID(r.Context())
+	if !ok || userID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	items, err := h.service.ListMyFests(r.Context(), userID)
+	if err != nil {
+		utils.ErrorJSON(w, http.StatusInternalServerError, "failed to load fests")
+		return
+	}
+
+	resp := make([]MyFestResponse, 0, len(items))
+	for _, it := range items {
+		groups := it.Groups
+		if groups == nil {
+			groups = []string{}
+		}
+		perms := it.Permissions
+		if perms == nil {
+			perms = []string{}
+		}
+		resp = append(resp, MyFestResponse{
+			FestResponse: toFestResponse(it.Fest),
+			IsOwner:      it.IsOwner,
+			IsOrganiser:  it.IsOrganiser,
+			Groups:       groups,
+			Permissions:  perms,
+		})
+	}
+	utils.JSON(w, http.StatusOK, MyFestsResponse{Fests: resp})
+}
+
+func (h *Handler) HandleGetFest(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.GetUserID(r.Context())
+	if !ok || userID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	fest, err := h.service.GetFest(r.Context(), chi.URLParam(r, "slug"), userID)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, toFestResponse(*fest))
+}
+
+func (h *Handler) HandleUpdateFest(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.GetUserClaims(r.Context())
+	if !ok || claims == nil || claims.UserID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	var req UpdateFestRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+
+	fest, err := h.service.UpdateFest(r.Context(), chi.URLParam(r, "slug"), claims.UserID, claims.Email, req)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, toFestResponse(*fest))
+}
+
+func (h *Handler) HandleDeleteFest(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.GetUserClaims(r.Context())
+	if !ok || claims == nil || claims.UserID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	if err := h.service.DeleteFest(r.Context(), chi.URLParam(r, "slug"), claims.UserID, claims.Email); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, map[string]string{"message": "fest deleted"})
+}
+
+func (h *Handler) HandleUploadLogo(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.GetUserClaims(r.Context())
+	if !ok || claims == nil || claims.UserID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	// Enforce explicit 10 MB upload limit (+ multipart framing overhead).
+	r.Body = http.MaxBytesReader(w, r.Body, media.MaxUploadBytes+multipartOverheadBytes)
+	if err := r.ParseMultipartForm(media.MaxUploadBytes); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			utils.ErrorJSON(w, http.StatusRequestEntityTooLarge, ErrImageTooLarge.Error())
+			return
+		}
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid multipart form; expected 'logo' file field")
+		return
+	}
+
+	file, _, err := r.FormFile("logo")
+	if err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "missing 'logo' file field")
+		return
+	}
+	defer file.Close()
+
+	rawBytes, err := io.ReadAll(io.LimitReader(file, media.MaxUploadBytes+1))
+	if err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "failed to read uploaded file")
+		return
+	}
+	if len(rawBytes) > media.MaxUploadBytes {
+		utils.ErrorJSON(w, http.StatusRequestEntityTooLarge, ErrImageTooLarge.Error())
+		return
+	}
+
+	resp, err := h.service.QueueLogoUpload(r.Context(), chi.URLParam(r, "slug"), claims.UserID, claims.Email, rawBytes)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusAccepted, resp)
+}
+
+func (h *Handler) HandleListGroups(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.GetUserID(r.Context())
+	if !ok || userID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	groups, err := h.service.ListGroups(r.Context(), chi.URLParam(r, "slug"), userID)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+
+	out := make([]GroupResponse, 0, len(groups))
+	for _, g := range groups {
+		out = append(out, toGroupResponse(g))
+	}
+	utils.JSON(w, http.StatusOK, GroupsResponse{Groups: out})
+}
+
+func (h *Handler) HandleListMembers(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.GetUserID(r.Context())
+	if !ok || userID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	members, err := h.service.ListMembers(r.Context(), chi.URLParam(r, "slug"), userID)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+
+	out := make([]MemberResponse, 0, len(members))
+	for _, m := range members {
+		out = append(out, toMemberResponse(m))
+	}
+	utils.JSON(w, http.StatusOK, MembersResponse{Members: out})
+}
+
+func (h *Handler) HandleAddMember(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.GetUserClaims(r.Context())
+	if !ok || claims == nil || claims.UserID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	var req AddMemberRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+
+	member, err := h.service.AddMember(r.Context(), chi.URLParam(r, "slug"), claims.UserID, claims.Email, req)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusCreated, toMemberResponse(*member))
+}
+
+func (h *Handler) HandleRemoveMember(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.GetUserClaims(r.Context())
+	if !ok || claims == nil || claims.UserID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	memberID := chi.URLParam(r, "memberId")
+	if _, err := uuid.Parse(memberID); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid member id")
+		return
+	}
+
+	if err := h.service.RemoveMember(r.Context(), chi.URLParam(r, "slug"), memberID, claims.UserID, claims.Email); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, map[string]string{"message": "member removed"})
+}
+
+func writeServiceError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ErrFestNotFound), errors.Is(err, ErrMemberNotFound):
+		utils.ErrorJSON(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, ErrForbidden):
+		utils.ErrorJSON(w, http.StatusForbidden, err.Error())
+	case errors.Is(err, ErrSlugTaken), errors.Is(err, ErrMemberAlreadyExists), errors.Is(err, ErrMaxActiveFests), errors.Is(err, ErrCannotRemoveOwner):
+		utils.ErrorJSON(w, http.StatusConflict, err.Error())
+	case errors.Is(err, ErrImageTooLarge):
+		utils.ErrorJSON(w, http.StatusRequestEntityTooLarge, err.Error())
+	case errors.Is(err, ErrMediaNotConfigured):
+		utils.ErrorJSON(w, http.StatusServiceUnavailable, err.Error())
+	case errors.Is(err, ErrInvalidFestName),
+		errors.Is(err, ErrInvalidSlug),
+		errors.Is(err, ErrReservedSlug),
+		errors.Is(err, ErrInvalidDates),
+		errors.Is(err, ErrInvalidEmail),
+		errors.Is(err, ErrInvalidGroup),
+		errors.Is(err, ErrInvalidImageType):
+		utils.ErrorJSON(w, http.StatusBadRequest, err.Error())
+	default:
+		utils.ErrorJSON(w, http.StatusInternalServerError, "internal server error")
+	}
+}
+
+func toFestResponse(f Fest) FestResponse {
+	return FestResponse{
+		ID:         f.ID,
+		Slug:       f.Slug,
+		Name:       f.Name,
+		LogoURL:    f.LogoURL,
+		LogoStatus: f.LogoStatus,
+		StartDate:  f.StartDate,
+		EndDate:    f.EndDate,
+		Status:     f.Status,
+		OwnerID:    f.OwnerID,
+		CreatedAt:  f.CreatedAt,
+		UpdatedAt:  f.UpdatedAt,
+	}
+}
+
+func toGroupResponse(g PermissionGroup) GroupResponse {
+	perms := g.Permissions
+	if perms == nil {
+		perms = []string{}
+	}
+	return GroupResponse{
+		ID:          g.ID,
+		Name:        g.Name,
+		IsSystem:    g.IsSystem,
+		IsOrganiser: g.IsOrganiser,
+		Permissions: perms,
+		CreatedAt:   g.CreatedAt,
+	}
+}
+
+func toMemberResponse(m Member) MemberResponse {
+	groups := make([]GroupResponse, 0, len(m.Groups))
+	for _, g := range m.Groups {
+		groups = append(groups, toGroupResponse(g))
+	}
+	return MemberResponse{
+		ID:        m.ID,
+		UserID:    m.UserID,
+		Email:     m.Email,
+		Name:      m.Name,
+		Pending:   m.Pending,
+		Groups:    groups,
+		CreatedAt: m.CreatedAt,
+	}
+}

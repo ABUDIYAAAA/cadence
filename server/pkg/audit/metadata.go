@@ -52,6 +52,30 @@ type SystemBackupMetadata struct {
 func (SystemBackupMetadata) auditMetadata()       {}
 func (SystemBackupMetadata) MetadataKind() string { return "system_backup" }
 
+// FestMetadata captures structured details for fest lifecycle events.
+type FestMetadata struct {
+	FestID string `json:"fest_id"`
+	Slug   string `json:"slug"`
+	Name   string `json:"name,omitempty"`
+	Status string `json:"status,omitempty"`
+	JobID  string `json:"job_id,omitempty"`
+}
+
+func (FestMetadata) auditMetadata()       {}
+func (FestMetadata) MetadataKind() string { return "fest" }
+
+// FestMemberMetadata captures structured details for fest membership changes.
+type FestMemberMetadata struct {
+	FestID   string   `json:"fest_id"`
+	Slug     string   `json:"slug"`
+	Email    string   `json:"email"`
+	Pending  bool     `json:"pending,omitempty"`
+	GroupIDs []string `json:"group_ids,omitempty"`
+}
+
+func (FestMemberMetadata) auditMetadata()       {}
+func (FestMemberMetadata) MetadataKind() string { return "fest_member" }
+
 // NewEvent constructs a strongly-typed Event with compile-time checked Metadata.
 func NewEvent[M Metadata](action Action, targetType TargetType, targetID string, description string, meta M) (Event, error) {
 	raw, err := json.Marshal(meta)
@@ -119,6 +143,18 @@ func DecodeMetadata(event Event) (Metadata, error) {
 		var m SystemBackupMetadata
 		if err := json.Unmarshal(event.Metadata, &m); err != nil {
 			return nil, fmt.Errorf("decode SystemBackupMetadata: %w", err)
+		}
+		return m, nil
+	case ActionFestCreate, ActionFestUpdate, ActionFestDelete, ActionFestLogoQueued:
+		var m FestMetadata
+		if err := json.Unmarshal(event.Metadata, &m); err != nil {
+			return nil, fmt.Errorf("decode FestMetadata: %w", err)
+		}
+		return m, nil
+	case ActionFestMemberAdded, ActionFestMemberRemove:
+		var m FestMemberMetadata
+		if err := json.Unmarshal(event.Metadata, &m); err != nil {
+			return nil, fmt.Errorf("decode FestMemberMetadata: %w", err)
 		}
 		return m, nil
 	default:

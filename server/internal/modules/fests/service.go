@@ -1,0 +1,296 @@
+package fests
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/mail"
+	"strings"
+
+	"devclubxnst.com/cadence/internal/media"
+	"devclubxnst.com/cadence/internal/storage"
+	"github.com/google/uuid"
+)
+
+var (
+	ErrForbidden          = errors.New("insufficient permissions for this fest")
+	ErrInvalidFestName    = errors.New("fest name must be between 2 and 200 characters")
+	ErrInvalidDates       = errors.New("end_date must be on or after start_date")
+	ErrInvalidEmail       = errors.New("valid email address is required")
+	ErrMediaNotConfigured = errors.New("media storage is not configured")
+	ErrInvalidImageType   = errors.New("logo must be a JPEG, PNG, or WebP image")
+	ErrImageTooLarge      = errors.New("logo exceeds maximum size of 10 MB")
+)
+
+type Service struct {
+	repo  *Repository
+	store storage.ObjectStore
+}
+
+func NewService(repo *Repository, store storage.ObjectStore) *Service {
+	return &Service{
+		repo:  repo,
+		store: store,
+	}
+}
+
+// CheckSlug validates format and checks availability, returning a UUID-chunked suggestion if taken.
+func (s *Service) CheckSlug(ctx context.Context, rawSlug string) (*CheckSlugResponse, error) {
+	slug := NormalizeSlug(rawSlug)
+	if err := ValidateSlug(slug); err != nil {
+		reason := err.Error()
+		return &CheckSlugResponse{
+			Slug:      slug,
+			Valid:     false,
+			Available: false,
+			Reason:    &reason,
+		}, nil
+	}
+
+	exists, err := s.repo.SlugExists(ctx, slug)
+	if err != nil {
+		return nil, err
+	}
+	resp := &CheckSlugResponse{
+		Slug:      slug,
+		Valid:     true,
+		Available: !exists,
+	}
+	if exists {
+		reason := ErrSlugTaken.Error()
+		resp.Reason = &reason
+		if sug, err := s.findAvailableSlug(ctx, slug, uuid.NewString()); err == nil {
+			resp.Suggestion = &sug
+		}
+	}
+	return resp, nil
+}
+
+// CreateFest validates inputs, resolves/auto-generates a unique slug, and creates the draft fest.
+func (s *Service) CreateFest(ctx context.Context, ownerID, ownerEmail string, req CreateFestRequest) (*Fest, error) {
+	name := strings.TrimSpace(req.Name)
+	if len(name) < 2 || len(name) > 200 {
+		return nil, ErrInvalidFestName
+	}
+	if req.StartDate != nil && req.EndDate != nil && req.EndDate.Before(*req.StartDate) {
+		return nil, ErrInvalidDates
+	}
+
+	festID := uuid.NewString()
+	var slug string
+	if req.Slug != nil && strings.TrimSpace(*req.Slug) != "" {
+		slug = NormalizeSlug(*req.Slug)
+		if err := ValidateSlug(slug); err != nil {
+			return nil, err
+		}
+	} else {
+		base := Slugify(name)
+		var err error
+		slug, err = s.findAvailableSlug(ctx, base, festID)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return s.repo.CreateFest(ctx, festID, slug, name, ownerID, ownerEmail, req.StartDate, req.EndDate)
+}
+
+func (s *Service) findAvailableSlug(ctx context.Context, base, festID string) (string, error) {
+	exists, err := s.repo.SlugExists(ctx, base)
+	if err != nil {
+		return "", err
+	}
+	if !exists {
+		return base, nil
+	}
+	for _, chunkLen := range []int{4, 8, 12, 16, 32} {
+		candidate := AppendUUIDChunk(base, festID, chunkLen)
+		taken, err := s.repo.SlugExists(ctx, candidate)
+		if err != nil {
+			return "", err
+		}
+		if !taken {
+			return candidate, nil
+		}
+	}
+	return AppendUUIDChunk(base, uuid.NewString(), 12), nil
+}
+
+// ListMyFests returns all fests the caller is a member of.
+func (s *Service) ListMyFests(ctx context.Context, userID string) ([]MyFestItem, error) {
+	return s.repo.ListMyFests(ctx, userID)
+}
+
+// GetFest returns fest details if the caller has fest.read (or is owner).
+func (s *Service) GetFest(ctx context.Context, slug, userID string) (*Fest, error) {
+	fest, _, err := s.authorize(ctx, slug, userID, PermFestRead)
+	if err != nil {
+		return nil, err
+	}
+	return fest, nil
+}
+
+// UpdateFest updates fest name, slug, and/or dates if the caller holds fest.update.
+func (s *Service) UpdateFest(ctx context.Context, slug, userID, userEmail string, req UpdateFestRequest) (*Fest, error) {
+	fest, _, err := s.authorize(ctx, slug, userID, PermFestUpdate)
+	if err != nil {
+		return nil, err
+	}
+
+	var name *string
+	if req.Name != nil {
+		trimmed := strings.TrimSpace(*req.Name)
+		if len(trimmed) < 2 || len(trimmed) > 200 {
+			return nil, ErrInvalidFestName
+		}
+		name = &trimmed
+	}
+
+	var newSlug *string
+	if req.Slug != nil {
+		normalized := NormalizeSlug(*req.Slug)
+		if err := ValidateSlug(normalized); err != nil {
+			return nil, err
+		}
+		newSlug = &normalized
+	}
+
+	effStart := fest.StartDate
+	if req.StartDate != nil {
+		effStart = req.StartDate
+	}
+	effEnd := fest.EndDate
+	if req.EndDate != nil {
+		effEnd = req.EndDate
+	}
+	if effStart != nil && effEnd != nil && effEnd.Before(*effStart) {
+		return nil, ErrInvalidDates
+	}
+
+	return s.repo.UpdateFest(ctx, fest.ID, name, newSlug, req.StartDate, req.EndDate, userID, userEmail)
+}
+
+// DeleteFest deletes a fest if the caller holds fest.delete.
+func (s *Service) DeleteFest(ctx context.Context, slug, userID, userEmail string) error {
+	fest, _, err := s.authorize(ctx, slug, userID, PermFestDelete)
+	if err != nil {
+		return err
+	}
+	return s.repo.DeleteFest(ctx, fest, userID, userEmail)
+}
+
+// QueueLogoUpload validates the raw image (<= 10 MB, JPEG/PNG/WebP), stages it in R2 tmp/,
+// and enqueues an outbox job for the media worker to convert to WebP.
+func (s *Service) QueueLogoUpload(ctx context.Context, slug, userID, userEmail string, rawBytes []byte) (*LogoUploadResponse, error) {
+	if s.store == nil {
+		return nil, ErrMediaNotConfigured
+	}
+	fest, _, err := s.authorize(ctx, slug, userID, PermFestLogoUpload)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(rawBytes) == 0 {
+		return nil, ErrInvalidImageType
+	}
+	if len(rawBytes) > media.MaxUploadBytes {
+		return nil, ErrImageTooLarge
+	}
+
+	contentType := http.DetectContentType(rawBytes)
+	switch contentType {
+	case "image/jpeg", "image/png", "image/webp":
+	default:
+		return nil, ErrInvalidImageType
+	}
+
+	jobID := uuid.NewString()
+	rawKey := fmt.Sprintf("tmp/fests/%s/%s", fest.ID, jobID)
+	if err := s.store.Put(ctx, rawKey, bytes.NewReader(rawBytes), int64(len(rawBytes)), contentType, ""); err != nil {
+		return nil, fmt.Errorf("stage raw logo: %w", err)
+	}
+
+	prevKey := ""
+	if fest.LogoKey != nil {
+		prevKey = *fest.LogoKey
+	}
+	job := media.FestLogoJob{
+		JobID:           jobID,
+		FestID:          fest.ID,
+		RawKey:          rawKey,
+		PreviousLogoKey: prevKey,
+	}
+	if err := s.repo.EnqueueLogoJob(ctx, fest, job, userID, userEmail); err != nil {
+		_ = s.store.Delete(ctx, rawKey)
+		return nil, err
+	}
+
+	return &LogoUploadResponse{
+		JobID:  jobID,
+		Status: LogoStatusProcessing,
+	}, nil
+}
+
+// ListGroups returns all permission groups for a fest.
+func (s *Service) ListGroups(ctx context.Context, slug, userID string) ([]PermissionGroup, error) {
+	fest, _, err := s.authorize(ctx, slug, userID, PermFestRead)
+	if err != nil {
+		return nil, err
+	}
+	return s.repo.ListGroups(ctx, fest.ID)
+}
+
+// ListMembers returns all members (including lazy pending invites) for a fest.
+func (s *Service) ListMembers(ctx context.Context, slug, userID string) ([]Member, error) {
+	fest, _, err := s.authorize(ctx, slug, userID, PermFestRead)
+	if err != nil {
+		return nil, err
+	}
+	return s.repo.ListMembers(ctx, fest.ID)
+}
+
+// AddMember adds a user by email (binding immediately or creating a pending invite).
+func (s *Service) AddMember(ctx context.Context, slug, userID, userEmail string, req AddMemberRequest) (*Member, error) {
+	fest, _, err := s.authorize(ctx, slug, userID, PermFestMembersManage)
+	if err != nil {
+		return nil, err
+	}
+
+	parsed, err := mail.ParseAddress(strings.TrimSpace(req.Email))
+	if err != nil || parsed.Address == "" {
+		return nil, ErrInvalidEmail
+	}
+	return s.repo.AddMemberByEmail(ctx, fest, parsed.Address, req.GroupIDs, userID, userEmail)
+}
+
+// RemoveMember removes a non-owner member from a fest.
+func (s *Service) RemoveMember(ctx context.Context, slug, memberID, userID, userEmail string) error {
+	fest, _, err := s.authorize(ctx, slug, userID, PermFestMembersManage)
+	if err != nil {
+		return err
+	}
+	return s.repo.RemoveMember(ctx, fest, memberID, userID, userEmail)
+}
+
+// ClaimPendingMemberships binds pending email invites to userID on Kael sign-in.
+func (s *Service) ClaimPendingMemberships(ctx context.Context, userID, email string) error {
+	_, err := s.repo.ClaimPendingMemberships(ctx, userID, email)
+	return err
+}
+
+func (s *Service) authorize(ctx context.Context, slug, userID, requiredPerm string) (*Fest, *MemberAccess, error) {
+	fest, err := s.repo.GetFestBySlug(ctx, NormalizeSlug(slug))
+	if err != nil {
+		return nil, nil, err
+	}
+	access, err := s.repo.GetMemberAccess(ctx, fest, userID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if access == nil || !access.HasPermission(requiredPerm) {
+		return nil, nil, ErrForbidden
+	}
+	return fest, access, nil
+}

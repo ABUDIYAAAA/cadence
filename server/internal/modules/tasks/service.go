@@ -19,9 +19,13 @@ var (
 	ErrInvalidLink         = errors.New("linked_type and linked_id must both be provided (or both omitted), with a valid UUID linked_id")
 )
 
+// EventOrganiserChecker reports whether userID is an Event Organiser for eventID inside festID.
+type EventOrganiserChecker func(ctx context.Context, festID, eventID, userID string) (bool, error)
+
 type Service struct {
-	repo     *Repository
-	festsSvc *fests.Service
+	repo                  *Repository
+	festsSvc              *fests.Service
+	eventOrganiserChecker EventOrganiserChecker
 }
 
 func NewService(repo *Repository, festsSvc *fests.Service) *Service {
@@ -31,10 +35,41 @@ func NewService(repo *Repository, festsSvc *fests.Service) *Service {
 	}
 }
 
+// WithEventOrganiserChecker injects the cross-module seam so Event Organisers have full access
+// to tasks linked to their event (linked_type="event", linked_id=eventID) without fest-wide task perms.
+func (s *Service) WithEventOrganiserChecker(fn EventOrganiserChecker) *Service {
+	s.eventOrganiserChecker = fn
+	return s
+}
+
+func (s *Service) isEventOrganiserForLink(ctx context.Context, festID string, linkedType, linkedID *string, userID string) (bool, error) {
+	if s.eventOrganiserChecker == nil || linkedType == nil || linkedID == nil || *linkedType != "event" || *linkedID == "" {
+		return false, nil
+	}
+	return s.eventOrganiserChecker(ctx, festID, *linkedID, userID)
+}
+
 func (s *Service) CreateTask(ctx context.Context, festSlug, userID string, req CreateTaskRequest) (*Task, error) {
-	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestTasksCreate)
+	linkedType, linkedID, err := normalizeLink(req.LinkedType, req.LinkedID)
+	if err != nil {
+		return nil, err
+	}
+
+	fest, access, err := s.festsSvc.GetFestWithAccess(ctx, festSlug, userID)
 	if err != nil {
 		return nil, mapFestErr(err)
+	}
+	if access == nil {
+		return nil, ErrForbidden
+	}
+	if !(access.HasPermission(fests.PermFestTasksCreate) && fests.CanViewFest(fest, access)) {
+		isEvOrg, err := s.isEventOrganiserForLink(ctx, fest.ID, linkedType, linkedID, userID)
+		if err != nil {
+			return nil, err
+		}
+		if !isEvOrg {
+			return nil, ErrForbidden
+		}
 	}
 
 	title := strings.TrimSpace(req.Title)
@@ -54,11 +89,6 @@ func (s *Service) CreateTask(ctx context.Context, festSlug, userID string, req C
 	}
 	if !isValidPriority(priority) {
 		return nil, ErrInvalidPriority
-	}
-
-	linkedType, linkedID, err := normalizeLink(req.LinkedType, req.LinkedID)
-	if err != nil {
-		return nil, err
 	}
 
 	for _, st := range req.Subtasks {
@@ -82,9 +112,23 @@ func (s *Service) CreateTask(ctx context.Context, festSlug, userID string, req C
 }
 
 func (s *Service) ListTasks(ctx context.Context, festSlug, userID string, filter ListFilter, mineOnly bool) ([]Task, int, int, error) {
-	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestTasksRead)
+	fest, access, err := s.festsSvc.GetFestWithAccess(ctx, festSlug, userID)
 	if err != nil {
 		return nil, 0, 0, mapFestErr(err)
+	}
+	if access == nil {
+		return nil, 0, 0, ErrForbidden
+	}
+	if !(access.HasPermission(fests.PermFestTasksRead) && fests.CanViewFest(fest, access)) {
+		lt := filter.LinkedType
+		lid := filter.LinkedID
+		isEvOrg, err := s.isEventOrganiserForLink(ctx, fest.ID, &lt, &lid, userID)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		if !isEvOrg {
+			return nil, 0, 0, ErrForbidden
+		}
 	}
 	if filter.Status != "" && !isValidStatus(filter.Status) {
 		return nil, 0, 0, ErrInvalidStatus
@@ -103,33 +147,36 @@ func (s *Service) ListTasks(ctx context.Context, festSlug, userID string, filter
 }
 
 func (s *Service) GetTask(ctx context.Context, festSlug, taskID, userID string) (*Task, error) {
+	fest, task, err := s.authorizeTaskAccess(ctx, festSlug, taskID, userID, fests.PermFestTasksRead, true)
+	if err != nil {
+		return nil, err
+	}
+	_ = fest
+	return task, nil
+}
+
+func (s *Service) UpdateTask(ctx context.Context, festSlug, taskID, userID string, req UpdateTaskRequest) (*Task, error) {
 	fest, access, err := s.festsSvc.GetFestWithAccess(ctx, festSlug, userID)
 	if err != nil {
 		return nil, mapFestErr(err)
 	}
-	if !fests.CanViewFest(fest, access) {
+	if access == nil {
 		return nil, ErrForbidden
-	}
-	if !access.HasPermission(fests.PermFestTasksRead) {
-		assigned, err := s.repo.IsUserAssigned(ctx, fest.ID, taskID, userID)
-		if err != nil {
-			return nil, err
-		}
-		if !assigned {
-			return nil, ErrForbidden
-		}
-	}
-	return s.repo.GetTaskByID(ctx, fest.ID, taskID)
-}
-
-func (s *Service) UpdateTask(ctx context.Context, festSlug, taskID, userID string, req UpdateTaskRequest) (*Task, error) {
-	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestTasksUpdate)
-	if err != nil {
-		return nil, mapFestErr(err)
 	}
 	existing, err := s.repo.GetTaskByID(ctx, fest.ID, taskID)
 	if err != nil {
 		return nil, err
+	}
+
+	hasFestUpdate := access.HasPermission(fests.PermFestTasksUpdate) && fests.CanViewFest(fest, access)
+	if !hasFestUpdate {
+		isEvOrg, err := s.isEventOrganiserForLink(ctx, fest.ID, existing.LinkedType, existing.LinkedID, userID)
+		if err != nil {
+			return nil, err
+		}
+		if !isEvOrg {
+			return nil, ErrForbidden
+		}
 	}
 
 	updated := *existing
@@ -165,6 +212,13 @@ func (s *Service) UpdateTask(ctx context.Context, festSlug, taskID, userID strin
 		if err != nil {
 			return nil, err
 		}
+		// Event-only organisers cannot re-link or detach a task away from their event.
+		if !hasFestUpdate {
+			if lt == nil || lid == nil || existing.LinkedType == nil || existing.LinkedID == nil ||
+				*lt != *existing.LinkedType || *lid != *existing.LinkedID {
+				return nil, ErrForbidden
+			}
+		}
 		updated.LinkedType = lt
 		updated.LinkedID = lid
 	}
@@ -172,9 +226,9 @@ func (s *Service) UpdateTask(ctx context.Context, festSlug, taskID, userID strin
 	return s.repo.UpdateTask(ctx, fest, updated, userID, req.HasAssignees, req.AssigneeMemberIDs)
 }
 
-// ToggleTask allows anyone with fest.tasks.update OR any assignee of the task to check/uncheck it.
+// ToggleTask allows fest.tasks.update, Event Organisers of the linked event, or task assignees to check/uncheck it.
 func (s *Service) ToggleTask(ctx context.Context, festSlug, taskID, userID string) (*Task, error) {
-	fest, err := s.authorizeTaskCheckOrManage(ctx, festSlug, taskID, userID)
+	fest, _, err := s.authorizeTaskAccess(ctx, festSlug, taskID, userID, fests.PermFestTasksUpdate, true)
 	if err != nil {
 		return nil, err
 	}
@@ -182,9 +236,9 @@ func (s *Service) ToggleTask(ctx context.Context, festSlug, taskID, userID strin
 }
 
 func (s *Service) DeleteTask(ctx context.Context, festSlug, taskID, userID string) error {
-	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestTasksDelete)
+	fest, _, err := s.authorizeTaskAccess(ctx, festSlug, taskID, userID, fests.PermFestTasksDelete, false)
 	if err != nil {
-		return mapFestErr(err)
+		return err
 	}
 	return s.repo.DeleteTask(ctx, fest, taskID)
 }
@@ -192,9 +246,9 @@ func (s *Service) DeleteTask(ctx context.Context, festSlug, taskID, userID strin
 // --- Subtasks ---
 
 func (s *Service) AddSubtask(ctx context.Context, festSlug, taskID, userID string, req CreateSubtaskItem) (*Subtask, error) {
-	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestTasksUpdate)
+	fest, _, err := s.authorizeTaskAccess(ctx, festSlug, taskID, userID, fests.PermFestTasksUpdate, false)
 	if err != nil {
-		return nil, mapFestErr(err)
+		return nil, err
 	}
 	title := strings.TrimSpace(req.Title)
 	if len(title) < 1 || len(title) > 240 {
@@ -204,9 +258,9 @@ func (s *Service) AddSubtask(ctx context.Context, festSlug, taskID, userID strin
 }
 
 func (s *Service) UpdateSubtask(ctx context.Context, festSlug, taskID, subtaskID, userID string, req UpdateSubtaskRequest) (*Subtask, error) {
-	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestTasksUpdate)
+	fest, _, err := s.authorizeTaskAccess(ctx, festSlug, taskID, userID, fests.PermFestTasksUpdate, false)
 	if err != nil {
-		return nil, mapFestErr(err)
+		return nil, err
 	}
 	var title *string
 	if req.Title != nil {
@@ -219,9 +273,9 @@ func (s *Service) UpdateSubtask(ctx context.Context, festSlug, taskID, subtaskID
 	return s.repo.UpdateSubtask(ctx, fest.ID, taskID, subtaskID, userID, title, req.IsCompleted, req.SortOrder)
 }
 
-// ToggleSubtask allows anyone with fest.tasks.update OR any assignee of the task to check/uncheck a subtask.
+// ToggleSubtask allows fest.tasks.update, Event Organisers of the linked event, or task assignees.
 func (s *Service) ToggleSubtask(ctx context.Context, festSlug, taskID, subtaskID, userID string) (*Subtask, error) {
-	fest, err := s.authorizeTaskCheckOrManage(ctx, festSlug, taskID, userID)
+	fest, _, err := s.authorizeTaskAccess(ctx, festSlug, taskID, userID, fests.PermFestTasksUpdate, true)
 	if err != nil {
 		return nil, err
 	}
@@ -229,9 +283,9 @@ func (s *Service) ToggleSubtask(ctx context.Context, festSlug, taskID, subtaskID
 }
 
 func (s *Service) DeleteSubtask(ctx context.Context, festSlug, taskID, subtaskID, userID string) error {
-	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestTasksUpdate)
+	fest, _, err := s.authorizeTaskAccess(ctx, festSlug, taskID, userID, fests.PermFestTasksUpdate, false)
 	if err != nil {
-		return mapFestErr(err)
+		return err
 	}
 	return s.repo.DeleteSubtask(ctx, fest.ID, taskID, subtaskID)
 }
@@ -239,7 +293,7 @@ func (s *Service) DeleteSubtask(ctx context.Context, festSlug, taskID, subtaskID
 // --- Comments ---
 
 func (s *Service) ListComments(ctx context.Context, festSlug, taskID, userID string, limit, offset int) ([]Comment, int, int, error) {
-	fest, err := s.authorizeTaskReadOrAssignee(ctx, festSlug, taskID, userID)
+	fest, _, err := s.authorizeTaskAccess(ctx, festSlug, taskID, userID, fests.PermFestTasksRead, true)
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -249,7 +303,7 @@ func (s *Service) ListComments(ctx context.Context, festSlug, taskID, userID str
 }
 
 func (s *Service) AddComment(ctx context.Context, festSlug, taskID, userID string, req CreateCommentRequest) (*Comment, error) {
-	fest, err := s.authorizeTaskReadOrAssignee(ctx, festSlug, taskID, userID)
+	fest, _, err := s.authorizeTaskAccess(ctx, festSlug, taskID, userID, fests.PermFestTasksRead, true)
 	if err != nil {
 		return nil, err
 	}
@@ -265,55 +319,57 @@ func (s *Service) DeleteComment(ctx context.Context, festSlug, taskID, commentID
 	if err != nil {
 		return mapFestErr(err)
 	}
-	if !fests.CanViewFest(fest, access) {
+	if access == nil {
 		return ErrForbidden
 	}
-	canManage := access.HasPermission(fests.PermFestTasksUpdate) || access.HasPermission(fests.PermFestTasksDelete)
+	task, err := s.repo.GetTaskByID(ctx, fest.ID, taskID)
+	if err != nil {
+		return err
+	}
+	canManage := (access.HasPermission(fests.PermFestTasksUpdate) || access.HasPermission(fests.PermFestTasksDelete)) && fests.CanViewFest(fest, access)
+	if !canManage {
+		if isEvOrg, err := s.isEventOrganiserForLink(ctx, fest.ID, task.LinkedType, task.LinkedID, userID); err == nil && isEvOrg {
+			canManage = true
+		}
+	}
+	if !canManage && !fests.CanViewFest(fest, access) {
+		return ErrForbidden
+	}
 	return s.repo.DeleteComment(ctx, fest.ID, taskID, commentID, userID, canManage)
 }
 
 // --- Auth & validation helpers ---
 
-func (s *Service) authorizeTaskCheckOrManage(ctx context.Context, festSlug, taskID, userID string) (*fests.Fest, error) {
+func (s *Service) authorizeTaskAccess(ctx context.Context, festSlug, taskID, userID, festPerm string, allowAssignee bool) (*fests.Fest, *Task, error) {
 	fest, access, err := s.festsSvc.GetFestWithAccess(ctx, festSlug, userID)
 	if err != nil {
-		return nil, mapFestErr(err)
+		return nil, nil, mapFestErr(err)
 	}
-	if !fests.CanViewFest(fest, access) {
-		return nil, ErrForbidden
+	if access == nil {
+		return nil, nil, ErrForbidden
 	}
-	if access.HasPermission(fests.PermFestTasksUpdate) {
-		return fest, nil
-	}
-	assigned, err := s.repo.IsUserAssigned(ctx, fest.ID, taskID, userID)
+	task, err := s.repo.GetTaskByID(ctx, fest.ID, taskID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if !assigned {
-		return nil, ErrForbidden
+	if access.HasPermission(festPerm) && fests.CanViewFest(fest, access) {
+		return fest, task, nil
 	}
-	return fest, nil
-}
-
-func (s *Service) authorizeTaskReadOrAssignee(ctx context.Context, festSlug, taskID, userID string) (*fests.Fest, error) {
-	fest, access, err := s.festsSvc.GetFestWithAccess(ctx, festSlug, userID)
-	if err != nil {
-		return nil, mapFestErr(err)
+	if isEvOrg, err := s.isEventOrganiserForLink(ctx, fest.ID, task.LinkedType, task.LinkedID, userID); err != nil {
+		return nil, nil, err
+	} else if isEvOrg {
+		return fest, task, nil
 	}
-	if !fests.CanViewFest(fest, access) {
-		return nil, ErrForbidden
+	if allowAssignee && fests.CanViewFest(fest, access) {
+		assigned, err := s.repo.IsUserAssigned(ctx, fest.ID, taskID, userID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if assigned {
+			return fest, task, nil
+		}
 	}
-	if access.HasPermission(fests.PermFestTasksRead) {
-		return fest, nil
-	}
-	assigned, err := s.repo.IsUserAssigned(ctx, fest.ID, taskID, userID)
-	if err != nil {
-		return nil, err
-	}
-	if !assigned {
-		return nil, ErrForbidden
-	}
-	return fest, nil
+	return nil, nil, ErrForbidden
 }
 
 func isValidStatus(st string) bool {

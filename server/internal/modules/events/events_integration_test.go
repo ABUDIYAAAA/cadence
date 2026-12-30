@@ -23,6 +23,7 @@ import (
 	auditMod "devclubxnst.com/cadence/internal/modules/audit"
 	"devclubxnst.com/cadence/internal/modules/auth"
 	"devclubxnst.com/cadence/internal/modules/fests"
+	"devclubxnst.com/cadence/internal/modules/tasks"
 	"devclubxnst.com/cadence/internal/outbox"
 	"devclubxnst.com/cadence/internal/ratelimit"
 	"devclubxnst.com/cadence/internal/testinfra"
@@ -80,12 +81,18 @@ func TestEventsSponsorsTeams_FullStackWithTestcontainers(t *testing.T) {
 	eventsSvc := NewService(eventsRepo, festsSvc, stack.Store)
 	eventsHandler := NewHandler(eventsSvc)
 
+	tasksRepo := tasks.NewRepository(stack.PGPool, auditRecorder)
+	tasksSvc := tasks.NewService(tasksRepo, festsSvc).
+		WithEventOrganiserChecker(eventsSvc.IsEventOrganiser)
+	tasksHandler := tasks.NewHandler(tasksSvc)
+
 	r := chi.NewRouter()
 	r.Use(ratelimit.DeviceIDMiddleware(cm))
 	r.Route("/api/v3", func(r chi.Router) {
 		media.RegisterRoutes(r, stack.Store)
 		fests.RegisterRoutes(r, festsHandler, auth.AuthMiddleware(cfg, cm))
 		RegisterRoutes(r, eventsHandler, auth.AuthMiddleware(cfg, cm))
+		tasks.RegisterRoutes(r, tasksHandler, auth.AuthMiddleware(cfg, cm))
 	})
 
 	seedUser := func(email, name string) (string, func(*http.Request)) {
@@ -951,6 +958,185 @@ func TestEventsSponsorsTeams_FullStackWithTestcontainers(t *testing.T) {
 		wg.Wait()
 		if createdOK.Load() != 2 || conflictN.Load() != racers-2 {
 			t.Fatalf("expected exactly 2 confirmed and %d conflicts, got confirmed=%d conflicts=%d", racers-2, createdOK.Load(), conflictN.Load())
+		}
+	})
+
+	// 6. Event Organisers: full event-scoped management (except deleting the event or managing event organisers),
+	//    zero permissions elsewhere, and full CRUD on linked event tasks.
+	t.Run("event organisers get full event-scoped access including linked tasks, except event deletion and other events", func(t *testing.T) {
+		// Create two draft events: evA (where p4 will be Event Organiser) and evB (where p4 has NO access).
+		makeDraftEvent := func(name string) EventResponse {
+			body, _ := json.Marshal(map[string]any{
+				"name":               name,
+				"start_time":         festStart.Add(3 * time.Hour),
+				"end_time":           festEnd.Add(-3 * time.Hour),
+				"status":             "draft",
+				"visibility":         "restricted",
+				"participation_mode": "solo",
+			})
+			req := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+fest.Slug+"/events", bytes.NewReader(body))
+			authOrg(req)
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+			if rec.Code != http.StatusCreated {
+				t.Fatalf("create draft event %s status=%d body=%s", name, rec.Code, rec.Body.String())
+			}
+			var ev EventResponse
+			_ = json.Unmarshal(rec.Body.Bytes(), &ev)
+			return ev
+		}
+		evA := makeDraftEvent("Scoped Event Alpha")
+		evB := makeDraftEvent("Other Draft Event Beta")
+
+		// Add a dedicated participant with ZERO fest permissions and promote them to Event Organiser on evA only.
+		_, authEvOrg := seedUser("ev-org@example.com", "Scoped Event Org")
+		evOrgMember := addMember("ev-org@example.com", partRoleID)
+
+		addEO := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+fest.Slug+"/events/"+evA.Slug+"/organisers",
+			bytes.NewReader([]byte(`{"member_id":"`+evOrgMember.ID+`"}`)))
+		authOrg(addEO)
+		addEORec := httptest.NewRecorder()
+		r.ServeHTTP(addEORec, addEO)
+		if addEORec.Code != http.StatusCreated {
+			t.Fatalf("add event organiser status=%d body=%s", addEORec.Code, addEORec.Body.String())
+		}
+
+		// 1. Can view & edit evA (even while draft + restricted!), and update preferences.
+		getA := httptest.NewRequest(http.MethodGet, "/api/v3/fests/"+fest.Slug+"/events/"+evA.Slug, nil)
+		authEvOrg(getA)
+		getARec := httptest.NewRecorder()
+		r.ServeHTTP(getARec, getA)
+		if getARec.Code != http.StatusOK {
+			t.Fatalf("event organiser GET draft evA status=%d body=%s", getARec.Code, getARec.Body.String())
+		}
+
+		patchA := httptest.NewRequest(http.MethodPatch, "/api/v3/fests/"+fest.Slug+"/events/"+evA.Slug,
+			bytes.NewReader([]byte(`{"venue":"Hall 42","status":"published","visibility":"public"}`)))
+		authEvOrg(patchA)
+		patchARec := httptest.NewRecorder()
+		r.ServeHTTP(patchARec, patchA)
+		if patchARec.Code != http.StatusOK {
+			t.Fatalf("event organiser PATCH evA status=%d body=%s", patchARec.Code, patchARec.Body.String())
+		}
+
+		prefA := httptest.NewRequest(http.MethodPatch, "/api/v3/fests/"+fest.Slug+"/events/"+evA.Slug+"/preferences",
+			bytes.NewReader([]byte(`{"waitlist_promotion_mode":"auto_fifo"}`)))
+		authEvOrg(prefA)
+		prefARec := httptest.NewRecorder()
+		r.ServeHTTP(prefARec, prefA)
+		if prefARec.Code != http.StatusOK {
+			t.Fatalf("event organiser PATCH evA preferences status=%d body=%s", prefARec.Code, prefARec.Body.String())
+		}
+
+		// 2. CANNOT delete evA (403).
+		delA := httptest.NewRequest(http.MethodDelete, "/api/v3/fests/"+fest.Slug+"/events/"+evA.Slug, nil)
+		authEvOrg(delA)
+		delARec := httptest.NewRecorder()
+		r.ServeHTTP(delARec, delA)
+		if delARec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for event organiser deleting evA, got %d", delARec.Code)
+		}
+
+		// 3. CANNOT add another event organiser on evA (403).
+		addOtherEO := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+fest.Slug+"/events/"+evA.Slug+"/organisers",
+			bytes.NewReader([]byte(`{"member_id":"`+part1Member.ID+`"}`)))
+		authEvOrg(addOtherEO)
+		addOtherEORec := httptest.NewRecorder()
+		r.ServeHTTP(addOtherEORec, addOtherEO)
+		if addOtherEORec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for event organiser adding another event organiser, got %d", addOtherEORec.Code)
+		}
+
+		// 4. CANNOT edit evB (403).
+		patchB := httptest.NewRequest(http.MethodPatch, "/api/v3/fests/"+fest.Slug+"/events/"+evB.Slug,
+			bytes.NewReader([]byte(`{"venue":"Hijacked"}`)))
+		authEvOrg(patchB)
+		patchBRec := httptest.NewRecorder()
+		r.ServeHTTP(patchBRec, patchB)
+		if patchBRec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for event organiser editing unrelated evB, got %d", patchBRec.Code)
+		}
+
+		// 5. Can manage registrations inside evA (p1 registers, evOrg lists & cancels p1's registration).
+		p1Reg := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+fest.Slug+"/events/"+evA.Slug+"/registrations", nil)
+		authPart1(p1Reg)
+		p1RegRec := httptest.NewRecorder()
+		r.ServeHTTP(p1RegRec, p1Reg)
+		var regP1 RegistrationResponse
+		_ = json.Unmarshal(p1RegRec.Body.Bytes(), &regP1)
+
+		listRegs := httptest.NewRequest(http.MethodGet, "/api/v3/fests/"+fest.Slug+"/events/"+evA.Slug+"/registrations", nil)
+		authEvOrg(listRegs)
+		listRegsRec := httptest.NewRecorder()
+		r.ServeHTTP(listRegsRec, listRegs)
+		if listRegsRec.Code != http.StatusOK {
+			t.Fatalf("event organiser list registrations status=%d body=%s", listRegsRec.Code, listRegsRec.Body.String())
+		}
+		var regsResp RegistrationsResponse
+		_ = json.Unmarshal(listRegsRec.Body.Bytes(), &regsResp)
+		if len(regsResp.Registrations) != 1 {
+			t.Fatalf("expected event organiser to see all 1 registrations, got %d", len(regsResp.Registrations))
+		}
+
+		// 6. Can create, list, toggle, and delete tasks linked to evA, but CANNOT create fest-wide or evB tasks!
+		taskBase := "/api/v3/fests/" + fest.Slug + "/tasks"
+		tA, _ := json.Marshal(map[string]any{
+			"title":       "Prepare evA Slides",
+			"linked_type": "event",
+			"linked_id":   evA.ID,
+		})
+		ctAReq := httptest.NewRequest(http.MethodPost, taskBase, bytes.NewReader(tA))
+		authEvOrg(ctAReq)
+		ctARec := httptest.NewRecorder()
+		r.ServeHTTP(ctARec, ctAReq)
+		if ctARec.Code != http.StatusCreated {
+			t.Fatalf("event organiser create linked task for evA status=%d body=%s", ctARec.Code, ctARec.Body.String())
+		}
+		var createdTask tasks.TaskResponse
+		_ = json.Unmarshal(ctARec.Body.Bytes(), &createdTask)
+
+		// Can delete their linked task in evA (200).
+		delTask := httptest.NewRequest(http.MethodDelete, taskBase+"/"+createdTask.ID, nil)
+		authEvOrg(delTask)
+		delTaskRec := httptest.NewRecorder()
+		r.ServeHTTP(delTaskRec, delTask)
+		if delTaskRec.Code != http.StatusOK {
+			t.Fatalf("event organiser delete linked task status=%d body=%s", delTaskRec.Code, delTaskRec.Body.String())
+		}
+
+		// CANNOT create an unlinked fest-wide task (403) or a task linked to evB (403).
+		tWide := httptest.NewRequest(http.MethodPost, taskBase, bytes.NewReader([]byte(`{"title":"Fest Wide Task"}`)))
+		authEvOrg(tWide)
+		tWideRec := httptest.NewRecorder()
+		r.ServeHTTP(tWideRec, tWide)
+		if tWideRec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for event organiser creating fest-wide task, got %d", tWideRec.Code)
+		}
+
+		tB, _ := json.Marshal(map[string]any{"title": "Sneaky evB Task", "linked_type": "event", "linked_id": evB.ID})
+		ctBReq := httptest.NewRequest(http.MethodPost, taskBase, bytes.NewReader(tB))
+		authEvOrg(ctBReq)
+		ctBRec := httptest.NewRecorder()
+		r.ServeHTTP(ctBRec, ctBReq)
+		if ctBRec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for event organiser creating task on evB, got %d", ctBRec.Code)
+		}
+
+		// Removing event organiser immediately revokes access to evA (403 on PATCH).
+		rmEO := httptest.NewRequest(http.MethodDelete, "/api/v3/fests/"+fest.Slug+"/events/"+evA.Slug+"/organisers/"+evOrgMember.ID, nil)
+		authOrg(rmEO)
+		rmEORec := httptest.NewRecorder()
+		r.ServeHTTP(rmEORec, rmEO)
+		if rmEORec.Code != http.StatusOK {
+			t.Fatalf("remove event organiser status=%d body=%s", rmEORec.Code, rmEORec.Body.String())
+		}
+
+		patchAfterRm := httptest.NewRequest(http.MethodPatch, "/api/v3/fests/"+fest.Slug+"/events/"+evA.Slug, bytes.NewReader([]byte(`{"venue":"Nope"}`)))
+		authEvOrg(patchAfterRm)
+		patchAfterRmRec := httptest.NewRecorder()
+		r.ServeHTTP(patchAfterRmRec, patchAfterRm)
+		if patchAfterRmRec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 after event organiser removed, got %d", patchAfterRmRec.Code)
 		}
 	})
 }

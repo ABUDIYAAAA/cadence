@@ -22,6 +22,12 @@ func RegisterRoutes(r chi.Router, h *Handler, authMiddleware func(http.Handler) 
 			r.Get("/preferences", h.HandleGetEventPreferences)
 			r.Patch("/preferences", h.HandleUpdateEventPreferences)
 
+			r.Route("/organisers", func(r chi.Router) {
+				r.Get("/", h.HandleListEventOrganisers)
+				r.Post("/", h.HandleAddEventOrganiser)
+				r.Delete("/{memberId}", h.HandleRemoveEventOrganiser)
+			})
+
 			r.Route("/registrations", func(r chi.Router) {
 				r.Get("/", h.HandleListRegistrations)
 				r.Get("/mine", h.HandleMyRegistrations)

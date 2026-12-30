@@ -262,22 +262,34 @@ func (r *Repository) ListEvents(ctx context.Context, festID, statusFilter string
 			FROM events e
 			LEFT JOIN event_preferences ep ON ep.event_id = e.id
 			WHERE e.fest_id = $1
-			  AND e.status = 'published'
 			  AND (
-			      e.visibility = 'public'
-			      OR EXISTS (
-			          SELECT 1 FROM event_allowed_users au
-			          WHERE au.event_id = e.id
-			            AND (au.user_id = $2::uuid OR LOWER(au.email) = LOWER($3))
-			      )
-			      OR EXISTS (
+			      EXISTS (
 			          SELECT 1
-			          FROM fest_members fm
-			          JOIN fest_member_groups mg ON mg.member_id = fm.id
-			          JOIN event_allowed_roles ar ON ar.group_id = mg.group_id
-			          WHERE ar.event_id = e.id
+			          FROM event_organisers eo
+			          JOIN fest_members fm ON fm.id = eo.member_id
+			          WHERE eo.event_id = e.id
 			            AND fm.fest_id = $1
 			            AND fm.user_id = $2::uuid
+			      )
+			      OR (
+			          e.status = 'published'
+			          AND (
+			              e.visibility = 'public'
+			              OR EXISTS (
+			                  SELECT 1 FROM event_allowed_users au
+			                  WHERE au.event_id = e.id
+			                    AND (au.user_id = $2::uuid OR LOWER(au.email) = LOWER($3))
+			              )
+			              OR EXISTS (
+			                  SELECT 1
+			                  FROM fest_members fm
+			                  JOIN fest_member_groups mg ON mg.member_id = fm.id
+			                  JOIN event_allowed_roles ar ON ar.group_id = mg.group_id
+			                  WHERE ar.event_id = e.id
+			                    AND fm.fest_id = $1
+			                    AND fm.user_id = $2::uuid
+			              )
+			          )
 			      )
 			  )
 			ORDER BY e.start_time ASC, e.created_at ASC

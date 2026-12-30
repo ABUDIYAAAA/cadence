@@ -206,11 +206,7 @@ func (s *Service) GetEvent(ctx context.Context, festSlug, eventSlug, userID, use
 }
 
 func (s *Service) UpdateEvent(ctx context.Context, festSlug, eventSlug, userID string, req UpdateEventRequest) (*Event, error) {
-	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestEventsUpdate)
-	if err != nil {
-		return nil, mapFestErr(err)
-	}
-	existing, err := s.repo.GetEventBySlug(ctx, fest.ID, fests.NormalizeSlug(eventSlug), true)
+	fest, existing, err := s.authorizeEventManager(ctx, festSlug, eventSlug, userID, fests.PermFestEventsUpdate)
 	if err != nil {
 		return nil, err
 	}
@@ -341,11 +337,7 @@ func (s *Service) QueueBannerUpload(ctx context.Context, festSlug, eventSlug, us
 	if s.store == nil {
 		return nil, ErrMediaNotConfigured
 	}
-	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestEventsUpdate)
-	if err != nil {
-		return nil, mapFestErr(err)
-	}
-	ev, err := s.repo.GetEventBySlug(ctx, fest.ID, fests.NormalizeSlug(eventSlug), false)
+	fest, ev, err := s.authorizeEventManager(ctx, festSlug, eventSlug, userID, fests.PermFestEventsUpdate)
 	if err != nil {
 		return nil, err
 	}
@@ -385,17 +377,32 @@ func (s *Service) resolveEventForViewer(ctx context.Context, festSlug, eventSlug
 	if err != nil {
 		return nil, nil, nil, mapFestErr(err)
 	}
-	canReadAll := access != nil && access.HasPermission(fests.PermFestEventsRead)
-	if !canReadAll && !fests.CanViewFest(fest, access) {
+	if access == nil {
 		return nil, nil, nil, ErrForbidden
 	}
 
+	canReadAll := access.HasPermission(fests.PermFestEventsRead) && fests.CanViewFest(fest, access)
 	ev, err := s.repo.GetEventBySlug(ctx, fest.ID, fests.NormalizeSlug(eventSlug), canReadAll)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	if canReadAll {
 		return fest, access, ev, nil
+	}
+
+	// Event organisers always have full visibility into their own event (including draft/archived/restricted & allowlist).
+	if isEvOrg, err := s.repo.IsEventOrganiser(ctx, fest.ID, ev.ID, userID); err != nil {
+		return nil, nil, nil, err
+	} else if isEvOrg {
+		fullEv, err := s.repo.GetEventBySlug(ctx, fest.ID, ev.Slug, true)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		return fest, access, fullEv, nil
+	}
+
+	if !fests.CanViewFest(fest, access) {
+		return nil, nil, nil, ErrForbidden
 	}
 	if ev.Status != StatusPublished {
 		return nil, nil, nil, ErrEventNotFound

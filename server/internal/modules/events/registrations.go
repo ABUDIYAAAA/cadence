@@ -886,11 +886,7 @@ func loadRegistrationTx(ctx context.Context, tx pgx.Tx, regID string) (*Registra
 // --- Service ---
 
 func (s *Service) GetEventPreferences(ctx context.Context, festSlug, eventSlug, userID string) (*EventPreferences, error) {
-	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestEventsRead)
-	if err != nil {
-		return nil, mapFestErr(err)
-	}
-	ev, err := s.repo.GetEventBySlug(ctx, fest.ID, fests.NormalizeSlug(eventSlug), false)
+	_, ev, err := s.authorizeEventManager(ctx, festSlug, eventSlug, userID, fests.PermFestEventsRead)
 	if err != nil {
 		return nil, err
 	}
@@ -899,11 +895,7 @@ func (s *Service) GetEventPreferences(ctx context.Context, festSlug, eventSlug, 
 }
 
 func (s *Service) UpdateEventPreferences(ctx context.Context, festSlug, eventSlug, userID string, req EventPreferencesRequest) (*EventPreferences, error) {
-	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestEventsUpdate)
-	if err != nil {
-		return nil, mapFestErr(err)
-	}
-	ev, err := s.repo.GetEventBySlug(ctx, fest.ID, fests.NormalizeSlug(eventSlug), false)
+	fest, ev, err := s.authorizeEventManager(ctx, festSlug, eventSlug, userID, fests.PermFestEventsUpdate)
 	if err != nil {
 		return nil, err
 	}
@@ -946,12 +938,17 @@ func (s *Service) RegisterTeam(ctx context.Context, festSlug, eventSlug, teamID,
 }
 
 func (s *Service) ListRegistrations(ctx context.Context, festSlug, eventSlug, userID, userEmail, statusFilter string, mineOnly bool, limit, offset int) ([]Registration, int, int, error) {
-	_, access, ev, err := s.resolveEventForViewer(ctx, festSlug, eventSlug, userID, userEmail)
+	fest, access, ev, err := s.resolveEventForViewer(ctx, festSlug, eventSlug, userID, userEmail)
 	if err != nil {
 		return nil, 0, 0, err
 	}
 	limit, offset = clampPage(limit, offset)
 	canReadAll := access != nil && access.HasPermission(fests.PermFestRegistrationsRead)
+	if !canReadAll {
+		if isEvOrg, err := s.repo.IsEventOrganiser(ctx, fest.ID, ev.ID, userID); err == nil && isEvOrg {
+			canReadAll = true
+		}
+	}
 	if mineOnly || !canReadAll {
 		items, err := s.repo.ListRegistrations(ctx, ev.ID, "", userID, limit, offset)
 		return items, limit, offset, err
@@ -966,15 +963,16 @@ func (s *Service) CancelRegistration(ctx context.Context, festSlug, eventSlug, r
 		return nil, nil, false, err
 	}
 	isOrganiser := access != nil && access.HasPermission(fests.PermFestRegistrationsManage)
+	if !isOrganiser {
+		if isEvOrg, err := s.repo.IsEventOrganiser(ctx, fest.ID, ev.ID, callerID); err == nil && isEvOrg {
+			isOrganiser = true
+		}
+	}
 	return s.repo.CancelRegistration(ctx, fest, ev, regID, callerID, isOrganiser)
 }
 
 func (s *Service) PromoteRegistration(ctx context.Context, festSlug, eventSlug, regID, organiserID string) (*Registration, error) {
-	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, organiserID, fests.PermFestRegistrationsManage)
-	if err != nil {
-		return nil, mapFestErr(err)
-	}
-	ev, err := s.repo.GetEventBySlug(ctx, fest.ID, fests.NormalizeSlug(eventSlug), false)
+	fest, ev, err := s.authorizeEventManager(ctx, festSlug, eventSlug, organiserID, fests.PermFestRegistrationsManage)
 	if err != nil {
 		return nil, err
 	}
@@ -982,11 +980,7 @@ func (s *Service) PromoteRegistration(ctx context.Context, festSlug, eventSlug, 
 }
 
 func (s *Service) ReviewRegistration(ctx context.Context, festSlug, eventSlug, regID, reviewerID string, req ReviewRegistrationRequest) (*Registration, error) {
-	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, reviewerID, fests.PermFestRegistrationsManage)
-	if err != nil {
-		return nil, mapFestErr(err)
-	}
-	ev, err := s.repo.GetEventBySlug(ctx, fest.ID, fests.NormalizeSlug(eventSlug), false)
+	fest, ev, err := s.authorizeEventManager(ctx, festSlug, eventSlug, reviewerID, fests.PermFestRegistrationsManage)
 	if err != nil {
 		return nil, err
 	}

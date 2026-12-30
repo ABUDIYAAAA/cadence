@@ -178,7 +178,8 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		errors.Is(err, ErrTeamNotFound),
 		errors.Is(err, ErrInvalidJoinCode),
 		errors.Is(err, ErrNotTeamMember),
-		errors.Is(err, ErrRegistrationNotFound):
+		errors.Is(err, ErrRegistrationNotFound),
+		errors.Is(err, ErrEventOrganiserNotFound):
 		utils.ErrorJSON(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, ErrForbidden),
 		errors.Is(err, fests.ErrForbidden),
@@ -230,7 +231,8 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		errors.Is(err, ErrInvalidWaitlistMode),
 		errors.Is(err, ErrRegistrationClosed),
 		errors.Is(err, ErrSoloEventOnly),
-		errors.Is(err, ErrTeamEventOnly):
+		errors.Is(err, ErrTeamEventOnly),
+		errors.Is(err, ErrInvalidEventOrganiser):
 		utils.ErrorJSON(w, http.StatusBadRequest, err.Error())
 	default:
 		utils.ErrorJSON(w, http.StatusInternalServerError, "internal server error")

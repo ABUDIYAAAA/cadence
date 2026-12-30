@@ -197,7 +197,8 @@ func NewApplication(ctx context.Context) (*Application, error) {
 
 	// Fest-wide Tasks module (plugs into events, sponsors, or any future entity via polymorphic links)
 	tasksRepo := tasks.NewRepository(dbPool, auditRecorder)
-	tasksService := tasks.NewService(tasksRepo, festsService)
+	tasksService := tasks.NewService(tasksRepo, festsService).
+		WithEventOrganiserChecker(eventsService.IsEventOrganiser)
 	tasksHandler := tasks.NewHandler(tasksService)
 
 	// v3 Auth module (Kael for identity, Cadence-owned JWT + refresh tokens, minimal users: id, email, name)

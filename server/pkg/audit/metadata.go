@@ -137,7 +137,7 @@ type FestSponsorMetadata struct {
 func (FestSponsorMetadata) auditMetadata()       {}
 func (FestSponsorMetadata) MetadataKind() string { return "fest_sponsor" }
 
-// FestEventMetadata captures structured details for event CRUD and banner uploads.
+// FestEventMetadata captures structured details for event CRUD, banner uploads, and event organiser changes.
 type FestEventMetadata struct {
 	FestID    string `json:"fest_id"`
 	Slug      string `json:"slug"`
@@ -146,6 +146,8 @@ type FestEventMetadata struct {
 	Name      string `json:"name,omitempty"`
 	Status    string `json:"status,omitempty"`
 	JobID     string `json:"job_id,omitempty"`
+	MemberID  string `json:"member_id,omitempty"`
+	Email     string `json:"email,omitempty"`
 }
 
 func (FestEventMetadata) auditMetadata()       {}
@@ -326,7 +328,8 @@ func DecodeMetadata(event Event) (Metadata, error) {
 			return nil, fmt.Errorf("decode FestSponsorMetadata: %w", err)
 		}
 		return m, nil
-	case ActionFestEventCreated, ActionFestEventUpdated, ActionFestEventDeleted, ActionFestEventBannerQueued:
+	case ActionFestEventCreated, ActionFestEventUpdated, ActionFestEventDeleted,
+		ActionFestEventBannerQueued, ActionFestEventOrganiserAdded, ActionFestEventOrganiserRemoved:
 		var m FestEventMetadata
 		if err := json.Unmarshal(event.Metadata, &m); err != nil {
 			return nil, fmt.Errorf("decode FestEventMetadata: %w", err)

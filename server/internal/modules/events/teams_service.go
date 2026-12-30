@@ -62,12 +62,17 @@ func (s *Service) JoinTeam(ctx context.Context, festSlug, eventSlug, userID, use
 }
 
 func (s *Service) ListTeams(ctx context.Context, festSlug, eventSlug, userID, userEmail string, mineOnly bool, limit, offset int) ([]Team, int, int, error) {
-	_, access, ev, err := s.resolveEventForViewer(ctx, festSlug, eventSlug, userID, userEmail)
+	fest, access, ev, err := s.resolveEventForViewer(ctx, festSlug, eventSlug, userID, userEmail)
 	if err != nil {
 		return nil, 0, 0, err
 	}
 	limit, offset = clampPage(limit, offset)
 	canReadAll := access != nil && access.HasPermission(fests.PermFestTeamsRead)
+	if !canReadAll {
+		if isEvOrg, err := s.repo.IsEventOrganiser(ctx, fest.ID, ev.ID, userID); err == nil && isEvOrg {
+			canReadAll = true
+		}
+	}
 	if mineOnly || !canReadAll {
 		items, err := s.repo.ListTeams(ctx, ev.ID, userID, limit, offset)
 		return items, limit, offset, err
@@ -77,7 +82,7 @@ func (s *Service) ListTeams(ctx context.Context, festSlug, eventSlug, userID, us
 }
 
 func (s *Service) GetTeam(ctx context.Context, festSlug, eventSlug, teamID, userID, userEmail string) (*Team, error) {
-	_, access, ev, err := s.resolveEventForViewer(ctx, festSlug, eventSlug, userID, userEmail)
+	fest, access, ev, err := s.resolveEventForViewer(ctx, festSlug, eventSlug, userID, userEmail)
 	if err != nil {
 		return nil, err
 	}
@@ -86,6 +91,9 @@ func (s *Service) GetTeam(ctx context.Context, festSlug, eventSlug, teamID, user
 		return nil, err
 	}
 	if access != nil && access.HasPermission(fests.PermFestTeamsRead) {
+		return team, nil
+	}
+	if isEvOrg, err := s.repo.IsEventOrganiser(ctx, fest.ID, ev.ID, userID); err == nil && isEvOrg {
 		return team, nil
 	}
 	for _, m := range team.Members {
@@ -110,6 +118,11 @@ func (s *Service) KickTeamMember(ctx context.Context, festSlug, eventSlug, teamI
 		return err
 	}
 	isOrganiser := access != nil && access.HasPermission(fests.PermFestTeamsManage)
+	if !isOrganiser {
+		if isEvOrg, err := s.repo.IsEventOrganiser(ctx, fest.ID, ev.ID, callerID); err == nil && isEvOrg {
+			isOrganiser = true
+		}
+	}
 	return s.repo.KickTeamMember(ctx, fest, ev, teamID, callerID, isOrganiser, targetUserID)
 }
 
@@ -119,6 +132,11 @@ func (s *Service) TransferTeamLeadership(ctx context.Context, festSlug, eventSlu
 		return nil, err
 	}
 	isOrganiser := access != nil && access.HasPermission(fests.PermFestTeamsManage)
+	if !isOrganiser {
+		if isEvOrg, err := s.repo.IsEventOrganiser(ctx, fest.ID, ev.ID, callerID); err == nil && isEvOrg {
+			isOrganiser = true
+		}
+	}
 	return s.repo.TransferTeamLeadership(ctx, fest, ev, teamID, callerID, isOrganiser, newLeaderID)
 }
 
@@ -128,5 +146,10 @@ func (s *Service) DisbandTeam(ctx context.Context, festSlug, eventSlug, teamID, 
 		return err
 	}
 	isOrganiser := access != nil && access.HasPermission(fests.PermFestTeamsManage)
+	if !isOrganiser {
+		if isEvOrg, err := s.repo.IsEventOrganiser(ctx, fest.ID, ev.ID, callerID); err == nil && isEvOrg {
+			isOrganiser = true
+		}
+	}
 	return s.repo.DisbandTeam(ctx, fest, ev, teamID, callerID, isOrganiser)
 }

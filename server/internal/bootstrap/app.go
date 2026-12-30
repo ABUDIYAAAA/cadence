@@ -123,12 +123,21 @@ func NewApplication(ctx context.Context) (*Application, error) {
 
 		mailQueue, err = mailer.NewQueue(cfg.RabbitMQURL, mailClient)
 		if err != nil {
+			degradedStart = true
 			appLogger.Warn("RabbitMQ mail queue connection failed; mail queue disabled", slog.Any("error", err))
 		} else {
 			mailQueue.StartConsumers(ctx, cfg.MailWorkers)
 		}
 	} else {
 		appLogger.Info("mailer disabled: MAIL_ENABLED=false")
+		if cfg.RabbitMQURL != "" {
+			rabbitPingCtx, rabbitPingCancel := context.WithTimeout(ctx, 2*time.Second)
+			if rabbitErr := pingRabbitMQ(rabbitPingCtx, cfg.RabbitMQURL); rabbitErr != nil {
+				degradedStart = true
+				appLogger.Warn("RabbitMQ unreachable at startup; running in degraded mode until RabbitMQ is available", slog.Any("error", rabbitErr))
+			}
+			rabbitPingCancel()
+		}
 	}
 
 	cookieManager := utils.NewCookieManager(

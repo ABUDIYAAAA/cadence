@@ -154,6 +154,9 @@ func TestNewApplication_StartsDegradedWhenDBUnreachable(t *testing.T) {
 	if healthResp["postgres"] != "down" {
 		t.Errorf("expected health postgres 'down', got %q", healthResp["postgres"])
 	}
+	if healthResp["rabbitmq"] != "down" {
+		t.Errorf("expected health rabbitmq 'down' even when MAIL_ENABLED=false, got %q", healthResp["rabbitmq"])
+	}
 
 	// Other API endpoints should return 500 until DB comes up
 	apiReq := httptest.NewRequest(http.MethodGet, "/api/v3/fests/check-slug?slug=test", nil)

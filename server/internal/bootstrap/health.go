@@ -3,11 +3,14 @@ package bootstrap
 import (
 	"context"
 	"log/slog"
+	"net"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/redis/go-redis/v9"
 
 	"devclubxnst.com/cadence/internal/config"
@@ -138,17 +141,23 @@ func healthHandlerWithState(
 			redisStatus = "down"
 		}
 
-		rabbitStatus := "disabled"
-		if cfg.MailEnabled {
-			if mailQueue != nil && mailQueue.IsHealthy() {
+		rabbitStatus := "down"
+		if mailQueue != nil {
+			if mailQueue.IsHealthy() {
 				rabbitStatus = "up"
-			} else {
-				rabbitStatus = "down"
 			}
+		} else if cfg != nil && strings.TrimSpace(cfg.RabbitMQURL) != "" {
+			pingCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+			if err := pingRabbitMQ(pingCtx, cfg.RabbitMQURL); err == nil {
+				rabbitStatus = "up"
+			}
+			cancel()
+		} else if cfg == nil || !cfg.MailEnabled {
+			rabbitStatus = "disabled"
 		}
 
 		overallStatus := "ok"
-		if pgStatus != "up" || redisStatus != "up" || (cfg.MailEnabled && rabbitStatus != "up") {
+		if pgStatus != "up" || redisStatus != "up" || (rabbitStatus != "up" && rabbitStatus != "disabled") {
 			overallStatus = "degraded"
 		}
 
@@ -160,4 +169,18 @@ func healthHandlerWithState(
 			"rabbitmq": rabbitStatus,
 		})
 	}
+}
+
+func pingRabbitMQ(ctx context.Context, rabbitURL string) error {
+	dialer := &net.Dialer{Timeout: 2 * time.Second}
+	conn, err := amqp.DialConfig(rabbitURL, amqp.Config{
+		Dial: func(network, addr string) (net.Conn, error) {
+			return dialer.DialContext(ctx, network, addr)
+		},
+	})
+	if err != nil {
+		return err
+	}
+	_ = conn.Close()
+	return nil
 }

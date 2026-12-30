@@ -15,14 +15,22 @@ const (
 	DefaultBatchSize     = 100
 	DefaultRetention     = 7 * 24 * time.Hour
 	DefaultPruneInterval = 1 * time.Hour
+	DefaultLeaseDuration = 30 * time.Second
+	DefaultMaxAttempts   = 10
+	DefaultBaseBackoff   = 1 * time.Second
+	DefaultMaxBackoff    = 5 * time.Minute
 )
 
-// RelayConfig controls polling, batching, and retention pruning for the outbox relay.
+// RelayConfig controls polling, batching, claim leases, retry backoff, and retention pruning.
 type RelayConfig struct {
 	PollInterval  time.Duration
 	BatchSize     int
 	Retention     time.Duration
 	PruneInterval time.Duration
+	LeaseDuration time.Duration
+	MaxAttempts   int
+	BaseBackoff   time.Duration
+	MaxBackoff    time.Duration
 	Logger        *slog.Logger
 }
 
@@ -39,14 +47,30 @@ func (c RelayConfig) withDefaults() RelayConfig {
 	if c.PruneInterval <= 0 {
 		c.PruneInterval = DefaultPruneInterval
 	}
+	if c.LeaseDuration <= 0 {
+		c.LeaseDuration = DefaultLeaseDuration
+	}
+	if c.MaxAttempts <= 0 {
+		c.MaxAttempts = DefaultMaxAttempts
+	}
+	if c.BaseBackoff <= 0 {
+		c.BaseBackoff = DefaultBaseBackoff
+	}
+	if c.MaxBackoff <= 0 {
+		c.MaxBackoff = DefaultMaxBackoff
+	}
+	if c.MaxBackoff < c.BaseBackoff {
+		c.MaxBackoff = c.BaseBackoff
+	}
 	if c.Logger == nil {
 		c.Logger = slog.Default().With(slog.String("component", "outbox_relay"))
 	}
 	return c
 }
 
-// Relay polls pending outbox_events using SELECT ... FOR UPDATE SKIP LOCKED, publishes
-// them to RabbitMQ with publisher confirms, marks them published, and prunes old rows.
+// Relay claims due outbox_events using a short lease (FOR UPDATE SKIP LOCKED), publishes
+// them to RabbitMQ outside any Postgres transaction, and applies exponential backoff +
+// terminal dead-lettering (failed_at) so poison rows never head-of-line block healthy events.
 type Relay struct {
 	db      *pgxpool.Pool
 	brokers map[string]amqpqueue.Broker
@@ -81,10 +105,11 @@ func (r *Relay) Run(ctx context.Context) error {
 	r.cfg.Logger.Info("outbox relay started",
 		slog.Duration("poll_interval", r.cfg.PollInterval),
 		slog.Int("batch_size", r.cfg.BatchSize),
+		slog.Duration("lease_duration", r.cfg.LeaseDuration),
+		slog.Int("max_attempts", r.cfg.MaxAttempts),
 		slog.Duration("retention", r.cfg.Retention),
 	)
 
-	// Drain any backlog immediately on startup.
 	if _, err := r.ProcessBatch(ctx); err != nil && ctx.Err() == nil {
 		r.cfg.Logger.Warn("initial outbox relay batch failed", slog.Any("error", err))
 	}
@@ -109,47 +134,20 @@ func (r *Relay) Run(ctx context.Context) error {
 	}
 }
 
-type pendingRow struct {
+type claimedRow struct {
 	id        string
 	queueName string
 	eventType string
 	payload   []byte
+	attempts  int
 }
 
-// ProcessBatch claims up to BatchSize pending events using SKIP LOCKED, publishes each
-// to its target broker, and records either published_at or an incremented retry attempt.
+// ProcessBatch claims up to BatchSize due events with a lease in a fast single-statement CTE,
+// publishes each outside any DB transaction, and updates each row's published_at or backoff/failed_at.
 func (r *Relay) ProcessBatch(ctx context.Context) (int, error) {
-	tx, err := r.db.Begin(ctx)
+	batch, err := r.claimBatch(ctx)
 	if err != nil {
-		return 0, fmt.Errorf("begin outbox relay tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	const selectQ = `
-		SELECT id, queue_name, event_type, payload
-		FROM outbox_events
-		WHERE published_at IS NULL
-		ORDER BY created_at ASC
-		LIMIT $1
-		FOR UPDATE SKIP LOCKED
-	`
-	rows, err := tx.Query(ctx, selectQ, r.cfg.BatchSize)
-	if err != nil {
-		return 0, fmt.Errorf("select pending outbox events: %w", err)
-	}
-
-	batch := make([]pendingRow, 0)
-	for rows.Next() {
-		var row pendingRow
-		if err := rows.Scan(&row.id, &row.queueName, &row.eventType, &row.payload); err != nil {
-			rows.Close()
-			return 0, fmt.Errorf("scan outbox event: %w", err)
-		}
-		batch = append(batch, row)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return 0, fmt.Errorf("iterate outbox events: %w", err)
+		return 0, err
 	}
 	if len(batch) == 0 {
 		return 0, nil
@@ -169,37 +167,134 @@ func (r *Relay) ProcessBatch(ctx context.Context) (int, error) {
 		}
 
 		if pubErr != nil {
-			const failQ = `
-				UPDATE outbox_events
-				SET attempts = attempts + 1, last_error = $2
-				WHERE id = $1
-			`
-			if _, err := tx.Exec(ctx, failQ, row.id, pubErr.Error()); err != nil {
-				return published, fmt.Errorf("mark outbox failure: %w", err)
+			if err := r.recordFailure(ctx, row, pubErr); err != nil {
+				return published, err
 			}
-			r.cfg.Logger.Warn("outbox publish failed",
-				slog.String("event_id", row.id),
-				slog.String("queue", row.queueName),
-				slog.Any("error", pubErr),
-			)
 			continue
 		}
 
-		const markQ = `
-			UPDATE outbox_events
-			SET published_at = CURRENT_TIMESTAMP, last_error = NULL
-			WHERE id = $1
-		`
-		if _, err := tx.Exec(ctx, markQ, row.id); err != nil {
-			return published, fmt.Errorf("mark outbox published: %w", err)
+		if err := r.markPublished(ctx, row.id); err != nil {
+			return published, err
 		}
 		published++
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return 0, fmt.Errorf("commit outbox relay tx: %w", err)
-	}
 	return published, nil
+}
+
+func (r *Relay) claimBatch(ctx context.Context) ([]claimedRow, error) {
+	const claimQ = `
+		WITH claimed AS (
+			SELECT id
+			FROM outbox_events
+			WHERE published_at IS NULL
+			  AND failed_at IS NULL
+			  AND next_attempt_at <= CURRENT_TIMESTAMP
+			  AND (locked_until IS NULL OR locked_until < CURRENT_TIMESTAMP)
+			ORDER BY next_attempt_at ASC, created_at ASC
+			LIMIT $1
+			FOR UPDATE SKIP LOCKED
+		)
+		UPDATE outbox_events o
+		SET locked_until = CURRENT_TIMESTAMP + ($2 * INTERVAL '1 millisecond')
+		FROM claimed
+		WHERE o.id = claimed.id
+		RETURNING o.id, o.queue_name, o.event_type, o.payload, o.attempts
+	`
+	rows, err := r.db.Query(ctx, claimQ, r.cfg.BatchSize, r.cfg.LeaseDuration.Milliseconds())
+	if err != nil {
+		return nil, fmt.Errorf("claim outbox events: %w", err)
+	}
+	defer rows.Close()
+
+	batch := make([]claimedRow, 0)
+	for rows.Next() {
+		var row claimedRow
+		if err := rows.Scan(&row.id, &row.queueName, &row.eventType, &row.payload, &row.attempts); err != nil {
+			return nil, fmt.Errorf("scan claimed outbox event: %w", err)
+		}
+		batch = append(batch, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate claimed outbox events: %w", err)
+	}
+	return batch, nil
+}
+
+func (r *Relay) markPublished(ctx context.Context, id string) error {
+	const q = `
+		UPDATE outbox_events
+		SET published_at = CURRENT_TIMESTAMP,
+		    locked_until = NULL,
+		    last_error = NULL
+		WHERE id = $1
+	`
+	if _, err := r.db.Exec(ctx, q, id); err != nil {
+		return fmt.Errorf("mark outbox published: %w", err)
+	}
+	return nil
+}
+
+func (r *Relay) recordFailure(ctx context.Context, row claimedRow, pubErr error) error {
+	nextAttempts := row.attempts + 1
+	if nextAttempts >= r.cfg.MaxAttempts {
+		const deadLetterQ = `
+			UPDATE outbox_events
+			SET attempts = $2,
+			    last_error = $3,
+			    locked_until = NULL,
+			    failed_at = CURRENT_TIMESTAMP
+			WHERE id = $1
+		`
+		if _, err := r.db.Exec(ctx, deadLetterQ, row.id, nextAttempts, pubErr.Error()); err != nil {
+			return fmt.Errorf("dead-letter outbox event: %w", err)
+		}
+		r.cfg.Logger.Error("outbox event permanently failed after max attempts",
+			slog.String("event_id", row.id),
+			slog.String("queue", row.queueName),
+			slog.Int("attempts", nextAttempts),
+			slog.Any("error", pubErr),
+		)
+		return nil
+	}
+
+	nextAt := time.Now().UTC().Add(r.backoffFor(nextAttempts))
+	const retryQ = `
+		UPDATE outbox_events
+		SET attempts = $2,
+		    last_error = $3,
+		    locked_until = NULL,
+		    next_attempt_at = $4
+		WHERE id = $1
+	`
+	if _, err := r.db.Exec(ctx, retryQ, row.id, nextAttempts, pubErr.Error(), nextAt); err != nil {
+		return fmt.Errorf("schedule outbox retry: %w", err)
+	}
+	r.cfg.Logger.Warn("outbox publish failed; scheduled retry",
+		slog.String("event_id", row.id),
+		slog.String("queue", row.queueName),
+		slog.Int("attempts", nextAttempts),
+		slog.Time("next_attempt_at", nextAt),
+		slog.Any("error", pubErr),
+	)
+	return nil
+}
+
+func (r *Relay) backoffFor(attempt int) time.Duration {
+	if attempt <= 1 {
+		return r.cfg.BaseBackoff
+	}
+	delay := r.cfg.BaseBackoff
+	for i := 1; i < attempt; i++ {
+		if delay >= r.cfg.MaxBackoff/2 {
+			return r.cfg.MaxBackoff
+		}
+		delay *= 2
+	}
+	if delay > r.cfg.MaxBackoff {
+		return r.cfg.MaxBackoff
+	}
+	return delay
 }
 
 // PrunePublished deletes outbox rows published earlier than now - retention.

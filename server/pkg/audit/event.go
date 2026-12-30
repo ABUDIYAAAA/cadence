@@ -106,6 +106,28 @@ func WithRequestMeta(ctx context.Context, meta RequestMeta) context.Context {
 	return context.WithValue(ctx, requestMetaKey{}, meta)
 }
 
+// EnrichDeviceID adds or updates DeviceID on the RequestMeta stored in ctx.
+func EnrichDeviceID(ctx context.Context, deviceID string) context.Context {
+	if deviceID == "" || deviceID == "anonymous" {
+		return ctx
+	}
+	meta, _ := RequestMetaFromContext(ctx)
+	meta.DeviceID = truncate(strings.TrimSpace(deviceID), MaxDeviceIDLen)
+	return WithRequestMeta(ctx, meta)
+}
+
+// EnrichActor adds or updates ActorID and ActorEmail on the RequestMeta stored in ctx.
+func EnrichActor(ctx context.Context, actorID, actorEmail string) context.Context {
+	meta, _ := RequestMetaFromContext(ctx)
+	if id := strings.TrimSpace(actorID); id != "" {
+		meta.ActorID = &id
+	}
+	if email := strings.TrimSpace(actorEmail); email != "" {
+		meta.ActorEmail = truncate(email, MaxActorEmailLen)
+	}
+	return WithRequestMeta(ctx, meta)
+}
+
 // RequestMetaFromContext retrieves RequestMeta from ctx, if present.
 func RequestMetaFromContext(ctx context.Context) (RequestMeta, bool) {
 	if ctx == nil {

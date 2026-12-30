@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"devclubxnst.com/cadence/internal/config"
+	pkgAudit "devclubxnst.com/cadence/pkg/audit"
 	"devclubxnst.com/cadence/pkg/utils"
 )
 
@@ -46,6 +47,7 @@ func DeviceIDMiddleware(cookieManager *utils.CookieManager) func(http.Handler) h
 
 			ctx := context.WithValue(r.Context(), DeviceIDContextKey, deviceID)
 			ctx = context.WithValue(ctx, DeviceIDVerifiedContextKey, verified)
+			ctx = pkgAudit.EnrichDeviceID(ctx, deviceID)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}

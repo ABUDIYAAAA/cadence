@@ -79,22 +79,37 @@ func (s *Service) CreateFest(ctx context.Context, ownerID, ownerEmail string, re
 	}
 
 	festID := uuid.NewString()
-	var slug string
 	if req.Slug != nil && strings.TrimSpace(*req.Slug) != "" {
-		slug = NormalizeSlug(*req.Slug)
+		slug := NormalizeSlug(*req.Slug)
 		if err := ValidateSlug(slug); err != nil {
 			return nil, err
 		}
-	} else {
-		base := Slugify(name)
-		var err error
-		slug, err = s.findAvailableSlug(ctx, base, festID)
-		if err != nil {
-			return nil, err
-		}
+		return s.repo.CreateFest(ctx, festID, slug, name, ownerID, ownerEmail, req.StartDate, req.EndDate)
 	}
 
-	return s.repo.CreateFest(ctx, festID, slug, name, ownerID, ownerEmail, req.StartDate, req.EndDate)
+	// Auto-generated slug: insert optimistically and step through progressive UUID chunks on collision
+	// so concurrent requests with the same fest name never spuriously fail with 409 Conflict.
+	base := Slugify(name)
+	candidates := []string{
+		base,
+		AppendUUIDChunk(base, festID, 4),
+		AppendUUIDChunk(base, festID, 8),
+		AppendUUIDChunk(base, festID, 12),
+		AppendUUIDChunk(base, festID, 16),
+		AppendUUIDChunk(base, uuid.NewString(), 12),
+	}
+	var lastErr error
+	for _, candidate := range candidates {
+		fest, err := s.repo.CreateFest(ctx, festID, candidate, name, ownerID, ownerEmail, req.StartDate, req.EndDate)
+		if err == nil {
+			return fest, nil
+		}
+		if !errors.Is(err, ErrSlugTaken) {
+			return nil, err
+		}
+		lastErr = err
+	}
+	return nil, lastErr
 }
 
 func (s *Service) findAvailableSlug(ctx context.Context, base, festID string) (string, error) {
@@ -133,7 +148,7 @@ func (s *Service) GetFest(ctx context.Context, slug, userID string) (*Fest, erro
 }
 
 // UpdateFest updates fest name, slug, and/or dates if the caller holds fest.update.
-func (s *Service) UpdateFest(ctx context.Context, slug, userID, userEmail string, req UpdateFestRequest) (*Fest, error) {
+func (s *Service) UpdateFest(ctx context.Context, slug, userID string, req UpdateFestRequest) (*Fest, error) {
 	fest, _, err := s.authorize(ctx, slug, userID, PermFestUpdate)
 	if err != nil {
 		return nil, err
@@ -169,21 +184,21 @@ func (s *Service) UpdateFest(ctx context.Context, slug, userID, userEmail string
 		return nil, ErrInvalidDates
 	}
 
-	return s.repo.UpdateFest(ctx, fest.ID, name, newSlug, req.StartDate, req.EndDate, userID, userEmail)
+	return s.repo.UpdateFest(ctx, fest.ID, name, newSlug, req.StartDate, req.EndDate)
 }
 
 // DeleteFest deletes a fest if the caller holds fest.delete.
-func (s *Service) DeleteFest(ctx context.Context, slug, userID, userEmail string) error {
+func (s *Service) DeleteFest(ctx context.Context, slug, userID string) error {
 	fest, _, err := s.authorize(ctx, slug, userID, PermFestDelete)
 	if err != nil {
 		return err
 	}
-	return s.repo.DeleteFest(ctx, fest, userID, userEmail)
+	return s.repo.DeleteFest(ctx, fest)
 }
 
 // QueueLogoUpload validates the raw image (<= 10 MB, JPEG/PNG/WebP), stages it in R2 tmp/,
 // and enqueues an outbox job for the media worker to convert to WebP.
-func (s *Service) QueueLogoUpload(ctx context.Context, slug, userID, userEmail string, rawBytes []byte) (*LogoUploadResponse, error) {
+func (s *Service) QueueLogoUpload(ctx context.Context, slug, userID string, rawBytes []byte) (*LogoUploadResponse, error) {
 	if s.store == nil {
 		return nil, ErrMediaNotConfigured
 	}
@@ -222,7 +237,7 @@ func (s *Service) QueueLogoUpload(ctx context.Context, slug, userID, userEmail s
 		RawKey:          rawKey,
 		PreviousLogoKey: prevKey,
 	}
-	if err := s.repo.EnqueueLogoJob(ctx, fest, job, userID, userEmail); err != nil {
+	if err := s.repo.EnqueueLogoJob(ctx, fest, job); err != nil {
 		_ = s.store.Delete(ctx, rawKey)
 		return nil, err
 	}
@@ -252,7 +267,7 @@ func (s *Service) ListMembers(ctx context.Context, slug, userID string) ([]Membe
 }
 
 // AddMember adds a user by email (binding immediately or creating a pending invite).
-func (s *Service) AddMember(ctx context.Context, slug, userID, userEmail string, req AddMemberRequest) (*Member, error) {
+func (s *Service) AddMember(ctx context.Context, slug, userID string, req AddMemberRequest) (*Member, error) {
 	fest, _, err := s.authorize(ctx, slug, userID, PermFestMembersManage)
 	if err != nil {
 		return nil, err
@@ -262,16 +277,16 @@ func (s *Service) AddMember(ctx context.Context, slug, userID, userEmail string,
 	if err != nil || parsed.Address == "" {
 		return nil, ErrInvalidEmail
 	}
-	return s.repo.AddMemberByEmail(ctx, fest, parsed.Address, req.GroupIDs, userID, userEmail)
+	return s.repo.AddMemberByEmail(ctx, fest, parsed.Address, req.GroupIDs)
 }
 
 // RemoveMember removes a non-owner member from a fest.
-func (s *Service) RemoveMember(ctx context.Context, slug, memberID, userID, userEmail string) error {
+func (s *Service) RemoveMember(ctx context.Context, slug, memberID, userID string) error {
 	fest, _, err := s.authorize(ctx, slug, userID, PermFestMembersManage)
 	if err != nil {
 		return err
 	}
-	return s.repo.RemoveMember(ctx, fest, memberID, userID, userEmail)
+	return s.repo.RemoveMember(ctx, fest, memberID)
 }
 
 // ClaimPendingMemberships binds pending email invites to userID on Kael sign-in.

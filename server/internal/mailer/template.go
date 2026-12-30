@@ -2,18 +2,14 @@ package mailer
 
 import (
 	"bytes"
-	"embed"
 	"errors"
 	"fmt"
 	"html/template"
 	"strings"
 )
 
-//go:embed templates/*.html
-var templatesFS embed.FS
-
 var (
-	ErrHeaderInjection = errors.New("crlf characters detected: potential header injection")
+	ErrHeaderInjection  = errors.New("crlf characters detected: potential header injection")
 	ErrTemplateNotFound = errors.New("email template not found")
 )
 
@@ -22,13 +18,9 @@ type TemplateEngine struct {
 	templates *template.Template
 }
 
-// NewTemplateEngine parses and prepares embedded templates.
+// NewTemplateEngine initializes an empty template engine ready for v3 email templates.
 func NewTemplateEngine() (*TemplateEngine, error) {
-	tmpl, err := template.ParseFS(templatesFS, "templates/*.html")
-	if err != nil {
-		return nil, fmt.Errorf("parse embedded templates: %w", err)
-	}
-	return &TemplateEngine{templates: tmpl}, nil
+	return &TemplateEngine{templates: template.New("")}, nil
 }
 
 // Render executes the given template with contextual HTML auto-escaping.

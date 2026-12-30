@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"devclubxnst.com/cadence/internal/config"
+	pkgAudit "devclubxnst.com/cadence/pkg/audit"
 	"devclubxnst.com/cadence/pkg/utils"
 )
 
@@ -23,6 +24,7 @@ type Service struct {
 	repo                *Repository
 	kael                *KaelClient
 	cfg                 *config.Config
+	auditor             pkgAudit.Recorder
 	onUserAuthenticated func(ctx context.Context, userID, email string) error
 }
 
@@ -32,6 +34,12 @@ func NewService(repo *Repository, kael *KaelClient, cfg *config.Config) *Service
 		kael: kael,
 		cfg:  cfg,
 	}
+}
+
+// WithAuditor attaches a strongly-typed audit recorder to the auth service.
+func (s *Service) WithAuditor(auditor pkgAudit.Recorder) *Service {
+	s.auditor = auditor
+	return s
 }
 
 // WithOnUserAuthenticated registers a post-login hook (e.g. claiming pending email invites).
@@ -95,6 +103,20 @@ func (s *Service) HandleCallback(ctx context.Context, code, codeVerifier, expect
 		return nil, nil, err
 	}
 
+	if s.auditor != nil {
+		ev, err := pkgAudit.NewEvent(
+			pkgAudit.ActionAuthLoginSuccess,
+			pkgAudit.TargetUser,
+			user.ID,
+			"User signed in via Kael",
+			pkgAudit.AuthLoginMetadata{Provider: "kael"},
+		)
+		if err == nil {
+			ev.Actor = pkgAudit.Actor{ID: &user.ID, Email: user.Email}
+			_ = s.auditor.Record(ctx, ev)
+		}
+	}
+
 	return user, &TokenPair{
 		AccessToken:  accessToken,
 		RefreshToken: rawRefresh,
@@ -122,10 +144,21 @@ func (s *Service) Refresh(ctx context.Context, rawRefreshToken, deviceID string)
 		newExpiresAt,
 	)
 	if err != nil {
-		if errors.Is(err, ErrRefreshTokenNotFound) ||
-			errors.Is(err, ErrRefreshTokenReused) ||
-			errors.Is(err, ErrRefreshTokenExpired) ||
-			errors.Is(err, ErrRefreshTokenDeviceMismatch) {
+		if errors.Is(err, ErrRefreshTokenReused) || errors.Is(err, ErrRefreshTokenDeviceMismatch) {
+			if s.auditor != nil {
+				if ev, evErr := pkgAudit.NewEvent(
+					pkgAudit.ActionAuthRefreshReuse,
+					pkgAudit.TargetSession,
+					"",
+					"Refresh token reuse or device mismatch revoked session family",
+					pkgAudit.SessionRevokedMetadata{Reason: err.Error()},
+				); evErr == nil {
+					_ = s.auditor.Record(ctx, ev)
+				}
+			}
+			return nil, ErrInvalidRefreshToken
+		}
+		if errors.Is(err, ErrRefreshTokenNotFound) || errors.Is(err, ErrRefreshTokenExpired) {
 			return nil, ErrInvalidRefreshToken
 		}
 		return nil, err
@@ -147,7 +180,18 @@ func (s *Service) Logout(ctx context.Context, rawRefreshToken string) error {
 	if rawRefreshToken == "" {
 		return nil
 	}
-	return s.repo.RevokeRefreshTokenByHash(ctx, utils.HashToken(rawRefreshToken))
+	if err := s.repo.RevokeRefreshTokenByHash(ctx, utils.HashToken(rawRefreshToken)); err != nil {
+		return err
+	}
+	if s.auditor != nil {
+		_ = s.auditor.Record(ctx, pkgAudit.NewSimpleEvent(
+			pkgAudit.ActionAuthLogout,
+			pkgAudit.TargetSession,
+			"",
+			"User logged out",
+		))
+	}
+	return nil
 }
 
 // ListSessions returns all active login sessions for the user.
@@ -157,17 +201,62 @@ func (s *Service) ListSessions(ctx context.Context, userID, currentDeviceID stri
 
 // RevokeSession revokes a single session owned by userID and returns the revoked device ID.
 func (s *Service) RevokeSession(ctx context.Context, userID, sessionID string) (string, error) {
-	return s.repo.RevokeSessionByFamily(ctx, userID, sessionID)
+	devID, err := s.repo.RevokeSessionByFamily(ctx, userID, sessionID)
+	if err != nil {
+		return "", err
+	}
+	if s.auditor != nil {
+		if ev, evErr := pkgAudit.NewEvent(
+			pkgAudit.ActionAuthSessionRevoked,
+			pkgAudit.TargetSession,
+			sessionID,
+			"Revoked user session",
+			pkgAudit.SessionRevokedMetadata{SessionID: sessionID},
+		); evErr == nil {
+			_ = s.auditor.Record(ctx, ev)
+		}
+	}
+	return devID, nil
 }
 
 // RevokeOtherSessions revokes all active sessions for userID except keepDeviceID.
 func (s *Service) RevokeOtherSessions(ctx context.Context, userID, keepDeviceID string) (int64, error) {
-	return s.repo.RevokeOtherSessions(ctx, userID, keepDeviceID)
+	n, err := s.repo.RevokeOtherSessions(ctx, userID, keepDeviceID)
+	if err != nil {
+		return 0, err
+	}
+	if s.auditor != nil {
+		if ev, evErr := pkgAudit.NewEvent(
+			pkgAudit.ActionAuthSessionsRevoked,
+			pkgAudit.TargetSession,
+			userID,
+			"Revoked other user sessions",
+			pkgAudit.SessionRevokedMetadata{RevokedCount: n, IncludeCurrent: false},
+		); evErr == nil {
+			_ = s.auditor.Record(ctx, ev)
+		}
+	}
+	return n, nil
 }
 
 // RevokeAllSessions revokes every active session for userID.
 func (s *Service) RevokeAllSessions(ctx context.Context, userID string) (int64, error) {
-	return s.repo.RevokeAllSessions(ctx, userID)
+	n, err := s.repo.RevokeAllSessions(ctx, userID)
+	if err != nil {
+		return 0, err
+	}
+	if s.auditor != nil {
+		if ev, evErr := pkgAudit.NewEvent(
+			pkgAudit.ActionAuthSessionsRevoked,
+			pkgAudit.TargetSession,
+			userID,
+			"Revoked all user sessions",
+			pkgAudit.SessionRevokedMetadata{RevokedCount: n, IncludeCurrent: true},
+		); evErr == nil {
+			_ = s.auditor.Record(ctx, ev)
+		}
+	}
+	return n, nil
 }
 
 // GetUser fetches the minimal user record and synced preferences by ID.
@@ -200,7 +289,22 @@ func (s *Service) UpdatePreferences(ctx context.Context, userID string, req Upda
 		}
 	}
 
-	return s.repo.UpsertUserPreferences(ctx, userID, theme, setWorkspace, workspace)
+	prefs, err := s.repo.UpsertUserPreferences(ctx, userID, theme, setWorkspace, workspace)
+	if err != nil {
+		return nil, err
+	}
+	if s.auditor != nil {
+		if ev, evErr := pkgAudit.NewEvent(
+			pkgAudit.ActionAuthPreferencesSet,
+			pkgAudit.TargetPreferences,
+			userID,
+			"Updated user preferences",
+			pkgAudit.PreferencesUpdatedMetadata{Theme: theme, CurrentWorkspace: workspace},
+		); evErr == nil {
+			_ = s.auditor.Record(ctx, ev)
+		}
+	}
+	return prefs, nil
 }
 
 func (s *Service) generateAccessToken(user *User, deviceID string) (string, error) {

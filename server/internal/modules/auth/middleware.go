@@ -7,6 +7,7 @@ import (
 
 	"devclubxnst.com/cadence/internal/config"
 	"devclubxnst.com/cadence/internal/ratelimit"
+	pkgAudit "devclubxnst.com/cadence/pkg/audit"
 	"devclubxnst.com/cadence/pkg/utils"
 )
 
@@ -43,6 +44,7 @@ func AuthMiddleware(cfg *config.Config, cookieManager *utils.CookieManager) func
 			}
 
 			ctx := context.WithValue(r.Context(), userClaimsKey, claims)
+			ctx = pkgAudit.EnrichActor(ctx, claims.UserID, claims.Email)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}

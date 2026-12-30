@@ -116,7 +116,7 @@ func (h *Handler) HandleUpdateFest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	fest, err := h.service.UpdateFest(r.Context(), chi.URLParam(r, "slug"), claims.UserID, claims.Email, req)
+	fest, err := h.service.UpdateFest(r.Context(), chi.URLParam(r, "slug"), claims.UserID, req)
 	if err != nil {
 		writeServiceError(w, err)
 		return
@@ -131,7 +131,7 @@ func (h *Handler) HandleDeleteFest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.service.DeleteFest(r.Context(), chi.URLParam(r, "slug"), claims.UserID, claims.Email); err != nil {
+	if err := h.service.DeleteFest(r.Context(), chi.URLParam(r, "slug"), claims.UserID); err != nil {
 		writeServiceError(w, err)
 		return
 	}
@@ -174,7 +174,7 @@ func (h *Handler) HandleUploadLogo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp, err := h.service.QueueLogoUpload(r.Context(), chi.URLParam(r, "slug"), claims.UserID, claims.Email, rawBytes)
+	resp, err := h.service.QueueLogoUpload(r.Context(), chi.URLParam(r, "slug"), claims.UserID, rawBytes)
 	if err != nil {
 		writeServiceError(w, err)
 		return
@@ -235,7 +235,7 @@ func (h *Handler) HandleAddMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	member, err := h.service.AddMember(r.Context(), chi.URLParam(r, "slug"), claims.UserID, claims.Email, req)
+	member, err := h.service.AddMember(r.Context(), chi.URLParam(r, "slug"), claims.UserID, req)
 	if err != nil {
 		writeServiceError(w, err)
 		return
@@ -256,7 +256,7 @@ func (h *Handler) HandleRemoveMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.service.RemoveMember(r.Context(), chi.URLParam(r, "slug"), memberID, claims.UserID, claims.Email); err != nil {
+	if err := h.service.RemoveMember(r.Context(), chi.URLParam(r, "slug"), memberID, claims.UserID); err != nil {
 		writeServiceError(w, err)
 		return
 	}

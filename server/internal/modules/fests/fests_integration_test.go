@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"image"
 	"image/color"
 	"image/png"
@@ -14,180 +13,25 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
-	"runtime"
 	"sync"
 	"testing"
 	"time"
 
 	"devclubxnst.com/cadence/internal/config"
-	"devclubxnst.com/cadence/internal/database"
 	"devclubxnst.com/cadence/internal/media"
 	auditMod "devclubxnst.com/cadence/internal/modules/audit"
 	"devclubxnst.com/cadence/internal/modules/auth"
 	"devclubxnst.com/cadence/internal/outbox"
 	"devclubxnst.com/cadence/internal/ratelimit"
 	"devclubxnst.com/cadence/internal/storage"
+	"devclubxnst.com/cadence/internal/testinfra"
 	"devclubxnst.com/cadence/internal/worker"
 	"devclubxnst.com/cadence/pkg/amqpqueue"
 	"devclubxnst.com/cadence/pkg/utils"
 	"github.com/go-chi/chi/v5"
-	"github.com/golang-migrate/migrate/v4"
-	_ "github.com/golang-migrate/migrate/v4/database/postgres"
-	_ "github.com/golang-migrate/migrate/v4/source/file"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/testcontainers/testcontainers-go"
-	tcminio "github.com/testcontainers/testcontainers-go/modules/minio"
-	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
-	tcrabbit "github.com/testcontainers/testcontainers-go/modules/rabbitmq"
-	"github.com/testcontainers/testcontainers-go/wait"
 )
-
-type festsTestEnv struct {
-	pgPool    *pgxpool.Pool
-	rabbitURL string
-	store     *storage.R2Store
-	cleanup   func()
-}
-
-func startFestsTestEnv(t *testing.T) *festsTestEnv {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
-	defer cancel()
-
-	var (
-		pgCont, rmqCont, minioCont testcontainers.Container
-		pgURL, rmqURL, minioEP     string
-		pgErr, rmqErr, minioErr    error
-		wg                         sync.WaitGroup
-	)
-
-	wg.Add(3)
-	go func() {
-		defer wg.Done()
-		c, err := tcpostgres.Run(ctx,
-			"postgres:16",
-			tcpostgres.WithDatabase("cadence_fests_test"),
-			tcpostgres.WithUsername("testuser"),
-			tcpostgres.WithPassword("testpass"),
-			testcontainers.WithWaitStrategy(
-				wait.ForLog("database system is ready to accept connections").
-					WithOccurrence(2).
-					WithStartupTimeout(60*time.Second),
-			),
-		)
-		if err != nil {
-			pgErr = err
-			return
-		}
-		pgCont = c
-		pgURL, pgErr = c.ConnectionString(ctx, "sslmode=disable")
-	}()
-
-	go func() {
-		defer wg.Done()
-		c, err := tcrabbit.Run(ctx, "rabbitmq:4.3.6-management")
-		if err != nil {
-			rmqErr = err
-			return
-		}
-		rmqCont = c
-		rmqURL, rmqErr = c.AmqpURL(ctx)
-	}()
-
-	go func() {
-		defer wg.Done()
-		c, err := tcminio.Run(ctx,
-			"cgr.dev/chainguard/minio:latest",
-			tcminio.WithUsername("minioadmin"),
-			tcminio.WithPassword("minioadmin"),
-		)
-		if err != nil {
-			minioErr = err
-			return
-		}
-		minioCont = c
-		minioEP, minioErr = c.ConnectionString(ctx)
-	}()
-	wg.Wait()
-
-	cleanup := func() {
-		cctx, ccancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer ccancel()
-		for _, c := range []testcontainers.Container{pgCont, rmqCont, minioCont} {
-			if c != nil {
-				_ = c.Terminate(cctx)
-			}
-		}
-	}
-
-	if pgErr != nil {
-		cleanup()
-		t.Fatalf("start postgres: %v", pgErr)
-	}
-	if rmqErr != nil {
-		cleanup()
-		t.Fatalf("start rabbitmq: %v", rmqErr)
-	}
-	if minioErr != nil {
-		cleanup()
-		t.Fatalf("start minio: %v", minioErr)
-	}
-
-	_, currentFile, _, ok := runtime.Caller(0)
-	if !ok {
-		cleanup()
-		t.Fatal("resolve test file path")
-	}
-	migrationsDir := filepath.Clean(filepath.Join(filepath.Dir(currentFile), "..", "..", "..", "migrations"))
-	mig, err := migrate.New("file://"+migrationsDir, pgURL)
-	if err != nil {
-		cleanup()
-		t.Fatalf("init migrate: %v", err)
-	}
-	if err := mig.Up(); err != nil && !errors.Is(err, migrate.ErrNoChange) {
-		cleanup()
-		t.Fatalf("run migrations: %v", err)
-	}
-	_, _ = mig.Close()
-
-	pool, err := database.NewPool(ctx, pgURL)
-	if err != nil {
-		cleanup()
-		t.Fatalf("connect postgres: %v", err)
-	}
-
-	r2Store, err := storage.NewR2Store(storage.R2Config{
-		Endpoint:        minioEP,
-		AccessKeyID:     "minioadmin",
-		SecretAccessKey: "minioadmin",
-		Bucket:          "cadence-media-test",
-		PublicBaseURL:   "/api/v3/media",
-		UseSSL:          false,
-		Region:          "us-east-1",
-	})
-	if err != nil {
-		pool.Close()
-		cleanup()
-		t.Fatalf("init minio store: %v", err)
-	}
-	if err := r2Store.EnsureBucket(ctx); err != nil {
-		pool.Close()
-		cleanup()
-		t.Fatalf("ensure minio bucket: %v", err)
-	}
-
-	return &festsTestEnv{
-		pgPool:    pool,
-		rabbitURL: rmqURL,
-		store:     r2Store,
-		cleanup: func() {
-			pool.Close()
-			cleanup()
-		},
-	}
-}
 
 func makeTestPNG(t *testing.T, width, height int) []byte {
 	t.Helper()
@@ -205,8 +49,22 @@ func makeTestPNG(t *testing.T, width, height int) []byte {
 }
 
 func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
-	env := startFestsTestEnv(t)
-	defer env.cleanup()
+	stack := testinfra.StartStack(t, testinfra.StackOptions{
+		Postgres:    true,
+		RabbitMQ:    true,
+		MinIO:       true,
+		MinIOBucket: "cadence-media-test",
+		MinIOPublic: "/api/v3/media",
+	})
+	env := struct {
+		pgPool    *pgxpool.Pool
+		rabbitURL string
+		store     *storage.R2Store
+	}{
+		pgPool:    stack.PGPool,
+		rabbitURL: stack.RabbitURL,
+		store:     stack.Store,
+	}
 
 	ctx := context.Background()
 	quietLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -285,6 +143,43 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 			t.Fatalf("expected UUID-chunked slug on collision, got %q", second.Slug)
 		}
 
+		// Concurrent auto-slug creation with the exact same name: all 6 must succeed with unique slugs.
+		const concurrent = 6
+		var (
+			cwg   sync.WaitGroup
+			cmu   sync.Mutex
+			slugs = make(map[string]struct{}, concurrent)
+		)
+		start := make(chan struct{})
+		for i := 0; i < concurrent; i++ {
+			cwg.Add(1)
+			go func() {
+				defer cwg.Done()
+				<-start
+				creq := httptest.NewRequest(http.MethodPost, "/api/v3/fests", bytes.NewReader([]byte(`{"name":"Concurrent Fest"}`)))
+				authOwner(creq)
+				crec := httptest.NewRecorder()
+				r.ServeHTTP(crec, creq)
+				if crec.Code != http.StatusCreated {
+					t.Errorf("concurrent create fest status=%d body=%s", crec.Code, crec.Body.String())
+					return
+				}
+				var fr FestResponse
+				if err := json.Unmarshal(crec.Body.Bytes(), &fr); err != nil {
+					t.Errorf("decode concurrent fest: %v", err)
+					return
+				}
+				cmu.Lock()
+				slugs[fr.Slug] = struct{}{}
+				cmu.Unlock()
+			}()
+		}
+		close(start)
+		cwg.Wait()
+		if len(slugs) != concurrent {
+			t.Fatalf("expected %d unique slugs from concurrent creates, got %d (%v)", concurrent, len(slugs), slugs)
+		}
+
 		// Verify default groups: owner (all perms + is_organiser=true) and organiser (is_organiser=true only).
 		gReq := httptest.NewRequest(http.MethodGet, "/api/v3/fests/"+created.Slug+"/groups", nil)
 		authOwner(gReq)
@@ -310,10 +205,27 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 			}
 		}
 
-		// Verify strongly-typed audit event landed in outbox_events.
+		// Verify strongly-typed audit event landed in outbox_events WITH auto-enriched device_id & actor.
 		var auditCount int
+		var payloadBytes []byte
 		if err := env.pgPool.QueryRow(ctx, `SELECT COUNT(*) FROM outbox_events WHERE event_type = 'fest.create'`).Scan(&auditCount); err != nil || auditCount < 2 {
 			t.Fatalf("expected >=2 fest.create outbox rows, got %d err=%v", auditCount, err)
+		}
+		if err := env.pgPool.QueryRow(ctx, `SELECT payload FROM outbox_events WHERE event_type = 'fest.create' LIMIT 1`).Scan(&payloadBytes); err != nil {
+			t.Fatalf("read fest.create payload: %v", err)
+		}
+		var evCheck struct {
+			DeviceID *string `json:"device_id"`
+			Actor    struct {
+				ID    *string `json:"id"`
+				Email string  `json:"email"`
+			} `json:"actor"`
+		}
+		if err := json.Unmarshal(payloadBytes, &evCheck); err != nil {
+			t.Fatalf("unmarshal audit payload: %v", err)
+		}
+		if evCheck.DeviceID == nil || *evCheck.DeviceID == "" || evCheck.Actor.ID == nil || *evCheck.Actor.ID != ownerID {
+			t.Fatalf("expected auto-enriched device_id and actor on fest.create audit event, got %+v", evCheck)
 		}
 	})
 

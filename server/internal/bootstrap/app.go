@@ -189,6 +189,7 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	// v3 Auth module (Kael for identity, Cadence-owned JWT + refresh tokens, minimal users: id, email, name)
 	authRepo := auth.NewRepository(dbPool)
 	authService := auth.NewService(authRepo, kaelClient, cfg).
+		WithAuditor(auditRecorder).
 		WithOnUserAuthenticated(festsService.ClaimPendingMemberships)
 	authHandler := auth.NewHandler(authService, cookieManager, cfg)
 	authMiddleware := auth.AuthMiddleware(cfg, cookieManager)

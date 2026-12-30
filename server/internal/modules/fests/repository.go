@@ -164,7 +164,6 @@ func (r *Repository) UpdateFest(
 	festID string,
 	name, slug *string,
 	startDate, endDate *time.Time,
-	actorID, actorEmail string,
 ) (*Fest, error) {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
@@ -205,7 +204,6 @@ func (r *Repository) UpdateFest(
 		if err != nil {
 			return nil, err
 		}
-		ev.Actor = pkgAudit.Actor{ID: &actorID, Email: actorEmail}
 		if err := r.auditor.RecordTx(ctx, tx, ev); err != nil {
 			return nil, fmt.Errorf("record fest update audit: %w", err)
 		}
@@ -218,7 +216,7 @@ func (r *Repository) UpdateFest(
 }
 
 // DeleteFest deletes a fest and records a strongly-typed audit event in one transaction.
-func (r *Repository) DeleteFest(ctx context.Context, fest *Fest, actorID, actorEmail string) error {
+func (r *Repository) DeleteFest(ctx context.Context, fest *Fest) error {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin delete fest tx: %w", err)
@@ -244,7 +242,6 @@ func (r *Repository) DeleteFest(ctx context.Context, fest *Fest, actorID, actorE
 		if err != nil {
 			return err
 		}
-		ev.Actor = pkgAudit.Actor{ID: &actorID, Email: actorEmail}
 		if err := r.auditor.RecordTx(ctx, tx, ev); err != nil {
 			return fmt.Errorf("record fest delete audit: %w", err)
 		}
@@ -258,7 +255,7 @@ func (r *Repository) DeleteFest(ctx context.Context, fest *Fest, actorID, actorE
 
 // EnqueueLogoJob marks the fest's logo_status='processing' and inserts the media job + audit event
 // atomically into outbox_events.
-func (r *Repository) EnqueueLogoJob(ctx context.Context, fest *Fest, job media.FestLogoJob, actorID, actorEmail string) error {
+func (r *Repository) EnqueueLogoJob(ctx context.Context, fest *Fest, job media.FestLogoJob) error {
 	if r.outboxWriter == nil {
 		return errors.New("fests: outbox writer not configured")
 	}
@@ -285,7 +282,6 @@ func (r *Repository) EnqueueLogoJob(ctx context.Context, fest *Fest, job media.F
 		if err != nil {
 			return err
 		}
-		ev.Actor = pkgAudit.Actor{ID: &actorID, Email: actorEmail}
 		if err := r.auditor.RecordTx(ctx, tx, ev); err != nil {
 			return fmt.Errorf("record fest logo audit: %w", err)
 		}
@@ -590,7 +586,6 @@ func (r *Repository) AddMemberByEmail(
 	fest *Fest,
 	email string,
 	groupIDs []string,
-	actorID, actorEmail string,
 ) (*Member, error) {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
@@ -686,7 +681,6 @@ func (r *Repository) AddMemberByEmail(
 		if err != nil {
 			return nil, err
 		}
-		ev.Actor = pkgAudit.Actor{ID: &actorID, Email: actorEmail}
 		if err := r.auditor.RecordTx(ctx, tx, ev); err != nil {
 			return nil, fmt.Errorf("record add member audit: %w", err)
 		}
@@ -699,7 +693,7 @@ func (r *Repository) AddMemberByEmail(
 }
 
 // RemoveMember removes a non-owner member from a fest and audits the removal.
-func (r *Repository) RemoveMember(ctx context.Context, fest *Fest, memberID, actorID, actorEmail string) error {
+func (r *Repository) RemoveMember(ctx context.Context, fest *Fest, memberID string) error {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin remove member tx: %w", err)
@@ -737,7 +731,6 @@ func (r *Repository) RemoveMember(ctx context.Context, fest *Fest, memberID, act
 		if err != nil {
 			return err
 		}
-		ev.Actor = pkgAudit.Actor{ID: &actorID, Email: actorEmail}
 		if err := r.auditor.RecordTx(ctx, tx, ev); err != nil {
 			return fmt.Errorf("record remove member audit: %w", err)
 		}

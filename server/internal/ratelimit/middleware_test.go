@@ -13,27 +13,24 @@ import (
 	"os"
 
 	"devclubxnst.com/cadence/internal/config"
+	"devclubxnst.com/cadence/internal/testinfra"
 	"devclubxnst.com/cadence/pkg/utils"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/cors"
 	"github.com/redis/go-redis/v9"
-	"github.com/testcontainers/testcontainers-go"
-	tcredis "github.com/testcontainers/testcontainers-go/modules/redis"
 )
 
 var (
-	sharedRedisOnce sync.Once
-	sharedRedisURL  string
-	sharedRedisCont testcontainers.Container
-	sharedRedisErr  error
+	sharedRedisOnce    sync.Once
+	sharedRedisURL     string
+	sharedRedisCleanup func()
+	sharedRedisErr     error
 )
 
 func TestMain(m *testing.M) {
 	code := m.Run()
-	if sharedRedisCont != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		_ = sharedRedisCont.Terminate(ctx)
-		cancel()
+	if sharedRedisCleanup != nil {
+		sharedRedisCleanup()
 	}
 	os.Exit(code)
 }
@@ -43,18 +40,7 @@ func newTestRedisWithDB(t *testing.T, db int) *redis.Client {
 	sharedRedisOnce.Do(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
-		cont, err := tcredis.Run(ctx, "redis:7-alpine")
-		if err != nil {
-			sharedRedisErr = fmt.Errorf("start redis testcontainer: %w", err)
-			return
-		}
-		sharedRedisCont = cont
-		connStr, err := cont.ConnectionString(ctx)
-		if err != nil {
-			sharedRedisErr = fmt.Errorf("redis connection string: %w", err)
-			return
-		}
-		sharedRedisURL = connStr
+		sharedRedisURL, sharedRedisCleanup, sharedRedisErr = testinfra.StartRedisDetached(ctx)
 	})
 	if sharedRedisErr != nil {
 		t.Fatalf("redis testcontainer setup failed: %v", sharedRedisErr)

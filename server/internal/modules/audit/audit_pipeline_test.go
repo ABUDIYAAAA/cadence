@@ -3,144 +3,35 @@ package audit
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
-	"path/filepath"
-	"runtime"
 	"sync"
 	"testing"
 	"time"
 
-	"devclubxnst.com/cadence/internal/database"
 	"devclubxnst.com/cadence/internal/outbox"
+	"devclubxnst.com/cadence/internal/testinfra"
 	"devclubxnst.com/cadence/internal/worker"
 	"devclubxnst.com/cadence/pkg/amqpqueue"
 	pkg "devclubxnst.com/cadence/pkg/audit"
-	"github.com/golang-migrate/migrate/v4"
-	_ "github.com/golang-migrate/migrate/v4/database/postgres"
-	_ "github.com/golang-migrate/migrate/v4/source/file"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	amqp "github.com/rabbitmq/amqp091-go"
-	"github.com/testcontainers/testcontainers-go"
-	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
-	tcrabbit "github.com/testcontainers/testcontainers-go/modules/rabbitmq"
-	"github.com/testcontainers/testcontainers-go/wait"
 )
 
-type auditTestEnv struct {
-	pgPool    *pgxpool.Pool
-	rabbitURL string
-	cleanup   func()
-}
-
-func startAuditTestEnv(t *testing.T) *auditTestEnv {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer cancel()
-
-	var (
-		pgCont     testcontainers.Container
-		rmqCont    testcontainers.Container
-		pgURL      string
-		rmqURL     string
-		pgErr      error
-		rmqErr     error
-		wg         sync.WaitGroup
-	)
-
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		c, err := tcpostgres.Run(ctx,
-			"postgres:16",
-			tcpostgres.WithDatabase("cadence_audit_test"),
-			tcpostgres.WithUsername("testuser"),
-			tcpostgres.WithPassword("testpass"),
-			testcontainers.WithWaitStrategy(
-				wait.ForLog("database system is ready to accept connections").
-					WithOccurrence(2).
-					WithStartupTimeout(60*time.Second),
-			),
-		)
-		if err != nil {
-			pgErr = err
-			return
-		}
-		pgCont = c
-		pgURL, pgErr = c.ConnectionString(ctx, "sslmode=disable")
-	}()
-
-	go func() {
-		defer wg.Done()
-		c, err := tcrabbit.Run(ctx, "rabbitmq:4.3.6-management")
-		if err != nil {
-			rmqErr = err
-			return
-		}
-		rmqCont = c
-		rmqURL, rmqErr = c.AmqpURL(ctx)
-	}()
-	wg.Wait()
-
-	cleanup := func() {
-		cctx, ccancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer ccancel()
-		if pgCont != nil {
-			_ = pgCont.Terminate(cctx)
-		}
-		if rmqCont != nil {
-			_ = rmqCont.Terminate(cctx)
-		}
-	}
-
-	if pgErr != nil {
-		cleanup()
-		t.Fatalf("start postgres testcontainer: %v", pgErr)
-	}
-	if rmqErr != nil {
-		cleanup()
-		t.Fatalf("start rabbitmq testcontainer: %v", rmqErr)
-	}
-
-	_, currentFile, _, ok := runtime.Caller(0)
-	if !ok {
-		cleanup()
-		t.Fatal("resolve test file path")
-	}
-	migrationsDir := filepath.Clean(filepath.Join(filepath.Dir(currentFile), "..", "..", "..", "migrations"))
-	mig, err := migrate.New("file://"+migrationsDir, pgURL)
-	if err != nil {
-		cleanup()
-		t.Fatalf("init migrate: %v", err)
-	}
-	if err := mig.Up(); err != nil && !errors.Is(err, migrate.ErrNoChange) {
-		cleanup()
-		t.Fatalf("run migrations up: %v", err)
-	}
-	_, _ = mig.Close()
-
-	pool, err := database.NewPool(ctx, pgURL)
-	if err != nil {
-		cleanup()
-		t.Fatalf("connect test postgres pool: %v", err)
-	}
-
-	return &auditTestEnv{
-		pgPool:    pool,
-		rabbitURL: rmqURL,
-		cleanup: func() {
-			pool.Close()
-			cleanup()
-		},
-	}
-}
-
 func TestAuditPipeline_WithTestcontainers(t *testing.T) {
-	env := startAuditTestEnv(t)
-	defer env.cleanup()
+	stack := testinfra.StartStack(t, testinfra.StackOptions{
+		Postgres: true,
+		RabbitMQ: true,
+	})
+	env := struct {
+		pgPool    *pgxpool.Pool
+		rabbitURL string
+	}{
+		pgPool:    stack.PGPool,
+		rabbitURL: stack.RabbitURL,
+	}
 
 	quietLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	ctx := context.Background()
@@ -418,6 +309,51 @@ func TestAuditPipeline_WithTestcontainers(t *testing.T) {
 		}
 		if remaining != 2 {
 			t.Fatalf("expected 2 remaining rows (fresh + pending), got %d", remaining)
+		}
+	})
+
+	// 7. Failing outbox rows back off and dead-letter without head-of-line blocking healthy events.
+	t.Run("failing rows back off and dead-letter without blocking healthy events", func(t *testing.T) {
+		poisonID := uuid.NewString()
+		healthyEv := pkg.NewSimpleEvent(pkg.ActionAuthLogout, pkg.TargetSession, uuid.NewString(), "healthy behind poison")
+
+		if err := writer.Enqueue(ctx, poisonID, "unregistered_queue", "bad.event", map[string]string{"x": "1"}); err != nil {
+			t.Fatalf("enqueue poison row: %v", err)
+		}
+		healthyID, err := enqueueTyped(false, healthyEv)
+		if err != nil {
+			t.Fatalf("enqueue healthy row: %v", err)
+		}
+
+		relay := outbox.NewRelay(env.pgPool, map[string]amqpqueue.Broker{queueName: broker}, outbox.RelayConfig{
+			BatchSize:   10,
+			MaxAttempts: 2,
+			BaseBackoff: 30 * time.Millisecond,
+			Logger:      quietLogger,
+		})
+
+		// First pass: poison row fails (attempts=1, backed off), healthy row still publishes!
+		pub, err := relay.ProcessBatch(ctx)
+		if err != nil || pub < 1 {
+			t.Fatalf("pass 1 ProcessBatch: pub=%d err=%v, want >=1", pub, err)
+		}
+		var healthyPub *time.Time
+		if err := env.pgPool.QueryRow(ctx, `SELECT published_at FROM outbox_events WHERE id = $1`, healthyID).Scan(&healthyPub); err != nil || healthyPub == nil {
+			t.Fatalf("expected healthy event to publish despite earlier poison row, published_at=%v err=%v", healthyPub, err)
+		}
+
+		// Wait for backoff window, second pass dead-letters the poison row (failed_at != NULL).
+		time.Sleep(50 * time.Millisecond)
+		if _, err := relay.ProcessBatch(ctx); err != nil {
+			t.Fatalf("pass 2 ProcessBatch: %v", err)
+		}
+		var attempts int
+		var failedAt *time.Time
+		if err := env.pgPool.QueryRow(ctx, `SELECT attempts, failed_at FROM outbox_events WHERE id = $1`, poisonID).Scan(&attempts, &failedAt); err != nil {
+			t.Fatalf("query poison row: %v", err)
+		}
+		if attempts != 2 || failedAt == nil {
+			t.Fatalf("expected poison row dead-lettered (attempts=2, failed_at!=nil), got attempts=%d failed_at=%v", attempts, failedAt)
 		}
 	})
 }

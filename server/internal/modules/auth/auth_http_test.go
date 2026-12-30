@@ -2,6 +2,7 @@ package auth
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/base64"
@@ -14,6 +15,8 @@ import (
 	"time"
 
 	"devclubxnst.com/cadence/internal/config"
+	auditMod "devclubxnst.com/cadence/internal/modules/audit"
+	"devclubxnst.com/cadence/internal/outbox"
 	"devclubxnst.com/cadence/internal/ratelimit"
 	"devclubxnst.com/cadence/pkg/utils"
 	"github.com/go-chi/chi/v5"
@@ -91,7 +94,7 @@ func TestAuthHTTPFlow_WithTestcontainers(t *testing.T) {
 	}, kaelSrv.Client())
 
 	repo := NewRepository(pool)
-	svc := NewService(repo, kaelClient, cfg)
+	svc := NewService(repo, kaelClient, cfg).WithAuditor(auditMod.NewOutboxRecorder(outbox.NewWriter(pool)))
 	handler := NewHandler(svc, cm, cfg)
 
 	r := chi.NewRouter()
@@ -212,5 +215,16 @@ func TestAuthHTTPFlow_WithTestcontainers(t *testing.T) {
 	r.ServeHTTP(outRec, outReq)
 	if outRec.Code != http.StatusOK {
 		t.Fatalf("logout status = %d, body=%s", outRec.Code, outRec.Body.String())
+	}
+
+	// 8. Verify strongly-typed auth audit events landed in outbox_events with auto-enriched device_id.
+	var authAuditCount int
+	if err := pool.QueryRow(context.Background(), `
+		SELECT COUNT(*) FROM outbox_events
+		WHERE event_type IN ('auth.login_success', 'auth.preferences_updated', 'auth.logout')
+		  AND payload->>'device_id' IS NOT NULL
+		  AND payload->>'device_id' <> ''
+	`).Scan(&authAuditCount); err != nil || authAuditCount < 3 {
+		t.Fatalf("expected >=3 auth audit events with device_id in outbox_events, got %d err=%v", authAuditCount, err)
 	}
 }

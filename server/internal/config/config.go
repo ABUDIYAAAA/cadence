@@ -65,6 +65,13 @@ type Config struct {
 	// Background workers that send queued emails. Raise if SMTP allows.
 	MailWorkers int `env:"MAIL_WORKERS" envDefault:"8"`
 
+	// Transactional Outbox & Standalone Worker Process
+	OutboxPollInterval time.Duration `env:"OUTBOX_POLL_INTERVAL" envDefault:"500ms"`
+	OutboxBatchSize    int           `env:"OUTBOX_BATCH_SIZE" envDefault:"100"`
+	OutboxRetention    time.Duration `env:"OUTBOX_RETENTION" envDefault:"168h"`
+	WorkerTypes        string        `env:"WORKER_TYPES" envDefault:"all"`
+	WorkerConcurrency  int           `env:"WORKER_CONCURRENCY" envDefault:"4"`
+
 	// Scheduled Database Backups to Cloudflare R2 (disabled unless R2_BUCKET is set and BACKUP_DISABLED is false)
 	BackupDisabled    bool          `env:"BACKUP_DISABLED" envDefault:"false"`
 	R2AccountID       string        `env:"R2_ACCOUNT_ID"`

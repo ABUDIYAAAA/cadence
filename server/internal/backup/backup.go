@@ -101,28 +101,29 @@ func (s *Service) runLogged(ctx context.Context) {
 	}
 	if err != nil {
 		s.logger.Error("database backup failed", slog.Any("error", err))
-		s.audit(ctx, audit.ActionSystemBackupFailed, "Scheduled database backup failed", map[string]any{"error": err.Error()})
+		s.audit(ctx, audit.ActionSystemBackupFailed, "Scheduled database backup failed", audit.SystemBackupMetadata{Bucket: s.bucket, Error: err.Error()})
 		s.lastFailed = true
 		return
 	}
 	if s.lastFailed {
-		s.audit(ctx, audit.ActionSystemBackupRecovered, "Scheduled database backup succeeded again after a failure", nil)
+		s.audit(ctx, audit.ActionSystemBackupRecovered, "Scheduled database backup succeeded again after a failure", audit.SystemBackupMetadata{Bucket: s.bucket})
 		s.lastFailed = false
 	}
 }
 
 // audit records a system event; there is no human actor.
-func (s *Service) audit(ctx context.Context, action, desc string, meta map[string]any) {
+func (s *Service) audit(ctx context.Context, action audit.Action, desc string, meta audit.SystemBackupMetadata) {
 	if s.auditor == nil {
 		return
 	}
-	s.auditor.Record(ctx, audit.Event{
-		Action:      action,
-		TargetType:  audit.TargetSystem,
-		Description: desc,
-		Metadata:    meta,
-		Timestamp:   time.Now(),
-	})
+	ev, err := audit.NewEvent(action, audit.TargetSystem, "", desc, meta)
+	if err != nil {
+		s.logger.Warn("failed to build backup audit event", slog.Any("error", err))
+		return
+	}
+	if err := s.auditor.Record(ctx, ev); err != nil {
+		s.logger.Warn("failed to record backup audit event", slog.Any("error", err))
+	}
 }
 
 // Run performs a single dump-and-upload cycle and records metrics.

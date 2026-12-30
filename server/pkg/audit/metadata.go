@@ -1,0 +1,127 @@
+package audit
+
+import (
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// Metadata is a sealed interface; only strongly-typed audit metadata structs implement it.
+type Metadata interface {
+	auditMetadata()
+	MetadataKind() string
+}
+
+// AuthLoginMetadata captures structured details for auth login events.
+type AuthLoginMetadata struct {
+	Provider string `json:"provider"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+func (AuthLoginMetadata) auditMetadata()       {}
+func (AuthLoginMetadata) MetadataKind() string { return "auth_login" }
+
+// PreferencesUpdatedMetadata captures structured details for preference updates.
+type PreferencesUpdatedMetadata struct {
+	Theme            *string `json:"theme,omitempty"`
+	CurrentWorkspace *string `json:"current_workspace,omitempty"`
+}
+
+func (PreferencesUpdatedMetadata) auditMetadata()       {}
+func (PreferencesUpdatedMetadata) MetadataKind() string { return "preferences_updated" }
+
+// SessionRevokedMetadata captures structured details for single or bulk session revocations.
+type SessionRevokedMetadata struct {
+	SessionID      string `json:"session_id,omitempty"`
+	RevokedCount   int64  `json:"revoked_count,omitempty"`
+	IncludeCurrent bool   `json:"include_current,omitempty"`
+	Reason         string `json:"reason,omitempty"`
+}
+
+func (SessionRevokedMetadata) auditMetadata()       {}
+func (SessionRevokedMetadata) MetadataKind() string { return "session_revoked" }
+
+// SystemBackupMetadata captures structured details for scheduled database backup events.
+type SystemBackupMetadata struct {
+	Bucket string `json:"bucket,omitempty"`
+	Error  string `json:"error,omitempty"`
+}
+
+func (SystemBackupMetadata) auditMetadata()       {}
+func (SystemBackupMetadata) MetadataKind() string { return "system_backup" }
+
+// NewEvent constructs a strongly-typed Event with compile-time checked Metadata.
+func NewEvent[M Metadata](action Action, targetType TargetType, targetID string, description string, meta M) (Event, error) {
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		return Event{}, fmt.Errorf("marshal audit metadata (%s): %w", meta.MetadataKind(), err)
+	}
+	var tid *string
+	if targetID != "" {
+		t := targetID
+		tid = &t
+	}
+	return Event{
+		ID:          uuid.NewString(),
+		Action:      action,
+		TargetType:  targetType,
+		TargetID:    tid,
+		Description: description,
+		Metadata:    raw,
+		CreatedAt:   time.Now().UTC(),
+	}, nil
+}
+
+// NewSimpleEvent constructs a strongly-typed Event without metadata.
+func NewSimpleEvent(action Action, targetType TargetType, targetID string, description string) Event {
+	var tid *string
+	if targetID != "" {
+		t := targetID
+		tid = &t
+	}
+	return Event{
+		ID:          uuid.NewString(),
+		Action:      action,
+		TargetType:  targetType,
+		TargetID:    tid,
+		Description: description,
+		CreatedAt:   time.Now().UTC(),
+	}
+}
+
+// DecodeMetadata unmarshals an event's JSON metadata into its concrete strongly-typed Metadata struct.
+func DecodeMetadata(event Event) (Metadata, error) {
+	if len(event.Metadata) == 0 {
+		return nil, nil
+	}
+	switch event.Action {
+	case ActionAuthLoginSuccess, ActionAuthLoginFailure:
+		var m AuthLoginMetadata
+		if err := json.Unmarshal(event.Metadata, &m); err != nil {
+			return nil, fmt.Errorf("decode AuthLoginMetadata: %w", err)
+		}
+		return m, nil
+	case ActionAuthPreferencesSet:
+		var m PreferencesUpdatedMetadata
+		if err := json.Unmarshal(event.Metadata, &m); err != nil {
+			return nil, fmt.Errorf("decode PreferencesUpdatedMetadata: %w", err)
+		}
+		return m, nil
+	case ActionAuthSessionRevoked, ActionAuthSessionsRevoked, ActionAuthRefreshReuse:
+		var m SessionRevokedMetadata
+		if err := json.Unmarshal(event.Metadata, &m); err != nil {
+			return nil, fmt.Errorf("decode SessionRevokedMetadata: %w", err)
+		}
+		return m, nil
+	case ActionSystemBackupFailed, ActionSystemBackupRecovered:
+		var m SystemBackupMetadata
+		if err := json.Unmarshal(event.Metadata, &m); err != nil {
+			return nil, fmt.Errorf("decode SystemBackupMetadata: %w", err)
+		}
+		return m, nil
+	default:
+		return nil, fmt.Errorf("audit: no typed metadata schema for action %q", event.Action)
+	}
+}

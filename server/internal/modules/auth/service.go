@@ -11,7 +11,12 @@ import (
 	"devclubxnst.com/cadence/pkg/utils"
 )
 
-var ErrInvalidRefreshToken = errors.New("invalid or expired refresh token")
+var (
+	ErrInvalidRefreshToken = errors.New("invalid or expired refresh token")
+	ErrInvalidDeviceID     = errors.New("valid device cookie required")
+	ErrInvalidTheme        = errors.New("theme must be one of: light, dark, system")
+	ErrInvalidWorkspace    = errors.New("current_workspace must be at most 255 characters")
+)
 
 // Service uses Kael strictly as the identity provider and issues/rotates Cadence-owned JWT & refresh tokens.
 type Service struct {
@@ -33,8 +38,12 @@ func (s *Service) GetAuthURL(state, nonce, codeChallenge string) string {
 	return s.kael.BuildAuthorizeURL(state, nonce, codeChallenge)
 }
 
-// HandleCallback verifies identity via Kael, upserts (id, email, name), and issues Cadence-owned tokens.
-func (s *Service) HandleCallback(ctx context.Context, code, codeVerifier, expectedNonce string) (*User, *TokenPair, error) {
+// HandleCallback verifies identity via Kael, upserts (id, email, name), and issues device-bound Cadence tokens.
+func (s *Service) HandleCallback(ctx context.Context, code, codeVerifier, expectedNonce, deviceID string, userAgent, ipAddress *string) (*User, *TokenPair, error) {
+	if deviceID == "" || deviceID == "anonymous" {
+		return nil, nil, ErrInvalidDeviceID
+	}
+
 	kaelTokens, err := s.kael.ExchangeCode(ctx, code, codeVerifier)
 	if err != nil {
 		return nil, nil, err
@@ -60,7 +69,7 @@ func (s *Service) HandleCallback(ctx context.Context, code, codeVerifier, expect
 		return nil, nil, err
 	}
 
-	accessToken, err := s.generateAccessToken(user)
+	accessToken, err := s.generateAccessToken(user, deviceID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -71,7 +80,7 @@ func (s *Service) HandleCallback(ctx context.Context, code, codeVerifier, expect
 	}
 
 	expiresAt := time.Now().Add(s.cfg.JWTRefreshExpiry)
-	if _, err := s.repo.CreateRefreshToken(ctx, user.ID, utils.HashToken(rawRefresh), expiresAt); err != nil {
+	if _, err := s.repo.CreateRefreshToken(ctx, user.ID, deviceID, utils.HashToken(rawRefresh), userAgent, ipAddress, expiresAt); err != nil {
 		return nil, nil, err
 	}
 
@@ -81,10 +90,10 @@ func (s *Service) HandleCallback(ctx context.Context, code, codeVerifier, expect
 	}, nil
 }
 
-// Refresh atomically rotates a Cadence-owned refresh token in a single DB transaction.
-// Reusing a revoked token revokes the entire session family.
-func (s *Service) Refresh(ctx context.Context, rawRefreshToken string) (*TokenPair, error) {
-	if rawRefreshToken == "" {
+// Refresh atomically rotates a device-bound Cadence refresh token in a single DB transaction.
+// Reusing a revoked token or presenting a mismatched device ID revokes the entire session family.
+func (s *Service) Refresh(ctx context.Context, rawRefreshToken, deviceID string) (*TokenPair, error) {
+	if rawRefreshToken == "" || deviceID == "" || deviceID == "anonymous" {
 		return nil, ErrInvalidRefreshToken
 	}
 
@@ -98,18 +107,20 @@ func (s *Service) Refresh(ctx context.Context, rawRefreshToken string) (*TokenPa
 		ctx,
 		utils.HashToken(rawRefreshToken),
 		utils.HashToken(newRawRefresh),
+		deviceID,
 		newExpiresAt,
 	)
 	if err != nil {
 		if errors.Is(err, ErrRefreshTokenNotFound) ||
 			errors.Is(err, ErrRefreshTokenReused) ||
-			errors.Is(err, ErrRefreshTokenExpired) {
+			errors.Is(err, ErrRefreshTokenExpired) ||
+			errors.Is(err, ErrRefreshTokenDeviceMismatch) {
 			return nil, ErrInvalidRefreshToken
 		}
 		return nil, err
 	}
 
-	accessToken, err := s.generateAccessToken(user)
+	accessToken, err := s.generateAccessToken(user, deviceID)
 	if err != nil {
 		return nil, err
 	}
@@ -128,16 +139,65 @@ func (s *Service) Logout(ctx context.Context, rawRefreshToken string) error {
 	return s.repo.RevokeRefreshTokenByHash(ctx, utils.HashToken(rawRefreshToken))
 }
 
-// GetUser fetches the minimal user record by ID.
+// ListSessions returns all active login sessions for the user.
+func (s *Service) ListSessions(ctx context.Context, userID, currentDeviceID string) ([]Session, error) {
+	return s.repo.ListActiveSessions(ctx, userID, currentDeviceID)
+}
+
+// RevokeSession revokes a single session owned by userID and returns the revoked device ID.
+func (s *Service) RevokeSession(ctx context.Context, userID, sessionID string) (string, error) {
+	return s.repo.RevokeSessionByFamily(ctx, userID, sessionID)
+}
+
+// RevokeOtherSessions revokes all active sessions for userID except keepDeviceID.
+func (s *Service) RevokeOtherSessions(ctx context.Context, userID, keepDeviceID string) (int64, error) {
+	return s.repo.RevokeOtherSessions(ctx, userID, keepDeviceID)
+}
+
+// RevokeAllSessions revokes every active session for userID.
+func (s *Service) RevokeAllSessions(ctx context.Context, userID string) (int64, error) {
+	return s.repo.RevokeAllSessions(ctx, userID)
+}
+
+// GetUser fetches the minimal user record and synced preferences by ID.
 func (s *Service) GetUser(ctx context.Context, userID string) (*User, error) {
 	return s.repo.GetUserByID(ctx, userID)
 }
 
-func (s *Service) generateAccessToken(user *User) (string, error) {
-	accessToken, err := utils.GenerateAccessToken(
+// UpdatePreferences validates and persists partial preference updates for cross-device sync.
+func (s *Service) UpdatePreferences(ctx context.Context, userID string, req UpdatePreferencesRequest) (*UserPreferences, error) {
+	var theme *string
+	if req.Theme != nil {
+		normalized := strings.ToLower(strings.TrimSpace(*req.Theme))
+		switch normalized {
+		case "light", "dark", "system":
+			theme = &normalized
+		default:
+			return nil, ErrInvalidTheme
+		}
+	}
+
+	setWorkspace := req.CurrentWorkspace != nil
+	var workspace *string
+	if setWorkspace {
+		trimmed := strings.TrimSpace(*req.CurrentWorkspace)
+		if len(trimmed) > 255 {
+			return nil, ErrInvalidWorkspace
+		}
+		if trimmed != "" {
+			workspace = &trimmed
+		}
+	}
+
+	return s.repo.UpsertUserPreferences(ctx, userID, theme, setWorkspace, workspace)
+}
+
+func (s *Service) generateAccessToken(user *User, deviceID string) (string, error) {
+	accessToken, err := utils.GenerateAccessTokenWithDevice(
 		user.ID,
 		user.Email,
 		"",
+		deviceID,
 		1,
 		s.cfg.JWTAccessSecret,
 		s.cfg.JWTAccessExpiry,

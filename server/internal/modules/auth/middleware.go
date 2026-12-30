@@ -2,9 +2,11 @@ package auth
 
 import (
 	"context"
+	"crypto/subtle"
 	"net/http"
 
 	"devclubxnst.com/cadence/internal/config"
+	"devclubxnst.com/cadence/internal/ratelimit"
 	"devclubxnst.com/cadence/pkg/utils"
 )
 
@@ -12,11 +14,17 @@ type contextKey string
 
 const userClaimsKey contextKey = "user_claims"
 
-// AuthMiddleware verifies Cadence's own HS256 access token from the signed cookie
-// or Authorization Bearer header.
+// AuthMiddleware verifies Cadence's own HS256 access token and strictly enforces that its
+// did claim matches the server-signed _did device cookie on the request.
 func AuthMiddleware(cfg *config.Config, cookieManager *utils.CookieManager) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			deviceID := ratelimit.GetDeviceID(r.Context())
+			if !ratelimit.IsDeviceIDVerified(r.Context()) || deviceID == "" || deviceID == "anonymous" {
+				utils.ErrorJSON(w, http.StatusUnauthorized, "valid device cookie required")
+				return
+			}
+
 			tokenString := utils.ExtractAccessToken(r, cookieManager)
 			if tokenString == "" {
 				utils.ErrorJSON(w, http.StatusUnauthorized, "authentication required")
@@ -26,6 +34,11 @@ func AuthMiddleware(cfg *config.Config, cookieManager *utils.CookieManager) func
 			claims, err := utils.ValidateAccessToken(tokenString, cfg.JWTAccessSecret)
 			if err != nil {
 				utils.ErrorJSON(w, http.StatusUnauthorized, "invalid or expired access token")
+				return
+			}
+
+			if claims.DeviceID == "" || subtle.ConstantTimeCompare([]byte(claims.DeviceID), []byte(deviceID)) != 1 {
+				utils.ErrorJSON(w, http.StatusUnauthorized, "token device mismatch")
 				return
 			}
 

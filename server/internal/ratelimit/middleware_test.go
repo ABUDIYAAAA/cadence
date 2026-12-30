@@ -13,34 +13,62 @@ import (
 	"os"
 
 	"devclubxnst.com/cadence/internal/config"
-	"devclubxnst.com/cadence/pkg/metrics"
 	"devclubxnst.com/cadence/pkg/utils"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/cors"
-	"github.com/joho/godotenv"
 	"github.com/redis/go-redis/v9"
+	"github.com/testcontainers/testcontainers-go"
+	tcredis "github.com/testcontainers/testcontainers-go/modules/redis"
 )
+
+var (
+	sharedRedisOnce sync.Once
+	sharedRedisURL  string
+	sharedRedisCont testcontainers.Container
+	sharedRedisErr  error
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if sharedRedisCont != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_ = sharedRedisCont.Terminate(ctx)
+		cancel()
+	}
+	os.Exit(code)
+}
 
 func newTestRedisWithDB(t *testing.T, db int) *redis.Client {
 	t.Helper()
-	_ = godotenv.Load("../../.env")
-	redisURL := os.Getenv("REDIS_URL")
-	if redisURL == "" {
-		redisURL = "redis://127.0.0.1:6379"
+	sharedRedisOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		cont, err := tcredis.Run(ctx, "redis:7-alpine")
+		if err != nil {
+			sharedRedisErr = fmt.Errorf("start redis testcontainer: %w", err)
+			return
+		}
+		sharedRedisCont = cont
+		connStr, err := cont.ConnectionString(ctx)
+		if err != nil {
+			sharedRedisErr = fmt.Errorf("redis connection string: %w", err)
+			return
+		}
+		sharedRedisURL = connStr
+	})
+	if sharedRedisErr != nil {
+		t.Fatalf("redis testcontainer setup failed: %v", sharedRedisErr)
 	}
-	opts, err := redis.ParseURL(redisURL)
+
+	opts, err := redis.ParseURL(sharedRedisURL)
 	if err != nil {
-		t.Skipf("skipping rate limit Redis test: invalid REDIS_URL: %v", err)
+		t.Fatalf("invalid testcontainer REDIS_URL: %v", err)
 	}
-	// Use specified isolated DB for unit tests
 	opts.DB = db
 
 	client := redis.NewClient(opts)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := client.Ping(ctx).Err(); err != nil {
-		t.Skipf("skipping rate limit Redis test: local Redis not reachable: %v", err)
-	}
 	if err := client.FlushDB(ctx).Err(); err != nil {
 		t.Fatalf("flush test redis db: %v", err)
 	}
@@ -115,7 +143,6 @@ func TestRateLimitMiddleware_CampusNATAndBuckets(t *testing.T) {
 	}
 
 	r := chi.NewRouter()
-	r.Use(metrics.Middleware())
 	r.Use(cors.Handler(cors.Options{
 		AllowedOrigins:   []string{cfg.FrontendURL},
 		AllowedMethods:   []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
@@ -128,9 +155,6 @@ func TestRateLimitMiddleware_CampusNATAndBuckets(t *testing.T) {
 	r.Use(RateLimitMiddleware(limiter, cfg, cookieManager, verifyTestToken))
 
 	r.Get("/api/v3/health", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})
-	r.With(metrics.AuthMiddleware(cfg.MetricsScrapeToken)).Get("/metrics", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
 	r.Post("/api/v1/auth/login", func(w http.ResponseWriter, r *http.Request) {

@@ -6,14 +6,18 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
 	"devclubxnst.com/cadence/internal/config"
+	"devclubxnst.com/cadence/internal/ratelimit"
 	"devclubxnst.com/cadence/pkg/logger"
 	"devclubxnst.com/cadence/pkg/utils"
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 )
 
 const oidcStateCookieName = "oidc_state"
@@ -125,7 +129,21 @@ func (h *Handler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, pair, err := h.service.HandleCallback(r.Context(), codeParam, cookiePayload.Verifier, cookiePayload.Nonce)
+	deviceID := ratelimit.GetDeviceID(r.Context())
+	if !ratelimit.IsDeviceIDVerified(r.Context()) || deviceID == "" || deviceID == "anonymous" {
+		h.respondOrRedirect(w, r, redirectPath, false, "invalid_device", http.StatusUnauthorized, "valid device cookie required", nil)
+		return
+	}
+
+	var userAgent, ipAddress *string
+	if ua := strings.TrimSpace(r.UserAgent()); ua != "" {
+		userAgent = &ua
+	}
+	if ip := extractIP(r.RemoteAddr); ip != "" {
+		ipAddress = &ip
+	}
+
+	user, pair, err := h.service.HandleCallback(r.Context(), codeParam, cookiePayload.Verifier, cookiePayload.Nonce, deviceID, userAgent, ipAddress)
 	if err != nil {
 		status := http.StatusInternalServerError
 		errCode := "auth_failed"
@@ -154,26 +172,28 @@ func (h *Handler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	h.setTokenCookies(w, pair)
 
 	resp := AuthResponse{
-		User: UserResponse{
-			ID:        user.ID,
-			Email:     user.Email,
-			Name:      user.Name,
-			CreatedAt: user.CreatedAt,
-		},
+		User:    toUserResponse(user),
 		Message: "authenticated",
 	}
 	h.respondOrRedirect(w, r, redirectPath, true, "", http.StatusOK, "", &resp)
 }
 
-// HandleRefresh rotates the Cadence-owned refresh token cookie and issues fresh token cookies.
+// HandleRefresh rotates the device-bound Cadence refresh token cookie and issues fresh token cookies.
 func (h *Handler) HandleRefresh(w http.ResponseWriter, r *http.Request) {
+	deviceID := ratelimit.GetDeviceID(r.Context())
+	if !ratelimit.IsDeviceIDVerified(r.Context()) || deviceID == "" || deviceID == "anonymous" {
+		h.clearAuthCookies(w)
+		utils.ErrorJSON(w, http.StatusUnauthorized, "valid device cookie required")
+		return
+	}
+
 	refreshToken, err := h.cookieManager.GetSignedCookie(r, utils.RefreshTokenCookieName)
 	if err != nil || refreshToken == "" {
 		utils.ErrorJSON(w, http.StatusUnauthorized, "refresh token required")
 		return
 	}
 
-	pair, err := h.service.Refresh(r.Context(), refreshToken)
+	pair, err := h.service.Refresh(r.Context(), refreshToken, deviceID)
 	if err != nil {
 		h.clearAuthCookies(w)
 		utils.ErrorJSON(w, http.StatusUnauthorized, "invalid or expired refresh token")
@@ -211,12 +231,156 @@ func (h *Handler) HandleMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	utils.JSON(w, http.StatusOK, UserResponse{
-		ID:        user.ID,
-		Email:     user.Email,
-		Name:      user.Name,
-		CreatedAt: user.CreatedAt,
+	utils.JSON(w, http.StatusOK, toUserResponse(user))
+}
+
+// HandleUpdatePreferences partially updates the authenticated user's synced preferences.
+func (h *Handler) HandleUpdatePreferences(w http.ResponseWriter, r *http.Request) {
+	userID, ok := GetUserID(r.Context())
+	if !ok || userID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	var req UpdatePreferencesRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+
+	prefs, err := h.service.UpdatePreferences(r.Context(), userID, req)
+	if err != nil {
+		if errors.Is(err, ErrInvalidTheme) || errors.Is(err, ErrInvalidWorkspace) {
+			utils.ErrorJSON(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		utils.ErrorJSON(w, http.StatusInternalServerError, "failed to update preferences")
+		return
+	}
+
+	utils.JSON(w, http.StatusOK, PreferencesResponse{
+		Theme:            prefs.Theme,
+		CurrentWorkspace: prefs.CurrentWorkspace,
 	})
+}
+
+// HandleListSessions returns all active sessions for the authenticated user.
+func (h *Handler) HandleListSessions(w http.ResponseWriter, r *http.Request) {
+	userID, ok := GetUserID(r.Context())
+	if !ok || userID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	sessions, err := h.service.ListSessions(r.Context(), userID, ratelimit.GetDeviceID(r.Context()))
+	if err != nil {
+		utils.ErrorJSON(w, http.StatusInternalServerError, "failed to load sessions")
+		return
+	}
+
+	resp := make([]SessionResponse, 0, len(sessions))
+	for _, s := range sessions {
+		resp = append(resp, SessionResponse{
+			ID:        s.ID,
+			DeviceID:  s.DeviceID,
+			UserAgent: s.UserAgent,
+			IPAddress: s.IPAddress,
+			CreatedAt: s.CreatedAt,
+			ExpiresAt: s.ExpiresAt,
+			IsCurrent: s.IsCurrent,
+		})
+	}
+	utils.JSON(w, http.StatusOK, SessionsResponse{Sessions: resp})
+}
+
+// HandleRevokeSession revokes a specific active session owned by the authenticated user.
+func (h *Handler) HandleRevokeSession(w http.ResponseWriter, r *http.Request) {
+	userID, ok := GetUserID(r.Context())
+	if !ok || userID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	sessionID := chi.URLParam(r, "id")
+	if _, err := uuid.Parse(sessionID); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid session id")
+		return
+	}
+
+	revokedDeviceID, err := h.service.RevokeSession(r.Context(), userID, sessionID)
+	if err != nil {
+		if errors.Is(err, ErrSessionNotFound) {
+			utils.ErrorJSON(w, http.StatusNotFound, "session not found")
+			return
+		}
+		utils.ErrorJSON(w, http.StatusInternalServerError, "failed to revoke session")
+		return
+	}
+
+	currentDeviceID := ratelimit.GetDeviceID(r.Context())
+	if currentDeviceID != "" && subtle.ConstantTimeCompare([]byte(revokedDeviceID), []byte(currentDeviceID)) == 1 {
+		h.clearAuthCookies(w)
+	}
+
+	utils.JSON(w, http.StatusOK, MessageResponse{Message: "session revoked"})
+}
+
+// HandleRevokeSessions revokes all other active sessions, or all sessions when ?include_current=true.
+func (h *Handler) HandleRevokeSessions(w http.ResponseWriter, r *http.Request) {
+	userID, ok := GetUserID(r.Context())
+	if !ok || userID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	includeCurrent := strings.EqualFold(r.URL.Query().Get("include_current"), "true")
+	var (
+		revoked int64
+		err     error
+	)
+	if includeCurrent {
+		revoked, err = h.service.RevokeAllSessions(r.Context(), userID)
+		if err == nil {
+			h.clearAuthCookies(w)
+		}
+	} else {
+		revoked, err = h.service.RevokeOtherSessions(r.Context(), userID, ratelimit.GetDeviceID(r.Context()))
+	}
+	if err != nil {
+		utils.ErrorJSON(w, http.StatusInternalServerError, "failed to revoke sessions")
+		return
+	}
+
+	msg := "other sessions revoked"
+	if includeCurrent {
+		msg = "all sessions revoked"
+	}
+	utils.JSON(w, http.StatusOK, RevokeSessionsResponse{Revoked: revoked, Message: msg})
+}
+
+func extractIP(remoteAddr string) string {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(remoteAddr))
+	if err == nil {
+		return host
+	}
+	return strings.TrimSpace(remoteAddr)
+}
+
+func toUserResponse(user *User) UserResponse {
+	theme := user.Preferences.Theme
+	if theme == "" {
+		theme = DefaultTheme
+	}
+	return UserResponse{
+		ID:    user.ID,
+		Email: user.Email,
+		Name:  user.Name,
+		Preferences: PreferencesResponse{
+			Theme:            theme,
+			CurrentWorkspace: user.Preferences.CurrentWorkspace,
+		},
+		CreatedAt: user.CreatedAt,
+	}
 }
 
 func (h *Handler) setTokenCookies(w http.ResponseWriter, pair *TokenPair) {

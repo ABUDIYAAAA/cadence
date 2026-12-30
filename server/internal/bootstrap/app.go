@@ -2,6 +2,7 @@ package bootstrap
 
 import (
 	"context"
+	"crypto/subtle"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -130,10 +131,17 @@ func NewApplication(ctx context.Context) (*Application, error) {
 		RedirectURI:  cfg.GetKaelRedirectURI(),
 	}, nil).WithLogger(appLogger)
 
-	verifyAccessToken := func(_ context.Context, token string) (string, error) {
+	verifyAccessToken := func(ctx context.Context, token string) (string, error) {
+		deviceID := ratelimit.GetDeviceID(ctx)
+		if !ratelimit.IsDeviceIDVerified(ctx) || deviceID == "" || deviceID == "anonymous" {
+			return "", utils.ErrInvalidToken
+		}
 		claims, err := utils.ValidateAccessToken(token, cfg.JWTAccessSecret)
 		if err != nil {
 			return "", err
+		}
+		if claims.DeviceID == "" || subtle.ConstantTimeCompare([]byte(claims.DeviceID), []byte(deviceID)) != 1 {
+			return "", utils.ErrInvalidToken
 		}
 		return claims.UserID, nil
 	}

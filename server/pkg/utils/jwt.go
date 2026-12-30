@@ -20,16 +20,23 @@ type AccessTokenClaims struct {
 	UserID       string `json:"user_id"`
 	Email        string `json:"email"`
 	Role         string `json:"role"`
+	DeviceID     string `json:"did,omitempty"`
 	TokenVersion int    `json:"token_version"`
 	jwt.RegisteredClaims
 }
 
-// GenerateAccessToken generates a signed HMAC-SHA256 JWT access token.
+// GenerateAccessToken generates a signed HMAC-SHA256 JWT access token without device binding.
 func GenerateAccessToken(userID, email, role string, tokenVersion int, secret string, expiry time.Duration) (string, error) {
+	return GenerateAccessTokenWithDevice(userID, email, role, "", tokenVersion, secret, expiry)
+}
+
+// GenerateAccessTokenWithDevice generates a signed HMAC-SHA256 JWT access token bound to a server-signed device ID.
+func GenerateAccessTokenWithDevice(userID, email, role, deviceID string, tokenVersion int, secret string, expiry time.Duration) (string, error) {
 	claims := AccessTokenClaims{
 		UserID:       userID,
 		Email:        email,
 		Role:         role,
+		DeviceID:     deviceID,
 		TokenVersion: tokenVersion,
 		RegisteredClaims: jwt.RegisteredClaims{
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(expiry)),

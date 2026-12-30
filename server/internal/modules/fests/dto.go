@@ -13,20 +13,36 @@ type CreateFestRequest struct {
 }
 
 type UpdateFestRequest struct {
-	Name      *string    `json:"name,omitempty"`
-	Slug      *string    `json:"slug,omitempty"`
-	StartDate *time.Time `json:"start_date,omitempty"`
-	EndDate   *time.Time `json:"end_date,omitempty"`
+	Name        *string                       `json:"name,omitempty"`
+	Slug        *string                       `json:"slug,omitempty"`
+	StartDate   *time.Time                    `json:"start_date,omitempty"`
+	EndDate     *time.Time                    `json:"end_date,omitempty"`
+	Preferences *UpdateFestPreferencesRequest `json:"preferences,omitempty"`
+	HasStart    bool                          `json:"-"`
+	HasEnd      bool                          `json:"-"`
+}
+
+type UpdateFestPreferencesRequest struct {
+	ShowInDraftToNonOrganisers    *bool `json:"show_in_draft_to_non_organisers,omitempty"`
+	ShowInArchivedToNonOrganisers *bool `json:"show_in_archived_to_non_organisers,omitempty"`
+}
+
+type FestPreferencesResponse struct {
+	ShowInDraftToNonOrganisers    bool      `json:"show_in_draft_to_non_organisers"`
+	ShowInArchivedToNonOrganisers bool      `json:"show_in_archived_to_non_organisers"`
+	UpdatedAt                     time.Time `json:"updated_at"`
 }
 
 type AddMemberRequest struct {
 	Email    string   `json:"email"`
 	Name     *string  `json:"name,omitempty"`
+	RoleID   *string  `json:"role_id,omitempty"`
 	RoleIDs  []string `json:"role_ids,omitempty"`
 	GroupIDs []string `json:"group_ids,omitempty"`
 }
 
 type UpdateMemberRolesRequest struct {
+	RoleID   *string  `json:"role_id,omitempty"`
 	RoleIDs  []string `json:"role_ids,omitempty"`
 	GroupIDs []string `json:"group_ids,omitempty"`
 }
@@ -34,6 +50,7 @@ type UpdateMemberRolesRequest struct {
 type BulkAddMemberItem struct {
 	Email    string   `json:"email"`
 	Name     string   `json:"name,omitempty"`
+	RoleID   *string  `json:"role_id,omitempty"`
 	RoleIDs  []string `json:"role_ids,omitempty"`
 	GroupIDs []string `json:"group_ids,omitempty"`
 }
@@ -100,17 +117,18 @@ type CheckSlugResponse struct {
 }
 
 type FestResponse struct {
-	ID         string     `json:"id"`
-	Slug       string     `json:"slug"`
-	Name       string     `json:"name"`
-	LogoURL    *string    `json:"logo_url"`
-	LogoStatus string     `json:"logo_status"`
-	StartDate  *time.Time `json:"start_date"`
-	EndDate    *time.Time `json:"end_date"`
-	Status     string     `json:"status"`
-	OwnerID    string     `json:"owner_id"`
-	CreatedAt  time.Time  `json:"created_at"`
-	UpdatedAt  time.Time  `json:"updated_at"`
+	ID          string                  `json:"id"`
+	Slug        string                  `json:"slug"`
+	Name        string                  `json:"name"`
+	LogoURL     *string                 `json:"logo_url"`
+	LogoStatus  string                  `json:"logo_status"`
+	StartDate   *time.Time              `json:"start_date"`
+	EndDate     *time.Time              `json:"end_date"`
+	Status      string                  `json:"status"`
+	OwnerID     string                  `json:"owner_id"`
+	Preferences FestPreferencesResponse `json:"preferences"`
+	CreatedAt   time.Time               `json:"created_at"`
+	UpdatedAt   time.Time               `json:"updated_at"`
 }
 
 type MyFestResponse struct {
@@ -144,6 +162,7 @@ type MemberResponse struct {
 	Email     string          `json:"email"`
 	Name      *string         `json:"name,omitempty"`
 	Pending   bool            `json:"pending"`
+	Role      *GroupResponse  `json:"role,omitempty"`
 	Groups    []GroupResponse `json:"groups"`
 	CreatedAt time.Time       `json:"created_at"`
 }

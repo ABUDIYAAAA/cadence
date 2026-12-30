@@ -2,7 +2,7 @@
 
 import React from "react";
 import Link from "next/link";
-import { ArrowLeft, Shield, Users } from "lucide-react";
+import { ArrowLeft, FileText, Shield, Users } from "lucide-react";
 import { useFestWorkspace } from "@/providers/fest-workspace-provider";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -21,8 +21,9 @@ export default function WorkspacePageClient() {
     isOwner,
     isOrganiser,
     groups,
-    canManageMembers,
-    canManageRoles,
+    canReadMembers,
+    canReadRoles,
+    canReadAuditLogs,
   } = useFestWorkspace();
 
   const roleLabel = isOwner
@@ -53,19 +54,27 @@ export default function WorkspacePageClient() {
           </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-wrap items-center gap-2">
-          {canManageMembers && (
+          {canReadMembers && (
             <Link href={`/fests/${encodeURIComponent(slug)}/members`}>
               <Button variant="primary" size="sm" className="gap-1.5 text-xs">
                 <Users className="h-3.5 w-3.5" />
-                <span>Manage Members</span>
+                <span>Members</span>
               </Button>
             </Link>
           )}
-          {canManageRoles && (
+          {canReadRoles && (
             <Link href={`/fests/${encodeURIComponent(slug)}/roles`}>
               <Button variant="outline" size="sm" className="gap-1.5 text-xs">
                 <Shield className="h-3.5 w-3.5" />
-                <span>Manage Roles</span>
+                <span>Roles</span>
+              </Button>
+            </Link>
+          )}
+          {canReadAuditLogs && (
+            <Link href={`/fests/${encodeURIComponent(slug)}/audit`}>
+              <Button variant="outline" size="sm" className="gap-1.5 text-xs">
+                <FileText className="h-3.5 w-3.5" />
+                <span>Audit Logs</span>
               </Button>
             </Link>
           )}

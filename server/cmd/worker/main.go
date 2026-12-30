@@ -14,6 +14,7 @@ import (
 	"devclubxnst.com/cadence/internal/database"
 	"devclubxnst.com/cadence/internal/media"
 	"devclubxnst.com/cadence/internal/modules/audit"
+	"devclubxnst.com/cadence/internal/modules/events"
 	"devclubxnst.com/cadence/internal/modules/fests"
 	"devclubxnst.com/cadence/internal/outbox"
 	"devclubxnst.com/cadence/internal/storage"
@@ -114,7 +115,12 @@ func main() {
 			log.Fatalf("Failed to init media R2 store: %v", err)
 		}
 		festsRepo := fests.NewRepository(dbPool, nil, nil)
-		reg.Register(media.NewWorker(mediaBroker, mediaStore, festsRepo, concurrency, appLogger))
+		eventsRepo := events.NewRepository(dbPool, nil, nil)
+		reg.Register(media.NewMultiWorker(mediaBroker, mediaStore, map[string]media.ImageUpdater{
+			media.KindFestLogo:    media.AdaptFestLogoUpdater(festsRepo),
+			media.KindSponsorLogo: festsRepo.SponsorLogoUpdater(),
+			media.KindEventBanner: eventsRepo.BannerUpdater(),
+		}, concurrency, appLogger))
 	} else {
 		appLogger.Info("media worker not registered: R2_MEDIA_BUCKET not configured")
 	}

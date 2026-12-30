@@ -18,6 +18,7 @@ import { resolveMediaUrl } from "@/lib/api-client";
 import { getWorkspaceRoute } from "@/lib/oauth-callback";
 import { apiErrorMessage } from "@/lib/utils";
 import type { FestResponse, FestStatus, MyFestResponse } from "@/types/fests";
+import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -362,6 +363,29 @@ export default function FestsPageClient() {
                     item.is_owner || item.permissions.includes("fest.delete");
                   const logoSrc = resolveMediaUrl(item.logo_url);
 
+                  const rowActions: ActionMenuItem[] = [
+                    {
+                      label:
+                        selectingSlug === item.slug
+                          ? "Opening..."
+                          : "Open workspace",
+                      icon: ArrowRight,
+                      disabled: selectingSlug === item.slug,
+                      onClick: () => void handleOpenFest(item.slug),
+                    },
+                  ];
+                  if (canDelete) {
+                    rowActions.push({
+                      label: "Delete fest",
+                      icon: Trash2,
+                      variant: "danger",
+                      onClick: () => {
+                        setDeleteConfirmName("");
+                        setDeletingFest(item);
+                      },
+                    });
+                  }
+
                   return (
                     <TableRow
                       key={item.id}
@@ -421,34 +445,10 @@ export default function FestsPageClient() {
                         className="text-right whitespace-nowrap"
                         onClick={(e) => e.stopPropagation()}
                       >
-                        <div className="inline-flex items-center justify-end gap-1.5">
-                          <Button
-                            variant="outline"
-                            size="sm"
-                            type="button"
-                            isLoading={selectingSlug === item.slug}
-                            onClick={() => void handleOpenFest(item.slug)}
-                            className="h-8 px-2.5 text-xs gap-1 font-medium"
-                          >
-                            <span>Open</span>
-                            <ArrowRight className="h-3 w-3 text-[var(--ink-tertiary)] transition-transform duration-150 group-hover:translate-x-0.5 group-hover:text-[var(--ink-primary)]" />
-                          </Button>
-
-                          {canDelete && (
-                            <button
-                              type="button"
-                              aria-label={`Delete ${item.name}`}
-                              title="Delete fest"
-                              className="flex h-8 w-8 items-center justify-center rounded-[8px] text-[var(--ink-tertiary)] hover:text-[var(--color-coral)] hover:bg-[var(--color-coral-dim)] transition-colors cursor-pointer"
-                              onClick={() => {
-                                setDeleteConfirmName("");
-                                setDeletingFest(item);
-                              }}
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          )}
-                        </div>
+                        <ActionMenu
+                          items={rowActions}
+                          label={`Actions for ${item.name}`}
+                        />
                       </TableCell>
                     </TableRow>
                   );

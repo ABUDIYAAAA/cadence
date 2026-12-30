@@ -22,8 +22,15 @@ interface FestWorkspaceContextType {
   groups: string[];
   permissions: string[];
   hasPermission: (perm: FestPermission) => boolean;
-  canManageMembers: boolean;
-  canManageRoles: boolean;
+  canReadMembers: boolean;
+  canAddMembers: boolean;
+  canUpdateMembers: boolean;
+  canRemoveMembers: boolean;
+  canReadRoles: boolean;
+  canCreateRoles: boolean;
+  canUpdateRoles: boolean;
+  canDeleteRoles: boolean;
+  canReadAuditLogs: boolean;
 }
 
 const FestWorkspaceContext = createContext<
@@ -87,8 +94,15 @@ export function FestWorkspaceProvider({
     [fest, permissionSet]
   );
 
-  const canManageMembers = hasPermission("fest.members.manage");
-  const canManageRoles = hasPermission("fest.groups.manage");
+  const canReadMembers = hasPermission("fest.members.read");
+  const canAddMembers = hasPermission("fest.members.add");
+  const canUpdateMembers = hasPermission("fest.members.update");
+  const canRemoveMembers = hasPermission("fest.members.remove");
+  const canReadRoles = hasPermission("fest.roles.read");
+  const canCreateRoles = hasPermission("fest.roles.create");
+  const canUpdateRoles = hasPermission("fest.roles.update");
+  const canDeleteRoles = hasPermission("fest.roles.delete");
+  const canReadAuditLogs = hasPermission("fest.audit.read");
 
   const value = useMemo<FestWorkspaceContextType>(
     () => ({
@@ -101,8 +115,15 @@ export function FestWorkspaceProvider({
       groups,
       permissions,
       hasPermission,
-      canManageMembers,
-      canManageRoles,
+      canReadMembers,
+      canAddMembers,
+      canUpdateMembers,
+      canRemoveMembers,
+      canReadRoles,
+      canCreateRoles,
+      canUpdateRoles,
+      canDeleteRoles,
+      canReadAuditLogs,
     }),
     [
       slug,
@@ -115,8 +136,15 @@ export function FestWorkspaceProvider({
       groups,
       permissions,
       hasPermission,
-      canManageMembers,
-      canManageRoles,
+      canReadMembers,
+      canAddMembers,
+      canUpdateMembers,
+      canRemoveMembers,
+      canReadRoles,
+      canCreateRoles,
+      canUpdateRoles,
+      canDeleteRoles,
+      canReadAuditLogs,
     ]
   );
 

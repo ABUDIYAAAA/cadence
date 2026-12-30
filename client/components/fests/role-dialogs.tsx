@@ -5,7 +5,7 @@ import { Check } from "lucide-react";
 import type {
   CreateRoleRequest,
   GroupResponse,
-  PermissionResponse,
+  PermissionCategoryResponse,
   UpdateRoleRequest,
 } from "@/types/fests";
 import { apiErrorMessage } from "@/lib/utils";
@@ -15,13 +15,13 @@ import { Dialog } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 
 /* -------------------------------------------------------------------------- */
-/* Create / Edit Role Dialog                                                  */
+/* Create / Edit Role Dialog (Categorized Permissions)                        */
 /* -------------------------------------------------------------------------- */
 
 function RoleFormDialogInner({
   mode,
   initialRole,
-  permissions,
+  categories,
   onClose,
   onCreate,
   onUpdate,
@@ -29,7 +29,7 @@ function RoleFormDialogInner({
 }: {
   mode: "create" | "edit";
   initialRole: GroupResponse | null;
-  permissions: PermissionResponse[];
+  categories: PermissionCategoryResponse[];
   onClose: () => void;
   onCreate?: (payload: CreateRoleRequest) => Promise<unknown>;
   onUpdate?: (roleId: string, payload: UpdateRoleRequest) => Promise<unknown>;
@@ -44,12 +44,27 @@ function RoleFormDialogInner({
   );
   const [error, setError] = useState<string | null>(null);
 
+  const allKeys = useMemo(
+    () => categories.flatMap((c) => c.permissions.map((p) => p.key)),
+    [categories]
+  );
   const selectedSet = useMemo(() => new Set(selectedPerms), [selectedPerms]);
 
   const togglePerm = (key: string) => {
     setSelectedPerms((prev) =>
       prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
     );
+  };
+
+  const toggleCategory = (category: PermissionCategoryResponse) => {
+    const keys = category.permissions.map((p) => p.key);
+    const allSelected = keys.every((k) => selectedSet.has(k));
+    if (allSelected) {
+      const removeSet = new Set(keys);
+      setSelectedPerms((prev) => prev.filter((k) => !removeSet.has(k)));
+    } else {
+      setSelectedPerms((prev) => Array.from(new Set([...prev, ...keys])));
+    }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -138,20 +153,18 @@ function RoleFormDialogInner({
         </div>
       </label>
 
-      {/* Permission checklist */}
-      <div className="space-y-2">
+      {/* Categorized Permission Checklist */}
+      <div className="space-y-3">
         <div className="flex items-center justify-between">
           <span className="text-xs font-semibold text-[var(--ink-primary)]">
-            Permissions ({selectedPerms.length}/{permissions.length})
+            Permissions ({selectedPerms.length}/{allKeys.length})
           </span>
-          {permissions.length > 0 && (
+          {allKeys.length > 0 && (
             <div className="flex items-center gap-2 text-[11px]">
               <button
                 type="button"
                 disabled={isPending}
-                onClick={() =>
-                  setSelectedPerms(permissions.map((p) => p.key))
-                }
+                onClick={() => setSelectedPerms(allKeys)}
                 className="text-[var(--color-blue)] hover:underline cursor-pointer disabled:opacity-50"
               >
                 Select all
@@ -169,39 +182,71 @@ function RoleFormDialogInner({
           )}
         </div>
 
-        <div className="space-y-1.5 max-h-60 overflow-y-auto pr-0.5">
-          {permissions.map((perm) => {
-            const checked = selectedSet.has(perm.key);
+        <div className="space-y-3 max-h-72 overflow-y-auto pr-0.5">
+          {categories.map((category) => {
+            const catKeys = category.permissions.map((p) => p.key);
+            const selectedInCat = catKeys.filter((k) =>
+              selectedSet.has(k)
+            ).length;
+            const allInCat =
+              catKeys.length > 0 && selectedInCat === catKeys.length;
+
             return (
-              <button
-                key={perm.key}
-                type="button"
-                disabled={isPending}
-                onClick={() => togglePerm(perm.key)}
-                className={`w-full flex items-start gap-2.5 rounded-[10px] border p-2.5 text-left transition-colors cursor-pointer disabled:opacity-50 ${
-                  checked
-                    ? "border-[var(--color-blue)] bg-[var(--color-blue)]/8"
-                    : "border-[var(--card-line)] bg-[var(--card-solid-subtle)] hover:border-[var(--ink-tertiary)]"
-                }`}
+              <div
+                key={category.key}
+                className="rounded-[12px] border border-[var(--card-line)] bg-[var(--card-solid-subtle)]/50 p-3 space-y-2"
               >
-                <span
-                  className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-[4px] border transition-colors ${
-                    checked
-                      ? "border-[var(--color-blue)] bg-[var(--color-blue)] text-white"
-                      : "border-[var(--card-line)] bg-[var(--card-solid)]"
-                  }`}
-                >
-                  {checked && <Check className="h-3 w-3" />}
-                </span>
-                <div className="min-w-0 flex-1">
-                  <p className="font-mono text-[11px] font-semibold text-[var(--ink-primary)]">
-                    {perm.key}
-                  </p>
-                  <p className="text-[11px] text-[var(--ink-secondary)] mt-0.5">
-                    {perm.description}
-                  </p>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-[var(--ink-secondary)]">
+                    {category.label}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={isPending}
+                    onClick={() => toggleCategory(category)}
+                    className="text-[11px] font-medium text-[var(--color-blue)] hover:underline cursor-pointer disabled:opacity-50"
+                  >
+                    {allInCat ? "Clear" : "Select all"}
+                  </button>
                 </div>
-              </button>
+
+                <div className="space-y-1.5">
+                  {category.permissions.map((perm) => {
+                    const checked = selectedSet.has(perm.key);
+                    return (
+                      <button
+                        key={perm.key}
+                        type="button"
+                        disabled={isPending}
+                        onClick={() => togglePerm(perm.key)}
+                        className={`w-full flex items-start gap-2.5 rounded-[10px] border p-2.5 text-left transition-colors cursor-pointer disabled:opacity-50 ${
+                          checked
+                            ? "border-[var(--color-blue)] bg-[var(--color-blue)]/8"
+                            : "border-[var(--card-line)] bg-[var(--card-solid)] hover:border-[var(--ink-tertiary)]"
+                        }`}
+                      >
+                        <span
+                          className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-[4px] border transition-colors ${
+                            checked
+                              ? "border-[var(--color-blue)] bg-[var(--color-blue)] text-white"
+                              : "border-[var(--card-line)] bg-[var(--card-solid-subtle)]"
+                          }`}
+                        >
+                          {checked && <Check className="h-3 w-3" />}
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <p className="font-mono text-[11px] font-semibold text-[var(--ink-primary)]">
+                            {perm.key}
+                          </p>
+                          <p className="text-[11px] text-[var(--ink-secondary)] mt-0.5">
+                            {perm.description}
+                          </p>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             );
           })}
         </div>
@@ -214,7 +259,7 @@ export function RoleFormDialog({
   open,
   mode,
   role,
-  permissions,
+  categories,
   onClose,
   onCreate,
   onUpdate,
@@ -223,7 +268,7 @@ export function RoleFormDialog({
   open: boolean;
   mode: "create" | "edit";
   role: GroupResponse | null;
-  permissions: PermissionResponse[];
+  categories: PermissionCategoryResponse[];
   onClose: () => void;
   onCreate?: (payload: CreateRoleRequest) => Promise<unknown>;
   onUpdate?: (roleId: string, payload: UpdateRoleRequest) => Promise<unknown>;
@@ -269,7 +314,7 @@ export function RoleFormDialog({
           key={role?.id ?? "new-role"}
           mode={mode}
           initialRole={role}
-          permissions={permissions}
+          categories={categories}
           onClose={onClose}
           onCreate={onCreate}
           onUpdate={onUpdate}

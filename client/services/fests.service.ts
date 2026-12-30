@@ -2,6 +2,8 @@ import { apiClient } from "@/lib/api-client";
 import type { SimpleMessageResponse } from "@/types/api";
 import type {
   AddMemberRequest,
+  AuditLogFilter,
+  AuditLogsResponse,
   BulkAddMembersRequest,
   BulkAddMembersResponse,
   CheckSlugResponse,
@@ -127,6 +129,26 @@ export const festsService = {
   ): Promise<SimpleMessageResponse> {
     const { data } = await apiClient.delete<SimpleMessageResponse>(
       `/fests/${encodeURIComponent(slug)}/roles/${encodeURIComponent(roleId)}`
+    );
+    return data;
+  },
+
+  async listAuditLogs(
+    slug: string,
+    filter?: AuditLogFilter
+  ): Promise<AuditLogsResponse> {
+    const params: Record<string, string | number> = {};
+    if (filter?.action) params.action = filter.action;
+    if (filter?.actor_id) params.actor_id = filter.actor_id;
+    if (filter?.target_type) params.target_type = filter.target_type;
+    if (filter?.from) params.from = filter.from;
+    if (filter?.to) params.to = filter.to;
+    if (filter?.limit !== undefined) params.limit = filter.limit;
+    if (filter?.offset !== undefined) params.offset = filter.offset;
+
+    const { data } = await apiClient.get<AuditLogsResponse>(
+      `/fests/${encodeURIComponent(slug)}/audit-logs`,
+      { params }
     );
     return data;
   },

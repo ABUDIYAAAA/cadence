@@ -113,6 +113,60 @@ type FestRoleMetadata struct {
 func (FestRoleMetadata) auditMetadata()       {}
 func (FestRoleMetadata) MetadataKind() string { return "fest_role" }
 
+// FestPreferencesMetadata captures structured details for fest preference updates.
+type FestPreferencesMetadata struct {
+	FestID                         string `json:"fest_id"`
+	Slug                           string `json:"slug"`
+	ShowInDraftToNonOrganisers     bool   `json:"show_in_draft_to_non_organisers"`
+	ShowInArchivedToNonOrganisers  bool   `json:"show_in_archived_to_non_organisers"`
+}
+
+func (FestPreferencesMetadata) auditMetadata()       {}
+func (FestPreferencesMetadata) MetadataKind() string { return "fest_preferences" }
+
+// FestSponsorMetadata captures structured details for fest sponsor CRUD and logo uploads.
+type FestSponsorMetadata struct {
+	FestID    string `json:"fest_id"`
+	Slug      string `json:"slug"`
+	SponsorID string `json:"sponsor_id"`
+	Name      string `json:"name,omitempty"`
+	Title     string `json:"title,omitempty"`
+	JobID     string `json:"job_id,omitempty"`
+}
+
+func (FestSponsorMetadata) auditMetadata()       {}
+func (FestSponsorMetadata) MetadataKind() string { return "fest_sponsor" }
+
+// FestEventMetadata captures structured details for event CRUD and banner uploads.
+type FestEventMetadata struct {
+	FestID    string `json:"fest_id"`
+	Slug      string `json:"slug"`
+	EventID   string `json:"event_id"`
+	EventSlug string `json:"event_slug,omitempty"`
+	Name      string `json:"name,omitempty"`
+	Status    string `json:"status,omitempty"`
+	JobID     string `json:"job_id,omitempty"`
+}
+
+func (FestEventMetadata) auditMetadata()       {}
+func (FestEventMetadata) MetadataKind() string { return "fest_event" }
+
+// FestTeamMetadata captures structured details for event team lifecycle and review actions.
+type FestTeamMetadata struct {
+	FestID       string `json:"fest_id"`
+	Slug         string `json:"slug"`
+	EventID      string `json:"event_id"`
+	EventSlug    string `json:"event_slug,omitempty"`
+	TeamID       string `json:"team_id"`
+	TeamName     string `json:"team_name,omitempty"`
+	Status       string `json:"status,omitempty"`
+	TargetUserID string `json:"target_user_id,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+}
+
+func (FestTeamMetadata) auditMetadata()       {}
+func (FestTeamMetadata) MetadataKind() string { return "fest_team" }
+
 // NewEvent constructs a strongly-typed Event with compile-time checked Metadata.
 func NewEvent[M Metadata](action Action, targetType TargetType, targetID string, description string, meta M) (Event, error) {
 	raw, err := json.Marshal(meta)
@@ -210,6 +264,31 @@ func DecodeMetadata(event Event) (Metadata, error) {
 		var m FestRoleMetadata
 		if err := json.Unmarshal(event.Metadata, &m); err != nil {
 			return nil, fmt.Errorf("decode FestRoleMetadata: %w", err)
+		}
+		return m, nil
+	case ActionFestPreferencesSet:
+		var m FestPreferencesMetadata
+		if err := json.Unmarshal(event.Metadata, &m); err != nil {
+			return nil, fmt.Errorf("decode FestPreferencesMetadata: %w", err)
+		}
+		return m, nil
+	case ActionFestSponsorCreated, ActionFestSponsorUpdated, ActionFestSponsorDeleted, ActionFestSponsorLogoQueued:
+		var m FestSponsorMetadata
+		if err := json.Unmarshal(event.Metadata, &m); err != nil {
+			return nil, fmt.Errorf("decode FestSponsorMetadata: %w", err)
+		}
+		return m, nil
+	case ActionFestEventCreated, ActionFestEventUpdated, ActionFestEventDeleted, ActionFestEventBannerQueued:
+		var m FestEventMetadata
+		if err := json.Unmarshal(event.Metadata, &m); err != nil {
+			return nil, fmt.Errorf("decode FestEventMetadata: %w", err)
+		}
+		return m, nil
+	case ActionFestTeamCreated, ActionFestTeamMemberJoined, ActionFestTeamMemberLeft,
+		ActionFestTeamMemberKicked, ActionFestTeamLeaderTransfer, ActionFestTeamReviewed, ActionFestTeamDisbanded:
+		var m FestTeamMetadata
+		if err := json.Unmarshal(event.Metadata, &m); err != nil {
+			return nil, fmt.Errorf("decode FestTeamMetadata: %w", err)
 		}
 		return m, nil
 	default:

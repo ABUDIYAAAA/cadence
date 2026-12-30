@@ -17,6 +17,7 @@ import (
 const (
 	MaxUploadBytes = 10 << 20 // 10 MiB
 	MaxLogoDim     = 1024     // Cap longest logo side at 1024px
+	MaxBannerDim   = 1920     // Cap longest banner side at 1920px
 )
 
 var (

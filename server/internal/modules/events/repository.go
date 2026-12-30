@@ -1,0 +1,769 @@
+package events
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"devclubxnst.com/cadence/internal/media"
+	"devclubxnst.com/cadence/internal/modules/fests"
+	"devclubxnst.com/cadence/internal/outbox"
+	pkgAudit "devclubxnst.com/cadence/pkg/audit"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+var (
+	ErrEventNotFound         = errors.New("event not found")
+	ErrEventSlugTaken        = errors.New("an event with this slug already exists in this fest")
+	ErrInvalidPOC            = errors.New("all event POCs must be organiser members of this fest")
+	ErrInvalidSponsor        = errors.New("one or more sponsors do not belong to this fest")
+	ErrInvalidAllowedRole    = errors.New("one or more allowed roles do not belong to this fest")
+	ErrTeamNotFound          = errors.New("team not found")
+	ErrTeamNameTaken         = errors.New("a team with this name already exists in this event")
+	ErrInvalidJoinCode       = errors.New("invalid team join code")
+	ErrTeamFull              = errors.New("team has reached its maximum size")
+	ErrTeamLocked            = errors.New("team membership is locked after approval")
+	ErrTeamRejected          = errors.New("cannot modify a rejected team")
+	ErrAlreadyInTeam         = errors.New("user is already a member of this team")
+	ErrMultipleTeamsBlocked  = errors.New("this event does not allow being in more than one team")
+	ErrNotTeamMember         = errors.New("user is not a member of this team")
+	ErrLeaderMustTransfer    = errors.New("team leader must transfer leadership before leaving")
+	ErrCannotKickLeader      = errors.New("cannot kick the team leader; transfer leadership or disband instead")
+	ErrTeamSizeOutOfBounds   = errors.New("team member count does not satisfy event min/max team size")
+	ErrOnlyLeaderOrOrganiser = errors.New("only the team leader or an event organiser can perform this action")
+)
+
+type Repository struct {
+	db           *pgxpool.Pool
+	outboxWriter *outbox.Writer
+	auditor      pkgAudit.Recorder
+}
+
+func NewRepository(db *pgxpool.Pool, outboxWriter *outbox.Writer, auditor pkgAudit.Recorder) *Repository {
+	return &Repository{
+		db:           db,
+		outboxWriter: outboxWriter,
+		auditor:      auditor,
+	}
+}
+
+func (r *Repository) CreateEvent(
+	ctx context.Context,
+	fest *fests.Fest,
+	ev Event,
+	pocMemberIDs, sponsorIDs, allowedEmails, allowedRoleIDs []string,
+) (*Event, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin create event tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var out Event
+	err = tx.QueryRow(ctx, `
+		INSERT INTO events (
+			id, fest_id, slug, name, description, venue, start_time, end_time,
+			status, visibility, participation_mode, can_form_teams,
+			min_team_size, max_team_size, teams_require_approval, allow_multiple_teams, created_by
+		)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+		RETURNING id, fest_id, slug, name, description, venue, start_time, end_time,
+		          banner_url, banner_key, banner_status, status, visibility,
+		          participation_mode, can_form_teams, min_team_size, max_team_size,
+		          teams_require_approval, allow_multiple_teams, created_by, created_at, updated_at
+	`,
+		ev.ID, fest.ID, ev.Slug, ev.Name, ev.Description, ev.Venue, ev.StartTime, ev.EndTime,
+		ev.Status, ev.Visibility, ev.ParticipationMode, ev.CanFormTeams,
+		ev.MinTeamSize, ev.MaxTeamSize, ev.TeamsRequireApproval, ev.AllowMultipleTeams, ev.CreatedBy,
+	).Scan(
+		&out.ID, &out.FestID, &out.Slug, &out.Name, &out.Description, &out.Venue, &out.StartTime, &out.EndTime,
+		&out.BannerURL, &out.BannerKey, &out.BannerStatus, &out.Status, &out.Visibility,
+		&out.ParticipationMode, &out.CanFormTeams, &out.MinTeamSize, &out.MaxTeamSize,
+		&out.TeamsRequireApproval, &out.AllowMultipleTeams, &out.CreatedBy, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if err != nil {
+		return nil, mapPgError(err, "insert event")
+	}
+
+	if err := replacePOCsTx(ctx, tx, fest.ID, fest.OwnerID, out.ID, pocMemberIDs); err != nil {
+		return nil, err
+	}
+	if err := replaceSponsorsTx(ctx, tx, fest.ID, out.ID, sponsorIDs); err != nil {
+		return nil, err
+	}
+	if err := replaceAllowedUsersTx(ctx, tx, out.ID, allowedEmails); err != nil {
+		return nil, err
+	}
+	if err := replaceAllowedRolesTx(ctx, tx, fest.ID, out.ID, allowedRoleIDs); err != nil {
+		return nil, err
+	}
+
+	if err := hydrateEventTx(ctx, tx, &out, true); err != nil {
+		return nil, err
+	}
+
+	if r.auditor != nil {
+		aev, err := pkgAudit.NewEvent(
+			pkgAudit.ActionFestEventCreated,
+			pkgAudit.TargetFestEvent,
+			out.ID,
+			fmt.Sprintf("Created event %s in fest %s", out.Name, fest.Name),
+			pkgAudit.FestEventMetadata{FestID: fest.ID, Slug: fest.Slug, EventID: out.ID, EventSlug: out.Slug, Name: out.Name, Status: out.Status},
+		)
+		if err != nil {
+			return nil, err
+		}
+		if err := r.auditor.RecordTx(ctx, tx, aev); err != nil {
+			return nil, fmt.Errorf("record event create audit: %w", err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit create event tx: %w", err)
+	}
+	return &out, nil
+}
+
+func (r *Repository) GetEventBySlug(ctx context.Context, festID, eventSlug string, includeAllowlist bool) (*Event, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin get event tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var out Event
+	err = tx.QueryRow(ctx, `
+		SELECT id, fest_id, slug, name, description, venue, start_time, end_time,
+		       banner_url, banner_key, banner_status, status, visibility,
+		       participation_mode, can_form_teams, min_team_size, max_team_size,
+		       teams_require_approval, allow_multiple_teams, created_by, created_at, updated_at
+		FROM events
+		WHERE fest_id = $1 AND slug = $2
+	`, festID, eventSlug).Scan(
+		&out.ID, &out.FestID, &out.Slug, &out.Name, &out.Description, &out.Venue, &out.StartTime, &out.EndTime,
+		&out.BannerURL, &out.BannerKey, &out.BannerStatus, &out.Status, &out.Visibility,
+		&out.ParticipationMode, &out.CanFormTeams, &out.MinTeamSize, &out.MaxTeamSize,
+		&out.TeamsRequireApproval, &out.AllowMultipleTeams, &out.CreatedBy, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrEventNotFound
+		}
+		return nil, fmt.Errorf("get event by slug: %w", err)
+	}
+
+	if err := hydrateEventTx(ctx, tx, &out, includeAllowlist); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (r *Repository) ListEvents(ctx context.Context, festID, statusFilter string, includeAll bool, userID, userEmail string) ([]Event, error) {
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if includeAll {
+		if statusFilter != "" {
+			rows, err = r.db.Query(ctx, `
+				SELECT id, fest_id, slug, name, description, venue, start_time, end_time,
+				       banner_url, banner_key, banner_status, status, visibility,
+				       participation_mode, can_form_teams, min_team_size, max_team_size,
+				       teams_require_approval, allow_multiple_teams, created_by, created_at, updated_at
+				FROM events
+				WHERE fest_id = $1 AND status = $2
+				ORDER BY start_time ASC, created_at ASC
+			`, festID, statusFilter)
+		} else {
+			rows, err = r.db.Query(ctx, `
+				SELECT id, fest_id, slug, name, description, venue, start_time, end_time,
+				       banner_url, banner_key, banner_status, status, visibility,
+				       participation_mode, can_form_teams, min_team_size, max_team_size,
+				       teams_require_approval, allow_multiple_teams, created_by, created_at, updated_at
+				FROM events
+				WHERE fest_id = $1
+				ORDER BY start_time ASC, created_at ASC
+			`, festID)
+		}
+	} else {
+		rows, err = r.db.Query(ctx, `
+			SELECT e.id, e.fest_id, e.slug, e.name, e.description, e.venue, e.start_time, e.end_time,
+			       e.banner_url, e.banner_key, e.banner_status, e.status, e.visibility,
+			       e.participation_mode, e.can_form_teams, e.min_team_size, e.max_team_size,
+			       e.teams_require_approval, e.allow_multiple_teams, e.created_by, e.created_at, e.updated_at
+			FROM events e
+			WHERE e.fest_id = $1
+			  AND e.status = 'published'
+			  AND (
+			      e.visibility = 'public'
+			      OR EXISTS (
+			          SELECT 1 FROM event_allowed_users au
+			          WHERE au.event_id = e.id
+			            AND (au.user_id = $2::uuid OR LOWER(au.email) = LOWER($3))
+			      )
+			      OR EXISTS (
+			          SELECT 1
+			          FROM fest_members fm
+			          JOIN fest_member_groups mg ON mg.member_id = fm.id
+			          JOIN event_allowed_roles ar ON ar.group_id = mg.group_id
+			          WHERE ar.event_id = e.id
+			            AND fm.fest_id = $1
+			            AND fm.user_id = $2::uuid
+			      )
+			  )
+			ORDER BY e.start_time ASC, e.created_at ASC
+		`, festID, userID, strings.ToLower(strings.TrimSpace(userEmail)))
+	}
+	if err != nil {
+		return nil, fmt.Errorf("list events: %w", err)
+	}
+	defer rows.Close()
+
+	events := make([]Event, 0)
+	for rows.Next() {
+		var ev Event
+		if err := rows.Scan(
+			&ev.ID, &ev.FestID, &ev.Slug, &ev.Name, &ev.Description, &ev.Venue, &ev.StartTime, &ev.EndTime,
+			&ev.BannerURL, &ev.BannerKey, &ev.BannerStatus, &ev.Status, &ev.Visibility,
+			&ev.ParticipationMode, &ev.CanFormTeams, &ev.MinTeamSize, &ev.MaxTeamSize,
+			&ev.TeamsRequireApproval, &ev.AllowMultipleTeams, &ev.CreatedBy, &ev.CreatedAt, &ev.UpdatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan event: %w", err)
+		}
+		events = append(events, ev)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate events: %w", err)
+	}
+	rows.Close()
+
+	if len(events) == 0 {
+		return events, nil
+	}
+
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin hydrate events tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	for i := range events {
+		if err := hydrateEventTx(ctx, tx, &events[i], includeAll); err != nil {
+			return nil, err
+		}
+	}
+	return events, nil
+}
+
+func (r *Repository) IsUserAllowedForRestrictedEvent(ctx context.Context, festID, eventID, userID, userEmail string) (bool, error) {
+	var ok bool
+	err := r.db.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM event_allowed_users au
+			WHERE au.event_id = $1
+			  AND (au.user_id = $2::uuid OR LOWER(au.email) = LOWER($3))
+		) OR EXISTS (
+			SELECT 1
+			FROM fest_members fm
+			JOIN fest_member_groups mg ON mg.member_id = fm.id
+			JOIN event_allowed_roles ar ON ar.group_id = mg.group_id
+			WHERE ar.event_id = $1
+			  AND fm.fest_id = $4
+			  AND fm.user_id = $2::uuid
+		)
+	`, eventID, userID, strings.ToLower(strings.TrimSpace(userEmail)), festID).Scan(&ok)
+	if err != nil {
+		return false, fmt.Errorf("check restricted event access: %w", err)
+	}
+	return ok, nil
+}
+
+func (r *Repository) UpdateEvent(
+	ctx context.Context,
+	fest *fests.Fest,
+	ev Event,
+	hasPOCs bool, pocMemberIDs []string,
+	hasSponsors bool, sponsorIDs []string,
+	hasAllowedEmails bool, allowedEmails []string,
+	hasAllowedRoles bool, allowedRoleIDs []string,
+) (*Event, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin update event tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var out Event
+	err = tx.QueryRow(ctx, `
+		UPDATE events
+		SET slug = $3,
+		    name = $4,
+		    description = $5,
+		    venue = $6,
+		    start_time = $7,
+		    end_time = $8,
+		    status = $9,
+		    visibility = $10,
+		    participation_mode = $11,
+		    can_form_teams = $12,
+		    min_team_size = $13,
+		    max_team_size = $14,
+		    teams_require_approval = $15,
+		    allow_multiple_teams = $16,
+		    updated_at = CURRENT_TIMESTAMP
+		WHERE id = $1 AND fest_id = $2
+		RETURNING id, fest_id, slug, name, description, venue, start_time, end_time,
+		          banner_url, banner_key, banner_status, status, visibility,
+		          participation_mode, can_form_teams, min_team_size, max_team_size,
+		          teams_require_approval, allow_multiple_teams, created_by, created_at, updated_at
+	`,
+		ev.ID, fest.ID, ev.Slug, ev.Name, ev.Description, ev.Venue, ev.StartTime, ev.EndTime,
+		ev.Status, ev.Visibility, ev.ParticipationMode, ev.CanFormTeams,
+		ev.MinTeamSize, ev.MaxTeamSize, ev.TeamsRequireApproval, ev.AllowMultipleTeams,
+	).Scan(
+		&out.ID, &out.FestID, &out.Slug, &out.Name, &out.Description, &out.Venue, &out.StartTime, &out.EndTime,
+		&out.BannerURL, &out.BannerKey, &out.BannerStatus, &out.Status, &out.Visibility,
+		&out.ParticipationMode, &out.CanFormTeams, &out.MinTeamSize, &out.MaxTeamSize,
+		&out.TeamsRequireApproval, &out.AllowMultipleTeams, &out.CreatedBy, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrEventNotFound
+		}
+		return nil, mapPgError(err, "update event")
+	}
+
+	if hasPOCs {
+		if err := replacePOCsTx(ctx, tx, fest.ID, fest.OwnerID, out.ID, pocMemberIDs); err != nil {
+			return nil, err
+		}
+	}
+	if hasSponsors {
+		if err := replaceSponsorsTx(ctx, tx, fest.ID, out.ID, sponsorIDs); err != nil {
+			return nil, err
+		}
+	}
+	if hasAllowedEmails {
+		if err := replaceAllowedUsersTx(ctx, tx, out.ID, allowedEmails); err != nil {
+			return nil, err
+		}
+	}
+	if hasAllowedRoles {
+		if err := replaceAllowedRolesTx(ctx, tx, fest.ID, out.ID, allowedRoleIDs); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := hydrateEventTx(ctx, tx, &out, true); err != nil {
+		return nil, err
+	}
+
+	if r.auditor != nil {
+		aev, err := pkgAudit.NewEvent(
+			pkgAudit.ActionFestEventUpdated,
+			pkgAudit.TargetFestEvent,
+			out.ID,
+			fmt.Sprintf("Updated event %s in fest %s", out.Name, fest.Name),
+			pkgAudit.FestEventMetadata{FestID: fest.ID, Slug: fest.Slug, EventID: out.ID, EventSlug: out.Slug, Name: out.Name, Status: out.Status},
+		)
+		if err != nil {
+			return nil, err
+		}
+		if err := r.auditor.RecordTx(ctx, tx, aev); err != nil {
+			return nil, fmt.Errorf("record event update audit: %w", err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit update event tx: %w", err)
+	}
+	return &out, nil
+}
+
+func (r *Repository) DeleteEvent(ctx context.Context, fest *fests.Fest, ev *Event) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin delete event tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	tag, err := tx.Exec(ctx, `DELETE FROM events WHERE id = $1 AND fest_id = $2`, ev.ID, fest.ID)
+	if err != nil {
+		return fmt.Errorf("delete event: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrEventNotFound
+	}
+
+	if r.auditor != nil {
+		aev, err := pkgAudit.NewEvent(
+			pkgAudit.ActionFestEventDeleted,
+			pkgAudit.TargetFestEvent,
+			ev.ID,
+			fmt.Sprintf("Deleted event %s from fest %s", ev.Name, fest.Name),
+			pkgAudit.FestEventMetadata{FestID: fest.ID, Slug: fest.Slug, EventID: ev.ID, EventSlug: ev.Slug, Name: ev.Name},
+		)
+		if err != nil {
+			return err
+		}
+		if err := r.auditor.RecordTx(ctx, tx, aev); err != nil {
+			return fmt.Errorf("record event delete audit: %w", err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit delete event tx: %w", err)
+	}
+	return nil
+}
+
+func (r *Repository) EnqueueBannerJob(ctx context.Context, fest *fests.Fest, ev *Event, job media.FestLogoJob) error {
+	if r.outboxWriter == nil {
+		return errors.New("events: outbox writer not configured")
+	}
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin event banner enqueue tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `UPDATE events SET banner_status = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $1`, ev.ID, BannerStatusProcessing); err != nil {
+		return fmt.Errorf("mark event banner processing: %w", err)
+	}
+	if err := r.outboxWriter.EnqueueTx(ctx, tx, job.JobID, media.QueueName, "media.event_banner", job); err != nil {
+		return fmt.Errorf("enqueue event banner job: %w", err)
+	}
+	if r.auditor != nil {
+		aev, err := pkgAudit.NewEvent(
+			pkgAudit.ActionFestEventBannerQueued,
+			pkgAudit.TargetFestEvent,
+			ev.ID,
+			fmt.Sprintf("Queued banner upload for event %s", ev.Name),
+			pkgAudit.FestEventMetadata{FestID: fest.ID, Slug: fest.Slug, EventID: ev.ID, EventSlug: ev.Slug, Name: ev.Name, JobID: job.JobID},
+		)
+		if err != nil {
+			return err
+		}
+		if err := r.auditor.RecordTx(ctx, tx, aev); err != nil {
+			return fmt.Errorf("record event banner audit: %w", err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit event banner enqueue tx: %w", err)
+	}
+	return nil
+}
+
+type eventBannerUpdater struct {
+	repo *Repository
+}
+
+// BannerUpdater returns a media.ImageUpdater for event banners.
+func (r *Repository) BannerUpdater() media.ImageUpdater {
+	return eventBannerUpdater{repo: r}
+}
+
+func (u eventBannerUpdater) MarkImageReady(ctx context.Context, eventID, bannerURL, bannerKey string) error {
+	_, err := u.repo.db.Exec(ctx, `
+		UPDATE events
+		SET banner_url = $2, banner_key = $3, banner_status = $4, updated_at = CURRENT_TIMESTAMP
+		WHERE id = $1
+	`, eventID, bannerURL, bannerKey, BannerStatusReady)
+	if err != nil {
+		return fmt.Errorf("mark event banner ready: %w", err)
+	}
+	return nil
+}
+
+func (u eventBannerUpdater) MarkImageFailed(ctx context.Context, eventID string) error {
+	_, err := u.repo.db.Exec(ctx, `
+		UPDATE events
+		SET banner_status = $2, updated_at = CURRENT_TIMESTAMP
+		WHERE id = $1
+	`, eventID, BannerStatusFailed)
+	if err != nil {
+		return fmt.Errorf("mark event banner failed: %w", err)
+	}
+	return nil
+}
+
+// ClaimPendingAllowlist binds lazy email allowlist entries to userID on Kael sign-in.
+func (r *Repository) ClaimPendingAllowlist(ctx context.Context, userID, email string) (int64, error) {
+	email = strings.ToLower(strings.TrimSpace(email))
+	if userID == "" || email == "" {
+		return 0, nil
+	}
+	tag, err := r.db.Exec(ctx, `
+		UPDATE event_allowed_users
+		SET user_id = $1
+		WHERE LOWER(email) = $2 AND user_id IS NULL
+	`, userID, email)
+	if err != nil {
+		return 0, fmt.Errorf("claim pending event allowlist: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}
+
+// --- Internal helpers ---
+
+func replacePOCsTx(ctx context.Context, tx pgx.Tx, festID, ownerID, eventID string, memberIDs []string) error {
+	if _, err := tx.Exec(ctx, `DELETE FROM event_pocs WHERE event_id = $1`, eventID); err != nil {
+		return fmt.Errorf("clear event pocs: %w", err)
+	}
+	unique := dedupeStrings(memberIDs)
+	if len(unique) == 0 {
+		return nil
+	}
+	var validCount int
+	err := tx.QueryRow(ctx, `
+		SELECT COUNT(DISTINCT fm.id)
+		FROM fest_members fm
+		LEFT JOIN fest_member_groups mg ON mg.member_id = fm.id
+		LEFT JOIN fest_permission_groups g ON g.id = mg.group_id
+		WHERE fm.fest_id = $1
+		  AND fm.id = ANY($2::uuid[])
+		  AND (fm.user_id = $3::uuid OR g.is_organiser = TRUE)
+	`, festID, unique, ownerID).Scan(&validCount)
+	if err != nil {
+		return fmt.Errorf("validate event pocs: %w", err)
+	}
+	if validCount != len(unique) {
+		return ErrInvalidPOC
+	}
+	for _, mid := range unique {
+		if _, err := tx.Exec(ctx, `INSERT INTO event_pocs (event_id, member_id) VALUES ($1, $2)`, eventID, mid); err != nil {
+			return fmt.Errorf("insert event poc: %w", err)
+		}
+	}
+	return nil
+}
+
+func replaceSponsorsTx(ctx context.Context, tx pgx.Tx, festID, eventID string, sponsorIDs []string) error {
+	if _, err := tx.Exec(ctx, `DELETE FROM event_sponsors WHERE event_id = $1`, eventID); err != nil {
+		return fmt.Errorf("clear event sponsors: %w", err)
+	}
+	unique := dedupeStrings(sponsorIDs)
+	if len(unique) == 0 {
+		return nil
+	}
+	var validCount int
+	if err := tx.QueryRow(ctx, `
+		SELECT COUNT(*) FROM fest_sponsors WHERE fest_id = $1 AND id = ANY($2::uuid[])
+	`, festID, unique).Scan(&validCount); err != nil {
+		return fmt.Errorf("validate event sponsors: %w", err)
+	}
+	if validCount != len(unique) {
+		return ErrInvalidSponsor
+	}
+	for i, sid := range unique {
+		if _, err := tx.Exec(ctx, `INSERT INTO event_sponsors (event_id, sponsor_id, sort_order) VALUES ($1, $2, $3)`, eventID, sid, i); err != nil {
+			return fmt.Errorf("insert event sponsor: %w", err)
+		}
+	}
+	return nil
+}
+
+func replaceAllowedUsersTx(ctx context.Context, tx pgx.Tx, eventID string, emails []string) error {
+	if _, err := tx.Exec(ctx, `DELETE FROM event_allowed_users WHERE event_id = $1`, eventID); err != nil {
+		return fmt.Errorf("clear event allowed users: %w", err)
+	}
+	cleaned := make([]string, 0, len(emails))
+	for _, em := range emails {
+		if e := strings.ToLower(strings.TrimSpace(em)); e != "" {
+			cleaned = append(cleaned, e)
+		}
+	}
+	unique := dedupeStrings(cleaned)
+	if len(unique) == 0 {
+		return nil
+	}
+	userByEmail := make(map[string]string)
+	rows, err := tx.Query(ctx, `SELECT id, LOWER(email) FROM users WHERE LOWER(email) = ANY($1::text[])`, unique)
+	if err != nil {
+		return fmt.Errorf("lookup allowed users: %w", err)
+	}
+	for rows.Next() {
+		var uid, em string
+		if err := rows.Scan(&uid, &em); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan allowed user: %w", err)
+		}
+		userByEmail[em] = uid
+	}
+	rows.Close()
+
+	for _, em := range unique {
+		var uid *string
+		if id, ok := userByEmail[em]; ok {
+			idCopy := id
+			uid = &idCopy
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO event_allowed_users (event_id, user_id, email) VALUES ($1, $2, $3)`, eventID, uid, em); err != nil {
+			return fmt.Errorf("insert event allowed user: %w", err)
+		}
+	}
+	return nil
+}
+
+func replaceAllowedRolesTx(ctx context.Context, tx pgx.Tx, festID, eventID string, roleIDs []string) error {
+	if _, err := tx.Exec(ctx, `DELETE FROM event_allowed_roles WHERE event_id = $1`, eventID); err != nil {
+		return fmt.Errorf("clear event allowed roles: %w", err)
+	}
+	unique := dedupeStrings(roleIDs)
+	if len(unique) == 0 {
+		return nil
+	}
+	var validCount int
+	if err := tx.QueryRow(ctx, `
+		SELECT COUNT(*) FROM fest_permission_groups WHERE fest_id = $1 AND id = ANY($2::uuid[])
+	`, festID, unique).Scan(&validCount); err != nil {
+		return fmt.Errorf("validate event allowed roles: %w", err)
+	}
+	if validCount != len(unique) {
+		return ErrInvalidAllowedRole
+	}
+	for _, gid := range unique {
+		if _, err := tx.Exec(ctx, `INSERT INTO event_allowed_roles (event_id, group_id) VALUES ($1, $2)`, eventID, gid); err != nil {
+			return fmt.Errorf("insert event allowed role: %w", err)
+		}
+	}
+	return nil
+}
+
+func hydrateEventTx(ctx context.Context, tx pgx.Tx, ev *Event, includeAllowlist bool) error {
+	// POCs
+	pocRows, err := tx.Query(ctx, `
+		SELECT fm.id, fm.user_id, fm.email, COALESCE(u.name, fm.invited_name)
+		FROM event_pocs ep
+		JOIN fest_members fm ON fm.id = ep.member_id
+		LEFT JOIN users u ON u.id = fm.user_id
+		WHERE ep.event_id = $1
+		ORDER BY fm.email ASC
+	`, ev.ID)
+	if err != nil {
+		return fmt.Errorf("load event pocs: %w", err)
+	}
+	ev.POCs = make([]POC, 0)
+	for pocRows.Next() {
+		var p POC
+		if err := pocRows.Scan(&p.MemberID, &p.UserID, &p.Email, &p.Name); err != nil {
+			pocRows.Close()
+			return fmt.Errorf("scan event poc: %w", err)
+		}
+		ev.POCs = append(ev.POCs, p)
+	}
+	pocRows.Close()
+	if err := pocRows.Err(); err != nil {
+		return err
+	}
+
+	// Linked sponsors
+	spRows, err := tx.Query(ctx, `
+		SELECT s.id, s.name, s.title, s.website_url, s.logo_url, s.logo_status, es.sort_order
+		FROM event_sponsors es
+		JOIN fest_sponsors s ON s.id = es.sponsor_id
+		WHERE es.event_id = $1
+		ORDER BY es.sort_order ASC, s.sort_order ASC, s.name ASC
+	`, ev.ID)
+	if err != nil {
+		return fmt.Errorf("load event sponsors: %w", err)
+	}
+	ev.Sponsors = make([]LinkedSponsor, 0)
+	for spRows.Next() {
+		var sp LinkedSponsor
+		if err := spRows.Scan(&sp.ID, &sp.Name, &sp.Title, &sp.WebsiteURL, &sp.LogoURL, &sp.LogoStatus, &sp.SortOrder); err != nil {
+			spRows.Close()
+			return fmt.Errorf("scan event sponsor: %w", err)
+		}
+		ev.Sponsors = append(ev.Sponsors, sp)
+	}
+	spRows.Close()
+	if err := spRows.Err(); err != nil {
+		return err
+	}
+
+	if !includeAllowlist {
+		return nil
+	}
+
+	// Allowed users
+	auRows, err := tx.Query(ctx, `
+		SELECT id, user_id, email FROM event_allowed_users WHERE event_id = $1 ORDER BY email ASC
+	`, ev.ID)
+	if err != nil {
+		return fmt.Errorf("load event allowed users: %w", err)
+	}
+	ev.AllowedUsers = make([]AllowedUser, 0)
+	for auRows.Next() {
+		var au AllowedUser
+		if err := auRows.Scan(&au.ID, &au.UserID, &au.Email); err != nil {
+			auRows.Close()
+			return fmt.Errorf("scan event allowed user: %w", err)
+		}
+		au.Pending = au.UserID == nil
+		ev.AllowedUsers = append(ev.AllowedUsers, au)
+	}
+	auRows.Close()
+	if err := auRows.Err(); err != nil {
+		return err
+	}
+
+	// Allowed roles
+	arRows, err := tx.Query(ctx, `
+		SELECT g.id, g.name
+		FROM event_allowed_roles ar
+		JOIN fest_permission_groups g ON g.id = ar.group_id
+		WHERE ar.event_id = $1
+		ORDER BY g.name ASC
+	`, ev.ID)
+	if err != nil {
+		return fmt.Errorf("load event allowed roles: %w", err)
+	}
+	ev.AllowedRoles = make([]AllowedRole, 0)
+	for arRows.Next() {
+		var ar AllowedRole
+		if err := arRows.Scan(&ar.ID, &ar.Name); err != nil {
+			arRows.Close()
+			return fmt.Errorf("scan event allowed role: %w", err)
+		}
+		ev.AllowedRoles = append(ev.AllowedRoles, ar)
+	}
+	arRows.Close()
+	return arRows.Err()
+}
+
+func mapPgError(err error, op string) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+		switch pgErr.ConstraintName {
+		case "uq_events_fest_slug":
+			return ErrEventSlugTaken
+		case "uq_event_teams_event_name":
+			return ErrTeamNameTaken
+		case "uq_event_teams_event_join_code":
+			return ErrInvalidJoinCode
+		}
+	}
+	return fmt.Errorf("%s: %w", op, err)
+}
+
+func dedupeStrings(in []string) []string {
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "" {
+			continue
+		}
+		if _, ok := seen[trimmed]; ok {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
+}

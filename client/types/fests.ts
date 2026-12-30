@@ -7,8 +7,15 @@ export type FestPermission =
   | "fest.update"
   | "fest.delete"
   | "fest.logo.upload"
-  | "fest.members.manage"
-  | "fest.groups.manage"
+  | "fest.members.read"
+  | "fest.members.add"
+  | "fest.members.update"
+  | "fest.members.remove"
+  | "fest.roles.read"
+  | "fest.roles.create"
+  | "fest.roles.update"
+  | "fest.roles.delete"
+  | "fest.audit.read"
   | (string & {});
 
 export interface CreateFestRequest {
@@ -81,8 +88,14 @@ export interface PermissionResponse {
   description: string;
 }
 
-export interface PermissionsResponse {
+export interface PermissionCategoryResponse {
+  key: string;
+  label: string;
   permissions: PermissionResponse[];
+}
+
+export interface PermissionsResponse {
+  categories: PermissionCategoryResponse[];
 }
 
 export interface RolesResponse {
@@ -152,4 +165,37 @@ export interface MembersResponse {
 export interface LogoUploadResponse {
   job_id: string;
   status: LogoStatus;
+}
+
+export interface AuditLogFilter {
+  action?: string;
+  actor_id?: string;
+  target_type?: string;
+  from?: string;
+  to?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface AuditLogResponse {
+  id: string;
+  fest_id: string;
+  actor_id?: string | null;
+  actor_email?: string | null;
+  action: string;
+  target_type: string;
+  target_id?: string | null;
+  description: string;
+  metadata?: Record<string, unknown> | null;
+  device_id?: string | null;
+  user_agent?: string | null;
+  ip_address?: string | null;
+  created_at: string;
+}
+
+export interface AuditLogsResponse {
+  logs: AuditLogResponse[];
+  total: number;
+  limit: number;
+  offset: number;
 }

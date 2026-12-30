@@ -1,0 +1,449 @@
+package events
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/mail"
+	"strings"
+	"time"
+
+	"devclubxnst.com/cadence/internal/media"
+	"devclubxnst.com/cadence/internal/modules/fests"
+	"devclubxnst.com/cadence/internal/storage"
+	"github.com/google/uuid"
+)
+
+var (
+	ErrForbidden              = errors.New("insufficient permissions for this event")
+	ErrInvalidEventName       = errors.New("event name must be between 2 and 200 characters")
+	ErrInvalidEventTimes      = errors.New("event start_time and end_time are required and end_time must be on or after start_time")
+	ErrOutsideFestDates       = errors.New("event timings must fall within the parent fest's start and end dates")
+	ErrInvalidStatus          = errors.New("status must be draft, published, or archived")
+	ErrInvalidVisibility      = errors.New("visibility must be public or restricted")
+	ErrInvalidParticipation   = errors.New("participation_mode must be solo or team")
+	ErrInvalidTeamSizes       = errors.New("min_team_size must be >= 1 and max_team_size >= min_team_size")
+	ErrSoloCannotFormTeams    = errors.New("solo events cannot enable team formation")
+	ErrInvalidAllowedEmail    = errors.New("all allowed_emails must be valid email addresses")
+	ErrMediaNotConfigured     = errors.New("media storage is not configured")
+	ErrInvalidImageType       = errors.New("banner must be a JPEG, PNG, or WebP image")
+	ErrImageTooLarge          = errors.New("banner exceeds maximum size of 10 MB")
+	ErrInvalidTeamName        = errors.New("team name must be between 2 and 120 characters")
+	ErrTeamsDisabled          = errors.New("team formation is not enabled for this event")
+	ErrEventNotPublished      = errors.New("teams can only be created or joined for published events")
+	ErrInvalidReviewStatus    = errors.New("review status must be approved, rejected, or pending")
+)
+
+type Service struct {
+	repo     *Repository
+	festsSvc *fests.Service
+	store    storage.ObjectStore
+}
+
+func NewService(repo *Repository, festsSvc *fests.Service, store storage.ObjectStore) *Service {
+	return &Service{
+		repo:     repo,
+		festsSvc: festsSvc,
+		store:    store,
+	}
+}
+
+func (s *Service) CreateEvent(ctx context.Context, festSlug, userID string, req CreateEventRequest) (*Event, error) {
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestEventsCreate)
+	if err != nil {
+		return nil, mapFestErr(err)
+	}
+
+	name := strings.TrimSpace(req.Name)
+	if len(name) < 2 || len(name) > 200 {
+		return nil, ErrInvalidEventName
+	}
+	if err := validateEventTimes(fest, req.StartTime, req.EndTime); err != nil {
+		return nil, err
+	}
+
+	status := strings.ToLower(strings.TrimSpace(req.Status))
+	if status == "" {
+		status = StatusDraft
+	}
+	if status != StatusDraft && status != StatusPublished && status != StatusArchived {
+		return nil, ErrInvalidStatus
+	}
+
+	visibility := strings.ToLower(strings.TrimSpace(req.Visibility))
+	if visibility == "" {
+		visibility = VisibilityPublic
+	}
+	if visibility != VisibilityPublic && visibility != VisibilityRestricted {
+		return nil, ErrInvalidVisibility
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(req.ParticipationMode))
+	if mode == "" {
+		mode = ParticipationSolo
+	}
+	if mode != ParticipationSolo && mode != ParticipationTeam {
+		return nil, ErrInvalidParticipation
+	}
+
+	canFormTeams := false
+	if req.CanFormTeams != nil {
+		canFormTeams = *req.CanFormTeams
+	} else if mode == ParticipationTeam {
+		canFormTeams = true
+	}
+	if mode == ParticipationSolo && canFormTeams {
+		return nil, ErrSoloCannotFormTeams
+	}
+
+	minSize := 1
+	maxSize := 1
+	if mode == ParticipationTeam {
+		if req.MinTeamSize != nil {
+			minSize = *req.MinTeamSize
+		}
+		if req.MaxTeamSize != nil {
+			maxSize = *req.MaxTeamSize
+		} else {
+			maxSize = max(minSize, 4)
+		}
+	}
+	if minSize < 1 || maxSize < minSize {
+		return nil, ErrInvalidTeamSizes
+	}
+
+	allowedEmails, err := validateEmails(req.AllowedEmails)
+	if err != nil {
+		return nil, err
+	}
+
+	eventID := uuid.NewString()
+	ev := Event{
+		ID:                   eventID,
+		FestID:               fest.ID,
+		Name:                 name,
+		Description:          req.Description,
+		Venue:                strings.TrimSpace(req.Venue),
+		StartTime:            req.StartTime,
+		EndTime:              req.EndTime,
+		Status:               status,
+		Visibility:           visibility,
+		ParticipationMode:    mode,
+		CanFormTeams:         canFormTeams,
+		MinTeamSize:          minSize,
+		MaxTeamSize:          maxSize,
+		TeamsRequireApproval: req.TeamsRequireApproval,
+		AllowMultipleTeams:   req.AllowMultipleTeams,
+		CreatedBy:            userID,
+	}
+
+	if req.Slug != nil && strings.TrimSpace(*req.Slug) != "" {
+		slug := fests.NormalizeSlug(*req.Slug)
+		if err := fests.ValidateSlug(slug); err != nil {
+			return nil, err
+		}
+		ev.Slug = slug
+		return s.repo.CreateEvent(ctx, fest, ev, req.POCMemberIDs, req.SponsorIDs, allowedEmails, req.AllowedRoleIDs)
+	}
+
+	base := fests.Slugify(name)
+	candidates := []string{
+		base,
+		fests.AppendUUIDChunk(base, eventID, 4),
+		fests.AppendUUIDChunk(base, eventID, 8),
+		fests.AppendUUIDChunk(base, eventID, 12),
+		fests.AppendUUIDChunk(base, uuid.NewString(), 12),
+	}
+	var lastErr error
+	for _, cand := range candidates {
+		ev.Slug = cand
+		created, err := s.repo.CreateEvent(ctx, fest, ev, req.POCMemberIDs, req.SponsorIDs, allowedEmails, req.AllowedRoleIDs)
+		if err == nil {
+			return created, nil
+		}
+		if !errors.Is(err, ErrEventSlugTaken) {
+			return nil, err
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+func (s *Service) ListEvents(ctx context.Context, festSlug, userID, userEmail, statusFilter string) ([]Event, error) {
+	fest, access, err := s.festsSvc.GetFestWithAccess(ctx, festSlug, userID)
+	if err != nil {
+		return nil, mapFestErr(err)
+	}
+	canReadAll := access != nil && access.HasPermission(fests.PermFestEventsRead)
+	if !canReadAll {
+		if !isFestVisibleToNonOrganiser(fest, access) {
+			return nil, ErrForbidden
+		}
+	}
+	return s.repo.ListEvents(ctx, fest.ID, strings.ToLower(strings.TrimSpace(statusFilter)), canReadAll, userID, userEmail)
+}
+
+func (s *Service) GetEvent(ctx context.Context, festSlug, eventSlug, userID, userEmail string) (*Event, error) {
+	fest, access, ev, err := s.resolveEventForViewer(ctx, festSlug, eventSlug, userID, userEmail)
+	if err != nil {
+		return nil, err
+	}
+	_ = fest
+	_ = access
+	return ev, nil
+}
+
+func (s *Service) UpdateEvent(ctx context.Context, festSlug, eventSlug, userID string, req UpdateEventRequest) (*Event, error) {
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestEventsUpdate)
+	if err != nil {
+		return nil, mapFestErr(err)
+	}
+	existing, err := s.repo.GetEventBySlug(ctx, fest.ID, fests.NormalizeSlug(eventSlug), true)
+	if err != nil {
+		return nil, err
+	}
+
+	updated := *existing
+	if req.Name != nil {
+		trimmed := strings.TrimSpace(*req.Name)
+		if len(trimmed) < 2 || len(trimmed) > 200 {
+			return nil, ErrInvalidEventName
+		}
+		updated.Name = trimmed
+	}
+	if req.Slug != nil {
+		norm := fests.NormalizeSlug(*req.Slug)
+		if err := fests.ValidateSlug(norm); err != nil {
+			return nil, err
+		}
+		updated.Slug = norm
+	}
+	if req.Description != nil {
+		updated.Description = *req.Description
+	}
+	if req.Venue != nil {
+		updated.Venue = strings.TrimSpace(*req.Venue)
+	}
+	if req.StartTime != nil {
+		updated.StartTime = *req.StartTime
+	}
+	if req.EndTime != nil {
+		updated.EndTime = *req.EndTime
+	}
+	if err := validateEventTimes(fest, updated.StartTime, updated.EndTime); err != nil {
+		return nil, err
+	}
+	if req.Status != nil {
+		st := strings.ToLower(strings.TrimSpace(*req.Status))
+		if st != StatusDraft && st != StatusPublished && st != StatusArchived {
+			return nil, ErrInvalidStatus
+		}
+		updated.Status = st
+	}
+	if req.Visibility != nil {
+		vis := strings.ToLower(strings.TrimSpace(*req.Visibility))
+		if vis != VisibilityPublic && vis != VisibilityRestricted {
+			return nil, ErrInvalidVisibility
+		}
+		updated.Visibility = vis
+	}
+	if req.ParticipationMode != nil {
+		pm := strings.ToLower(strings.TrimSpace(*req.ParticipationMode))
+		if pm != ParticipationSolo && pm != ParticipationTeam {
+			return nil, ErrInvalidParticipation
+		}
+		updated.ParticipationMode = pm
+		if pm == ParticipationSolo {
+			updated.CanFormTeams = false
+			updated.MinTeamSize = 1
+			updated.MaxTeamSize = 1
+		}
+	}
+	if req.CanFormTeams != nil {
+		updated.CanFormTeams = *req.CanFormTeams
+	}
+	if updated.ParticipationMode == ParticipationSolo && updated.CanFormTeams {
+		return nil, ErrSoloCannotFormTeams
+	}
+	if req.MinTeamSize != nil {
+		updated.MinTeamSize = *req.MinTeamSize
+	}
+	if req.MaxTeamSize != nil {
+		updated.MaxTeamSize = *req.MaxTeamSize
+	}
+	if updated.MinTeamSize < 1 || updated.MaxTeamSize < updated.MinTeamSize {
+		return nil, ErrInvalidTeamSizes
+	}
+	if req.TeamsRequireApproval != nil {
+		updated.TeamsRequireApproval = *req.TeamsRequireApproval
+	}
+	if req.AllowMultipleTeams != nil {
+		updated.AllowMultipleTeams = *req.AllowMultipleTeams
+	}
+
+	var allowedEmails []string
+	if req.HasAllowedEmails {
+		allowedEmails, err = validateEmails(req.AllowedEmails)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return s.repo.UpdateEvent(
+		ctx, fest, updated,
+		req.HasPOCs, req.POCMemberIDs,
+		req.HasSponsors, req.SponsorIDs,
+		req.HasAllowedEmails, allowedEmails,
+		req.HasAllowedRoles, req.AllowedRoleIDs,
+	)
+}
+
+func (s *Service) DeleteEvent(ctx context.Context, festSlug, eventSlug, userID string) error {
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestEventsDelete)
+	if err != nil {
+		return mapFestErr(err)
+	}
+	ev, err := s.repo.GetEventBySlug(ctx, fest.ID, fests.NormalizeSlug(eventSlug), false)
+	if err != nil {
+		return err
+	}
+	return s.repo.DeleteEvent(ctx, fest, ev)
+}
+
+func (s *Service) QueueBannerUpload(ctx context.Context, festSlug, eventSlug, userID string, rawBytes []byte) (*BannerUploadResponse, error) {
+	if s.store == nil {
+		return nil, ErrMediaNotConfigured
+	}
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestEventsUpdate)
+	if err != nil {
+		return nil, mapFestErr(err)
+	}
+	ev, err := s.repo.GetEventBySlug(ctx, fest.ID, fests.NormalizeSlug(eventSlug), false)
+	if err != nil {
+		return nil, err
+	}
+	if len(rawBytes) == 0 {
+		return nil, ErrInvalidImageType
+	}
+	if len(rawBytes) > media.MaxUploadBytes {
+		return nil, ErrImageTooLarge
+	}
+	contentType := http.DetectContentType(rawBytes)
+	switch contentType {
+	case "image/jpeg", "image/png", "image/webp":
+	default:
+		return nil, ErrInvalidImageType
+	}
+
+	jobID := uuid.NewString()
+	rawKey := fmt.Sprintf("tmp/fests/%s/events/%s/%s", fest.ID, ev.ID, jobID)
+	if err := s.store.Put(ctx, rawKey, bytes.NewReader(rawBytes), int64(len(rawBytes)), contentType, ""); err != nil {
+		return nil, fmt.Errorf("stage raw event banner: %w", err)
+	}
+
+	prevKey := ""
+	if ev.BannerKey != nil {
+		prevKey = *ev.BannerKey
+	}
+	job := media.FestLogoJob{
+		JobID:           jobID,
+		Kind:            media.KindEventBanner,
+		FestID:          fest.ID,
+		EntityID:        ev.ID,
+		RawKey:          rawKey,
+		PreviousLogoKey: prevKey,
+	}
+	if err := s.repo.EnqueueBannerJob(ctx, fest, ev, job); err != nil {
+		_ = s.store.Delete(ctx, rawKey)
+		return nil, err
+	}
+	return &BannerUploadResponse{JobID: jobID, Status: BannerStatusProcessing}, nil
+}
+
+func (s *Service) ClaimPendingAllowlist(ctx context.Context, userID, email string) error {
+	_, err := s.repo.ClaimPendingAllowlist(ctx, userID, email)
+	return err
+}
+
+func (s *Service) resolveEventForViewer(ctx context.Context, festSlug, eventSlug, userID, userEmail string) (*fests.Fest, *fests.MemberAccess, *Event, error) {
+	fest, access, err := s.festsSvc.GetFestWithAccess(ctx, festSlug, userID)
+	if err != nil {
+		return nil, nil, nil, mapFestErr(err)
+	}
+	canReadAll := access != nil && access.HasPermission(fests.PermFestEventsRead)
+	if !canReadAll && !isFestVisibleToNonOrganiser(fest, access) {
+		return nil, nil, nil, ErrForbidden
+	}
+
+	ev, err := s.repo.GetEventBySlug(ctx, fest.ID, fests.NormalizeSlug(eventSlug), canReadAll)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if canReadAll {
+		return fest, access, ev, nil
+	}
+	if ev.Status != StatusPublished {
+		return nil, nil, nil, ErrEventNotFound
+	}
+	if ev.Visibility == VisibilityRestricted {
+		allowed, err := s.repo.IsUserAllowedForRestrictedEvent(ctx, fest.ID, ev.ID, userID, userEmail)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if !allowed {
+			return nil, nil, nil, ErrForbidden
+		}
+	}
+	return fest, access, ev, nil
+}
+
+func isFestVisibleToNonOrganiser(fest *fests.Fest, access *fests.MemberAccess) bool {
+	if access != nil && (access.IsOwner || access.IsOrganiser) {
+		return true
+	}
+	if fest.Status == fests.StatusDraft && !fest.Preferences.ShowInDraftToNonOrganisers {
+		return false
+	}
+	if fest.Status == fests.StatusArchived && !fest.Preferences.ShowInArchivedToNonOrganisers {
+		return false
+	}
+	return true
+}
+
+func validateEventTimes(fest *fests.Fest, start, end time.Time) error {
+	if start.IsZero() || end.IsZero() || end.Before(start) {
+		return ErrInvalidEventTimes
+	}
+	if fest.StartDate != nil && start.Before(*fest.StartDate) {
+		return ErrOutsideFestDates
+	}
+	if fest.EndDate != nil && end.After(*fest.EndDate) {
+		return ErrOutsideFestDates
+	}
+	return nil
+}
+
+func validateEmails(raw []string) ([]string, error) {
+	out := make([]string, 0, len(raw))
+	for _, em := range raw {
+		trimmed := strings.TrimSpace(em)
+		if trimmed == "" {
+			continue
+		}
+		parsed, err := mail.ParseAddress(trimmed)
+		if err != nil || parsed.Address == "" {
+			return nil, ErrInvalidAllowedEmail
+		}
+		out = append(out, strings.ToLower(strings.TrimSpace(parsed.Address)))
+	}
+	return dedupeStrings(out), nil
+}
+
+func mapFestErr(err error) error {
+	if errors.Is(err, fests.ErrForbidden) {
+		return ErrForbidden
+	}
+	return err
+}

@@ -7,6 +7,7 @@ import {
   Calendar,
   ChevronDown,
   ChevronUp,
+  FileText,
   LayoutDashboard,
   LogOut,
   Shield,
@@ -39,6 +40,7 @@ const EASE_DRAWER = "ease-[cubic-bezier(0.32,0.72,0,1)]";
 function WorkspaceNav({
   overviewItem,
   collapsibleSections,
+  trailingItems,
   openSections,
   onToggleSection,
   activeHref,
@@ -47,6 +49,7 @@ function WorkspaceNav({
 }: {
   overviewItem: NavItem;
   collapsibleSections: CollapsibleNavSection[];
+  trailingItems: NavItem[];
   openSections: Record<string, boolean>;
   onToggleSection: (id: string) => void;
   activeHref: string | null;
@@ -189,6 +192,43 @@ function WorkspaceNav({
               </div>
             )}
           </div>
+        );
+      })}
+      {/* Trailing top-level items (e.g. Audit Logs) */}
+      {trailingItems.map((item) => {
+        const active = item.href === activeHref;
+        const Icon = item.icon;
+        return (
+          <Link
+            key={item.href}
+            href={item.href}
+            onClick={onNavigate}
+            aria-current={active ? "page" : undefined}
+            className={cn(
+              "flex items-center rounded-[14px] outline-none",
+              "focus-visible:ring-2 focus-visible:ring-[var(--color-blue)] focus-visible:ring-offset-0",
+              "transition-[color,background-color,transform] duration-150 active:scale-[0.97]",
+              active
+                ? "bg-[var(--color-dark)] text-[var(--ink-inverse)] shadow-[0_6px_16px_-6px_rgba(10,14,24,0.45)]"
+                : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--card-solid-subtle)]"
+            )}
+            style={{ height: ITEM_H }}
+          >
+            <span
+              className="grid place-items-center shrink-0"
+              style={{ width: ITEM_H, height: ITEM_H }}
+            >
+              <Icon className="h-[18px] w-[18px]" />
+            </span>
+            <span
+              className={cn(
+                labelCls,
+                active ? "font-semibold" : "font-medium"
+              )}
+            >
+              {item.label}
+            </span>
+          </Link>
         );
       })}
     </nav>
@@ -339,8 +379,9 @@ export function WorkspaceSidebar() {
     isOwner,
     isOrganiser,
     groups,
-    canManageMembers,
-    canManageRoles,
+    canReadMembers,
+    canReadRoles,
+    canReadAuditLogs,
   } = useFestWorkspace();
 
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -377,14 +418,14 @@ export function WorkspaceSidebar() {
 
   const collapsibleSections = useMemo<CollapsibleNavSection[]>(() => {
     const userMgmtItems: NavItem[] = [];
-    if (canManageMembers) {
+    if (canReadMembers) {
       userMgmtItems.push({
         label: "Members",
         href: `${baseHref}/members`,
         icon: Users,
       });
     }
-    if (canManageRoles) {
+    if (canReadRoles) {
       userMgmtItems.push({
         label: "Roles",
         href: `${baseHref}/roles`,
@@ -402,12 +443,25 @@ export function WorkspaceSidebar() {
         items: userMgmtItems,
       },
     ];
-  }, [baseHref, canManageMembers, canManageRoles]);
+  }, [baseHref, canReadMembers, canReadRoles]);
+
+  const trailingItems = useMemo<NavItem[]>(() => {
+    const items: NavItem[] = [];
+    if (canReadAuditLogs) {
+      items.push({
+        label: "Audit Logs",
+        href: `${baseHref}/audit`,
+        icon: FileText,
+      });
+    }
+    return items;
+  }, [baseHref, canReadAuditLogs]);
 
   const activeHref = useMemo(() => {
     const allItems = [
       overviewItem,
       ...collapsibleSections.flatMap((s) => s.items),
+      ...trailingItems,
     ];
     const exact = allItems.find((item) => pathname === item.href);
     if (exact) return exact.href;
@@ -415,7 +469,7 @@ export function WorkspaceSidebar() {
       .filter((item) => item.href !== baseHref && pathname.startsWith(item.href))
       .sort((a, b) => b.href.length - a.href.length)[0];
     return prefix?.href ?? (pathname === baseHref ? baseHref : null);
-  }, [overviewItem, collapsibleSections, pathname, baseHref]);
+  }, [overviewItem, collapsibleSections, trailingItems, pathname, baseHref]);
 
   const toggleSection = (id: string) => {
     setOpenSections((prev) => ({ ...prev, [id]: !(prev[id] ?? true) }));
@@ -444,6 +498,7 @@ export function WorkspaceSidebar() {
             <WorkspaceNav
               overviewItem={overviewItem}
               collapsibleSections={collapsibleSections}
+              trailingItems={trailingItems}
               openSections={openSections}
               onToggleSection={toggleSection}
               activeHref={activeHref}
@@ -494,6 +549,7 @@ export function WorkspaceSidebar() {
               <WorkspaceNav
                 overviewItem={overviewItem}
                 collapsibleSections={collapsibleSections}
+                trailingItems={trailingItems}
                 openSections={openSections}
                 onToggleSection={toggleSection}
                 activeHref={activeHref}

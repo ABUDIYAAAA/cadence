@@ -24,9 +24,11 @@ var (
 	ErrMediaNotConfigured = errors.New("media storage is not configured")
 	ErrInvalidImageType   = errors.New("logo must be a JPEG, PNG, or WebP image")
 	ErrImageTooLarge      = errors.New("logo exceeds maximum size of 10 MB")
-	ErrBatchTooLarge      = errors.New("bulk add supports at most 500 members per request")
-	ErrEmptyRoles         = errors.New("at least one role_id is required")
-	ErrInvalidRoleName    = errors.New("role name must be between 2 and 80 characters")
+	ErrBatchTooLarge       = errors.New("bulk add supports at most 500 members per request")
+	ErrEmptyRoles          = errors.New("at least one role_id is required")
+	ErrInvalidRoleName     = errors.New("role name must be between 2 and 80 characters")
+	ErrInvalidSponsorName  = errors.New("sponsor name must be between 2 and 160 characters")
+	ErrInvalidSponsorTitle = errors.New("sponsor title must be between 2 and 120 characters")
 )
 
 type Service struct {
@@ -178,18 +180,37 @@ func (s *Service) UpdateFest(ctx context.Context, slug, userID string, req Updat
 	}
 
 	effStart := fest.StartDate
-	if req.StartDate != nil {
+	if req.HasStart {
 		effStart = req.StartDate
 	}
 	effEnd := fest.EndDate
-	if req.EndDate != nil {
+	if req.HasEnd {
 		effEnd = req.EndDate
 	}
 	if effStart != nil && effEnd != nil && effEnd.Before(*effStart) {
 		return nil, ErrInvalidDates
 	}
 
-	return s.repo.UpdateFest(ctx, fest.ID, name, newSlug, req.StartDate, req.EndDate)
+	return s.repo.UpdateFest(ctx, fest.ID, name, newSlug, req.HasStart, req.StartDate, req.HasEnd, req.EndDate, req.Preferences)
+}
+
+// GetPreferences returns a fest's preferences (requires fest.read).
+func (s *Service) GetPreferences(ctx context.Context, slug, userID string) (*FestPreferences, error) {
+	fest, _, err := s.authorize(ctx, slug, userID, PermFestRead)
+	if err != nil {
+		return nil, err
+	}
+	p := fest.Preferences
+	return &p, nil
+}
+
+// UpdatePreferences updates a fest's preferences (requires fest.update).
+func (s *Service) UpdatePreferences(ctx context.Context, slug, userID string, req UpdateFestPreferencesRequest) (*FestPreferences, error) {
+	fest, _, err := s.authorize(ctx, slug, userID, PermFestUpdate)
+	if err != nil {
+		return nil, err
+	}
+	return s.repo.UpdatePreferences(ctx, fest, req.ShowInDraftToNonOrganisers, req.ShowInArchivedToNonOrganisers)
 }
 
 // DeleteFest deletes a fest if the caller holds fest.delete.
@@ -360,22 +381,22 @@ func (s *Service) AddMember(ctx context.Context, slug, userID string, req AddMem
 			invitedName = &trimmed
 		}
 	}
-	roleIDs := req.RoleIDs
-	if len(roleIDs) == 0 {
-		roleIDs = req.GroupIDs
+	roleIDs, err := resolveSingleRoleIDs(req.RoleID, req.RoleIDs, req.GroupIDs)
+	if err != nil {
+		return nil, err
 	}
 	return s.repo.AddMemberByEmail(ctx, fest, parsed.Address, invitedName, roleIDs)
 }
 
-// UpdateMemberRoles replaces a non-owner member's assigned role/group IDs.
+// UpdateMemberRoles replaces a non-owner member's assigned role (single role per member).
 func (s *Service) UpdateMemberRoles(ctx context.Context, slug, memberID, userID string, req UpdateMemberRolesRequest) (*Member, error) {
 	fest, _, err := s.authorize(ctx, slug, userID, PermFestMembersUpdate)
 	if err != nil {
 		return nil, err
 	}
-	roleIDs := req.RoleIDs
-	if len(roleIDs) == 0 {
-		roleIDs = req.GroupIDs
+	roleIDs, err := resolveSingleRoleIDs(req.RoleID, req.RoleIDs, req.GroupIDs)
+	if err != nil {
+		return nil, err
 	}
 	if len(roleIDs) == 0 {
 		return nil, ErrEmptyRoles
@@ -383,7 +404,7 @@ func (s *Service) UpdateMemberRoles(ctx context.Context, slug, memberID, userID 
 	return s.repo.UpdateMemberGroups(ctx, fest, memberID, roleIDs)
 }
 
-// BulkAddMembers validates and bulk-adds members (emails, names, role_ids) with per-row results.
+// BulkAddMembers validates and bulk-adds members (emails, names, role_id) with per-row results.
 func (s *Service) BulkAddMembers(ctx context.Context, slug, userID string, req BulkAddMembersRequest) (*BulkAddResult, error) {
 	fest, _, err := s.authorize(ctx, slug, userID, PermFestMembersAdd)
 	if err != nil {
@@ -412,9 +433,14 @@ func (s *Service) BulkAddMembers(ctx context.Context, slug, userID string, req B
 			}
 			invitedName = &trimmed
 		}
-		roleIDs := item.RoleIDs
-		if len(roleIDs) == 0 {
-			roleIDs = item.GroupIDs
+		roleIDs, err := resolveSingleRoleIDs(item.RoleID, item.RoleIDs, item.GroupIDs)
+		if err != nil {
+			preErrors = append(preErrors, BulkAddMemberError{
+				Index:  i,
+				Email:  item.Email,
+				Reason: err.Error(),
+			})
+			continue
 		}
 		validRows = append(validRows, BulkAddRow{
 			Index:       i,
@@ -425,6 +451,30 @@ func (s *Service) BulkAddMembers(ctx context.Context, slug, userID string, req B
 	}
 
 	return s.repo.BulkAddMembers(ctx, fest, validRows, preErrors)
+}
+
+func resolveSingleRoleIDs(single *string, roleIDs, groupIDs []string) ([]string, error) {
+	collected := make([]string, 0, 2)
+	if single != nil {
+		if trimmed := strings.TrimSpace(*single); trimmed != "" {
+			collected = append(collected, trimmed)
+		}
+	}
+	for _, id := range roleIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			collected = append(collected, trimmed)
+		}
+	}
+	for _, id := range groupIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			collected = append(collected, trimmed)
+		}
+	}
+	unique := dedupeStrings(collected)
+	if len(unique) > 1 {
+		return nil, ErrMultipleRolesNotAllowed
+	}
+	return unique, nil
 }
 
 // TransferOwnership transfers fest ownership from the current owner to a bound fest member.
@@ -454,6 +504,28 @@ func (s *Service) ClaimPendingMemberships(ctx context.Context, userID, email str
 	return err
 }
 
+// Authorize resolves a fest by slug and verifies that userID holds requiredPerm
+// (also enforcing draft/archived visibility preferences for non-organisers).
+func (s *Service) Authorize(ctx context.Context, slug, userID, requiredPerm string) (*Fest, *MemberAccess, error) {
+	return s.authorize(ctx, slug, userID, requiredPerm)
+}
+
+// GetFestWithAccess resolves a fest by slug and loads userID's membership access (nil if not a member).
+func (s *Service) GetFestWithAccess(ctx context.Context, slug, userID string) (*Fest, *MemberAccess, error) {
+	fest, err := s.repo.GetFestBySlug(ctx, NormalizeSlug(slug))
+	if err != nil {
+		return nil, nil, err
+	}
+	if userID == "" {
+		return fest, nil, nil
+	}
+	access, err := s.repo.GetMemberAccess(ctx, fest, userID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return fest, access, nil
+}
+
 func (s *Service) authorize(ctx context.Context, slug, userID, requiredPerm string) (*Fest, *MemberAccess, error) {
 	fest, err := s.repo.GetFestBySlug(ctx, NormalizeSlug(slug))
 	if err != nil {
@@ -465,6 +537,14 @@ func (s *Service) authorize(ctx context.Context, slug, userID, requiredPerm stri
 	}
 	if access == nil || !access.HasPermission(requiredPerm) {
 		return nil, nil, ErrForbidden
+	}
+	if !access.IsOwner && !access.IsOrganiser {
+		if fest.Status == StatusDraft && !fest.Preferences.ShowInDraftToNonOrganisers {
+			return nil, nil, ErrForbidden
+		}
+		if fest.Status == StatusArchived && !fest.Preferences.ShowInArchivedToNonOrganisers {
+			return nil, nil, ErrForbidden
+		}
 	}
 	return fest, access, nil
 }

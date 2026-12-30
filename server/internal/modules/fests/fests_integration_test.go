@@ -180,7 +180,7 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 			t.Fatalf("expected %d unique slugs from concurrent creates, got %d (%v)", concurrent, len(slugs), slugs)
 		}
 
-		// Verify default roles/groups: owner, organiser, volunteer, and participant.
+		// Verify default roles/groups returned by API: organiser, volunteer, and participant (owner is hidden).
 		gReq := httptest.NewRequest(http.MethodGet, "/api/v3/fests/"+created.Slug+"/groups", nil)
 		authOwner(gReq)
 		gRec := httptest.NewRecorder()
@@ -190,23 +190,23 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 		}
 		var gResp GroupsResponse
 		_ = json.Unmarshal(gRec.Body.Bytes(), &gResp)
-		if len(gResp.Groups) != 4 {
-			t.Fatalf("expected 4 default groups, got %d (%+v)", len(gResp.Groups), gResp.Groups)
+		if len(gResp.Groups) != 3 {
+			t.Fatalf("expected 3 visible default groups (owner hidden), got %d (%+v)", len(gResp.Groups), gResp.Groups)
 		}
 		byName := make(map[string]GroupResponse, len(gResp.Groups))
 		for _, g := range gResp.Groups {
 			if !g.IsSystem {
 				t.Fatalf("expected system group, got %+v", g)
 			}
+			if g.Name == SystemGroupOwner {
+				t.Fatalf("owner role must not appear in roles/groups API")
+			}
 			byName[g.Name] = g
 		}
-		if g, ok := byName[SystemGroupOwner]; !ok || !g.IsOrganiser || len(g.Permissions) != 13 {
-			t.Fatalf("unexpected owner group: %+v", g)
-		}
-		if g, ok := byName[SystemGroupOrganiser]; !ok || !g.IsOrganiser || len(g.Permissions) != 6 {
+		if g, ok := byName[SystemGroupOrganiser]; !ok || !g.IsOrganiser || len(g.Permissions) != 16 {
 			t.Fatalf("unexpected organiser group: %+v", g)
 		}
-		if g, ok := byName[SystemGroupVolunteer]; !ok || !g.IsOrganiser || len(g.Permissions) != 1 || g.Permissions[0] != PermFestRead {
+		if g, ok := byName[SystemGroupVolunteer]; !ok || !g.IsOrganiser || len(g.Permissions) != 4 {
 			t.Fatalf("unexpected volunteer group: %+v", g)
 		}
 		if g, ok := byName[SystemGroupParticipant]; !ok || g.IsOrganiser || len(g.Permissions) != 0 {
@@ -496,7 +496,7 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 		var mf FestResponse
 		_ = json.Unmarshal(cfRec.Body.Bytes(), &mf)
 
-		// Fetch groups to get ownerGroupID and organiserGroupID.
+		// Fetch organiserGroupID from API and internal ownerGroupID from DB (since owner is hidden from /groups).
 		gReq := httptest.NewRequest(http.MethodGet, "/api/v3/fests/"+mf.Slug+"/groups", nil)
 		authOwner(gReq)
 		gRec := httptest.NewRecorder()
@@ -505,12 +505,12 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 		_ = json.Unmarshal(gRec.Body.Bytes(), &gResp)
 		var ownerGroupID, organiserGroupID string
 		for _, g := range gResp.Groups {
-			if g.Name == SystemGroupOwner {
-				ownerGroupID = g.ID
-			}
 			if g.Name == SystemGroupOrganiser {
 				organiserGroupID = g.ID
 			}
+		}
+		if err := env.pgPool.QueryRow(ctx, `SELECT id FROM fest_permission_groups WHERE fest_id = $1 AND is_system = TRUE AND name = $2`, mf.ID, SystemGroupOwner).Scan(&ownerGroupID); err != nil {
+			t.Fatalf("lookup internal owner group id: %v", err)
 		}
 
 		// Seed two bound users: organiser1 and helper1.
@@ -541,7 +541,7 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 
 		// Organiser cannot assign the owner group to helper1 (403).
 		escReq := httptest.NewRequest(http.MethodPatch, "/api/v3/fests/"+mf.Slug+"/members/"+helper1Member.ID,
-			bytes.NewReader([]byte(`{"role_ids":["`+ownerGroupID+`"]}`)))
+			bytes.NewReader([]byte(`{"role_id":"`+ownerGroupID+`"}`)))
 		authOrg1(escReq)
 		escRec := httptest.NewRecorder()
 		r.ServeHTTP(escRec, escReq)
@@ -549,14 +549,40 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 			t.Fatalf("expected 403 when assigning owner group, got %d body=%s", escRec.Code, escRec.Body.String())
 		}
 
-		// Organiser can update helper1's roles to organiserGroupID (200).
+		// Assigning multiple roles to one member is rejected with 400 (single role per member invariant).
+		var volunteerGroupID string
+		for _, g := range gResp.Groups {
+			if g.Name == SystemGroupVolunteer {
+				volunteerGroupID = g.ID
+			}
+		}
+		multiReq := httptest.NewRequest(http.MethodPatch, "/api/v3/fests/"+mf.Slug+"/members/"+helper1Member.ID,
+			bytes.NewReader([]byte(`{"role_ids":["`+organiserGroupID+`","`+volunteerGroupID+`"]}`)))
+		authOrg1(multiReq)
+		multiRec := httptest.NewRecorder()
+		r.ServeHTTP(multiRec, multiReq)
+		if multiRec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 when assigning multiple roles to one member, got %d body=%s", multiRec.Code, multiRec.Body.String())
+		}
+
+		// DB constraint uq_fest_member_groups_member_id also blocks a second role row directly.
+		if _, err := env.pgPool.Exec(ctx, `INSERT INTO fest_member_groups (member_id, group_id) VALUES ($1, $2)`, helper1Member.ID, volunteerGroupID); err == nil {
+			t.Fatal("expected DB UNIQUE(member_id) constraint to reject second role for member")
+		}
+
+		// Organiser can update helper1's single role via role_id (200) and response exposes Role.
 		okRoleReq := httptest.NewRequest(http.MethodPatch, "/api/v3/fests/"+mf.Slug+"/members/"+helper1Member.ID,
-			bytes.NewReader([]byte(`{"role_ids":["`+organiserGroupID+`"]}`)))
+			bytes.NewReader([]byte(`{"role_id":"`+organiserGroupID+`"}`)))
 		authOrg1(okRoleReq)
 		okRoleRec := httptest.NewRecorder()
 		r.ServeHTTP(okRoleRec, okRoleReq)
 		if okRoleRec.Code != http.StatusOK {
-			t.Fatalf("expected 200 updating helper1 roles, got %d body=%s", okRoleRec.Code, okRoleRec.Body.String())
+			t.Fatalf("expected 200 updating helper1 role, got %d body=%s", okRoleRec.Code, okRoleRec.Body.String())
+		}
+		var updatedHelper MemberResponse
+		_ = json.Unmarshal(okRoleRec.Body.Bytes(), &updatedHelper)
+		if updatedHelper.Role == nil || updatedHelper.Role.ID != organiserGroupID {
+			t.Fatalf("expected MemberResponse.Role=%s, got %+v", organiserGroupID, updatedHelper.Role)
 		}
 
 		// Find owner's member ID; organiser cannot remove or modify owner.
@@ -716,8 +742,8 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 		}
 		var pResp PermissionsResponse
 		_ = json.Unmarshal(pRec.Body.Bytes(), &pResp)
-		if len(pResp.Categories) != 4 {
-			t.Fatalf("expected 4 permission categories (fest, members, roles, audit), got %d (%+v)", len(pResp.Categories), pResp.Categories)
+		if len(pResp.Categories) != 7 {
+			t.Fatalf("expected 7 permission categories, got %d (%+v)", len(pResp.Categories), pResp.Categories)
 		}
 		totalPerms := 0
 		for _, cat := range pResp.Categories {
@@ -726,11 +752,11 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 			}
 			totalPerms += len(cat.Permissions)
 		}
-		if totalPerms != 13 {
-			t.Fatalf("expected 13 total granular permissions, got %d", totalPerms)
+		if totalPerms != 23 {
+			t.Fatalf("expected 23 total granular permissions, got %d", totalPerms)
 		}
 
-		// GET /roles returns all 4 default system roles.
+		// GET /roles returns 3 visible default roles (organiser, volunteer, participant); owner is hidden.
 		rReq := httptest.NewRequest(http.MethodGet, "/api/v3/fests/"+rf.Slug+"/roles", nil)
 		authOwner(rReq)
 		rRec := httptest.NewRecorder()
@@ -740,11 +766,14 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 		}
 		var rResp RolesResponse
 		_ = json.Unmarshal(rRec.Body.Bytes(), &rResp)
-		if len(rResp.Roles) != 4 {
-			t.Fatalf("expected 4 default roles, got %d", len(rResp.Roles))
+		if len(rResp.Roles) != 3 {
+			t.Fatalf("expected 3 visible default roles (owner hidden), got %d", len(rResp.Roles))
 		}
-		roleIDs := make(map[string]string, 4)
+		roleIDs := make(map[string]string, 3)
 		for _, role := range rResp.Roles {
+			if role.Name == SystemGroupOwner {
+				t.Fatalf("owner role must not be returned by GET /roles")
+			}
 			roleIDs[role.Name] = role.ID
 		}
 
@@ -790,15 +819,15 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 			t.Fatalf("expected 403 for volunteer adding member, got %d", volAddRec.Code)
 		}
 
-		// Participant: is_organiser=false and permissions=[] in /mine, CANNOT read fest (403).
+		// Participant (non-organiser): hidden from /mine while fest is draft and show_in_draft_to_non_organisers=false.
 		partMine := httptest.NewRequest(http.MethodGet, "/api/v3/fests/mine", nil)
 		authPart(partMine)
 		partMineRec := httptest.NewRecorder()
 		r.ServeHTTP(partMineRec, partMine)
 		var partMineResp MyFestsResponse
 		_ = json.Unmarshal(partMineRec.Body.Bytes(), &partMineResp)
-		if len(partMineResp.Fests) != 1 || partMineResp.Fests[0].IsOrganiser || len(partMineResp.Fests[0].Permissions) != 0 {
-			t.Fatalf("expected participant is_organiser=false & no perms in /mine, got %+v", partMineResp.Fests)
+		if len(partMineResp.Fests) != 0 {
+			t.Fatalf("expected participant to see 0 fests while draft is hidden, got %+v", partMineResp.Fests)
 		}
 		partGet := httptest.NewRequest(http.MethodGet, "/api/v3/fests/"+rf.Slug, nil)
 		authPart(partGet)
@@ -808,21 +837,39 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 			t.Fatalf("expected 403 for participant GET fest, got %d", partGetRec.Code)
 		}
 
-		// System roles cannot be modified or deleted (403).
-		patchSys := httptest.NewRequest(http.MethodPatch, "/api/v3/fests/"+rf.Slug+"/roles/"+roleIDs[SystemGroupVolunteer],
-			bytes.NewReader([]byte(`{"name":"Hacked Volunteer"}`)))
-		authOwner(patchSys)
-		patchSysRec := httptest.NewRecorder()
-		r.ServeHTTP(patchSysRec, patchSys)
-		if patchSysRec.Code != http.StatusForbidden {
-			t.Fatalf("expected 403 when patching system role, got %d", patchSysRec.Code)
+		// Default roles (volunteer/organiser/participant) CAN be edited, while internal owner role CANNOT (403).
+		patchVol := httptest.NewRequest(http.MethodPatch, "/api/v3/fests/"+rf.Slug+"/roles/"+roleIDs[SystemGroupVolunteer],
+			bytes.NewReader([]byte(`{"permissions":["fest.read","fest.members.read"]}`)))
+		authOwner(patchVol)
+		patchVolRec := httptest.NewRecorder()
+		r.ServeHTTP(patchVolRec, patchVol)
+		if patchVolRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 when editing default volunteer role, got %d body=%s", patchVolRec.Code, patchVolRec.Body.String())
 		}
-		delSys := httptest.NewRequest(http.MethodDelete, "/api/v3/fests/"+rf.Slug+"/roles/"+roleIDs[SystemGroupParticipant], nil)
-		authOwner(delSys)
-		delSysRec := httptest.NewRecorder()
-		r.ServeHTTP(delSysRec, delSys)
-		if delSysRec.Code != http.StatusForbidden {
-			t.Fatalf("expected 403 when deleting system role, got %d", delSysRec.Code)
+		var editedVol GroupResponse
+		_ = json.Unmarshal(patchVolRec.Body.Bytes(), &editedVol)
+		if len(editedVol.Permissions) != 2 {
+			t.Fatalf("expected 2 permissions on edited volunteer role, got %v", editedVol.Permissions)
+		}
+
+		var internalOwnerRoleID string
+		if err := env.pgPool.QueryRow(ctx, `SELECT id FROM fest_permission_groups WHERE fest_id = $1 AND is_system = TRUE AND name = $2`, rf.ID, SystemGroupOwner).Scan(&internalOwnerRoleID); err != nil {
+			t.Fatalf("lookup internal owner role id: %v", err)
+		}
+		patchOwnerRole := httptest.NewRequest(http.MethodPatch, "/api/v3/fests/"+rf.Slug+"/roles/"+internalOwnerRoleID,
+			bytes.NewReader([]byte(`{"name":"Hacked Owner"}`)))
+		authOwner(patchOwnerRole)
+		patchOwnerRoleRec := httptest.NewRecorder()
+		r.ServeHTTP(patchOwnerRoleRec, patchOwnerRole)
+		if patchOwnerRoleRec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 when patching owner role, got %d", patchOwnerRoleRec.Code)
+		}
+		delOwnerRole := httptest.NewRequest(http.MethodDelete, "/api/v3/fests/"+rf.Slug+"/roles/"+internalOwnerRoleID, nil)
+		authOwner(delOwnerRole)
+		delOwnerRoleRec := httptest.NewRecorder()
+		r.ServeHTTP(delOwnerRoleRec, delOwnerRole)
+		if delOwnerRoleRec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 when deleting owner role, got %d", delOwnerRoleRec.Code)
 		}
 
 		// Unknown permission rejected (400).
@@ -932,8 +979,8 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 		r.ServeHTTP(rRec2, rReq2)
 		var rResp2 RolesResponse
 		_ = json.Unmarshal(rRec2.Body.Bytes(), &rResp2)
-		if len(rResp2.Roles) != 4 {
-			t.Fatalf("expected 4 roles after deleting custom role, got %d", len(rResp2.Roles))
+		if len(rResp2.Roles) != 3 {
+			t.Fatalf("expected 3 roles after deleting custom role, got %d", len(rResp2.Roles))
 		}
 
 		// Verify all 3 custom role audit events landed in outbox_events.
@@ -1087,6 +1134,143 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 		_ = json.Unmarshal(fltRec.Body.Bytes(), &fltResp)
 		if fltResp.Total != 1 || len(fltResp.Logs) != 1 || fltResp.Logs[0].Action != "fest.create" {
 			t.Fatalf("unexpected filtered audit logs: %+v", fltResp)
+		}
+	})
+
+	// 10. Fest preferences (draft/archived non-organiser visibility) & editing all fest info.
+	t.Run("fest preferences control draft and archived visibility for non-organisers and allow full fest editing", func(t *testing.T) {
+		cfReq := httptest.NewRequest(http.MethodPost, "/api/v3/fests", bytes.NewReader([]byte(`{"name":"Prefs Fest"}`)))
+		authOwner(cfReq)
+		cfRec := httptest.NewRecorder()
+		r.ServeHTTP(cfRec, cfReq)
+		if cfRec.Code != http.StatusCreated {
+			t.Fatalf("create fest status=%d body=%s", cfRec.Code, cfRec.Body.String())
+		}
+		var pf FestResponse
+		_ = json.Unmarshal(cfRec.Body.Bytes(), &pf)
+		if pf.Preferences.ShowInDraftToNonOrganisers || pf.Preferences.ShowInArchivedToNonOrganisers {
+			t.Fatalf("expected default preferences false/false, got %+v", pf.Preferences)
+		}
+
+		// Lookup participant role ID and add a participant user.
+		rolesReq := httptest.NewRequest(http.MethodGet, "/api/v3/fests/"+pf.Slug+"/roles", nil)
+		authOwner(rolesReq)
+		rolesRec := httptest.NewRecorder()
+		r.ServeHTTP(rolesRec, rolesReq)
+		var rolesResp RolesResponse
+		_ = json.Unmarshal(rolesRec.Body.Bytes(), &rolesResp)
+		var partRoleID string
+		for _, rl := range rolesResp.Roles {
+			if rl.Name == SystemGroupParticipant {
+				partRoleID = rl.ID
+			}
+		}
+
+		_, authP := seedUser("pref-part@example.com", "Pref Participant")
+		addP := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+pf.Slug+"/members",
+			bytes.NewReader([]byte(`{"email":"pref-part@example.com","role_id":"`+partRoleID+`"}`)))
+		authOwner(addP)
+		addPRec := httptest.NewRecorder()
+		r.ServeHTTP(addPRec, addP)
+		if addPRec.Code != http.StatusCreated {
+			t.Fatalf("add participant status=%d body=%s", addPRec.Code, addPRec.Body.String())
+		}
+
+		countMine := func(authFn func(*http.Request)) int {
+			req := httptest.NewRequest(http.MethodGet, "/api/v3/fests/mine", nil)
+			authFn(req)
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+			var resp MyFestsResponse
+			_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+			return len(resp.Fests)
+		}
+
+		// Draft hidden by default for non-organiser.
+		if got := countMine(authP); got != 0 {
+			t.Fatalf("expected 0 fests for participant while draft is hidden, got %d", got)
+		}
+
+		// Enable show_in_draft_to_non_organisers via PATCH /preferences -> participant now sees it.
+		pUpd := httptest.NewRequest(http.MethodPatch, "/api/v3/fests/"+pf.Slug+"/preferences",
+			bytes.NewReader([]byte(`{"show_in_draft_to_non_organisers":true}`)))
+		authOwner(pUpd)
+		pUpdRec := httptest.NewRecorder()
+		r.ServeHTTP(pUpdRec, pUpd)
+		if pUpdRec.Code != http.StatusOK {
+			t.Fatalf("patch preferences status=%d body=%s", pUpdRec.Code, pUpdRec.Body.String())
+		}
+		if got := countMine(authP); got != 1 {
+			t.Fatalf("expected 1 fest for participant after enabling draft visibility, got %d", got)
+		}
+
+		// Move fest to archived: hidden again because show_in_archived_to_non_organisers=false.
+		if _, err := env.pgPool.Exec(ctx, `UPDATE fests SET status = 'archived' WHERE id = $1`, pf.ID); err != nil {
+			t.Fatalf("archive fest: %v", err)
+		}
+		if got := countMine(authP); got != 0 {
+			t.Fatalf("expected 0 fests for participant while archived is hidden, got %d", got)
+		}
+
+		// Edit ALL info + inline preferences via PATCH /{slug}, including setting & clearing dates.
+		editAll := httptest.NewRequest(http.MethodPatch, "/api/v3/fests/"+pf.Slug, bytes.NewReader([]byte(`{
+			"name": "Prefs Fest Edited",
+			"slug": "prefs-fest-edited",
+			"start_date": "2026-10-01T00:00:00Z",
+			"end_date": "2026-10-05T00:00:00Z",
+			"preferences": { "show_in_archived_to_non_organisers": true }
+		}`)))
+		authOwner(editAll)
+		editAllRec := httptest.NewRecorder()
+		r.ServeHTTP(editAllRec, editAll)
+		if editAllRec.Code != http.StatusOK {
+			t.Fatalf("patch all fest info status=%d body=%s", editAllRec.Code, editAllRec.Body.String())
+		}
+		var edited FestResponse
+		_ = json.Unmarshal(editAllRec.Body.Bytes(), &edited)
+		if edited.Name != "Prefs Fest Edited" || edited.Slug != "prefs-fest-edited" ||
+			edited.StartDate == nil || edited.EndDate == nil ||
+			!edited.Preferences.ShowInArchivedToNonOrganisers {
+			t.Fatalf("unexpected edited fest: %+v", edited)
+		}
+
+		// Participant now sees the archived fest in /mine.
+		if got := countMine(authP); got != 1 {
+			t.Fatalf("expected 1 fest for participant after enabling archived visibility, got %d", got)
+		}
+
+		// Clearing end_date to null works cleanly.
+		clearEnd := httptest.NewRequest(http.MethodPatch, "/api/v3/fests/"+edited.Slug, bytes.NewReader([]byte(`{"end_date":null}`)))
+		authOwner(clearEnd)
+		clearEndRec := httptest.NewRecorder()
+		r.ServeHTTP(clearEndRec, clearEnd)
+		if clearEndRec.Code != http.StatusOK {
+			t.Fatalf("clear end_date status=%d body=%s", clearEndRec.Code, clearEndRec.Body.String())
+		}
+		var cleared FestResponse
+		_ = json.Unmarshal(clearEndRec.Body.Bytes(), &cleared)
+		if cleared.EndDate != nil || cleared.StartDate == nil {
+			t.Fatalf("expected end_date=nil and start_date preserved, got start=%v end=%v", cleared.StartDate, cleared.EndDate)
+		}
+
+		// GET /preferences returns latest values.
+		getP := httptest.NewRequest(http.MethodGet, "/api/v3/fests/"+edited.Slug+"/preferences", nil)
+		authOwner(getP)
+		getPRec := httptest.NewRecorder()
+		r.ServeHTTP(getPRec, getP)
+		if getPRec.Code != http.StatusOK {
+			t.Fatalf("get preferences status=%d body=%s", getPRec.Code, getPRec.Body.String())
+		}
+		var prefResp FestPreferencesResponse
+		_ = json.Unmarshal(getPRec.Body.Bytes(), &prefResp)
+		if !prefResp.ShowInDraftToNonOrganisers || !prefResp.ShowInArchivedToNonOrganisers {
+			t.Fatalf("expected both visibility flags true, got %+v", prefResp)
+		}
+
+		// Verify fest.preferences_updated audit event landed in outbox_events.
+		var prefAuditCount int
+		if err := env.pgPool.QueryRow(ctx, `SELECT COUNT(*) FROM outbox_events WHERE event_type = 'fest.preferences_updated'`).Scan(&prefAuditCount); err != nil || prefAuditCount < 2 {
+			t.Fatalf("expected >=2 fest.preferences_updated outbox rows, got %d err=%v", prefAuditCount, err)
 		}
 	})
 }

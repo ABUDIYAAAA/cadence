@@ -1,0 +1,161 @@
+package events
+
+import "time"
+
+type CreateEventRequest struct {
+	Name                 string    `json:"name"`
+	Slug                 *string   `json:"slug,omitempty"`
+	Description          string    `json:"description"`
+	Venue                string    `json:"venue"`
+	StartTime            time.Time `json:"start_time"`
+	EndTime              time.Time `json:"end_time"`
+	Status               string    `json:"status,omitempty"`
+	Visibility           string    `json:"visibility,omitempty"`
+	ParticipationMode    string    `json:"participation_mode,omitempty"`
+	CanFormTeams         *bool     `json:"can_form_teams,omitempty"`
+	MinTeamSize          *int      `json:"min_team_size,omitempty"`
+	MaxTeamSize          *int      `json:"max_team_size,omitempty"`
+	TeamsRequireApproval bool      `json:"teams_require_approval,omitempty"`
+	AllowMultipleTeams   bool      `json:"allow_multiple_teams,omitempty"`
+	POCMemberIDs         []string  `json:"poc_member_ids,omitempty"`
+	SponsorIDs           []string  `json:"sponsor_ids,omitempty"`
+	AllowedEmails        []string  `json:"allowed_emails,omitempty"`
+	AllowedRoleIDs       []string  `json:"allowed_role_ids,omitempty"`
+}
+
+type UpdateEventRequest struct {
+	Name                 *string    `json:"name,omitempty"`
+	Slug                 *string    `json:"slug,omitempty"`
+	Description          *string    `json:"description,omitempty"`
+	Venue                *string    `json:"venue,omitempty"`
+	StartTime            *time.Time `json:"start_time,omitempty"`
+	EndTime              *time.Time `json:"end_time,omitempty"`
+	Status               *string    `json:"status,omitempty"`
+	Visibility           *string    `json:"visibility,omitempty"`
+	ParticipationMode    *string    `json:"participation_mode,omitempty"`
+	CanFormTeams         *bool      `json:"can_form_teams,omitempty"`
+	MinTeamSize          *int       `json:"min_team_size,omitempty"`
+	MaxTeamSize          *int       `json:"max_team_size,omitempty"`
+	TeamsRequireApproval *bool      `json:"teams_require_approval,omitempty"`
+	AllowMultipleTeams   *bool      `json:"allow_multiple_teams,omitempty"`
+	POCMemberIDs         []string   `json:"poc_member_ids,omitempty"`
+	SponsorIDs           []string   `json:"sponsor_ids,omitempty"`
+	AllowedEmails        []string   `json:"allowed_emails,omitempty"`
+	AllowedRoleIDs       []string   `json:"allowed_role_ids,omitempty"`
+
+	HasPOCs          bool `json:"-"`
+	HasSponsors      bool `json:"-"`
+	HasAllowedEmails bool `json:"-"`
+	HasAllowedRoles  bool `json:"-"`
+}
+
+type POCResponse struct {
+	MemberID string  `json:"member_id"`
+	UserID   *string `json:"user_id,omitempty"`
+	Email    string  `json:"email"`
+	Name     *string `json:"name,omitempty"`
+}
+
+type LinkedSponsorResponse struct {
+	ID         string  `json:"id"`
+	Name       string  `json:"name"`
+	Title      string  `json:"title"`
+	WebsiteURL *string `json:"website_url"`
+	LogoURL    *string `json:"logo_url"`
+	LogoStatus string  `json:"logo_status"`
+	SortOrder  int     `json:"sort_order"`
+}
+
+type AllowedUserResponse struct {
+	ID      string  `json:"id"`
+	UserID  *string `json:"user_id,omitempty"`
+	Email   string  `json:"email"`
+	Pending bool    `json:"pending"`
+}
+
+type AllowedRoleResponse struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+type EventResponse struct {
+	ID                   string                  `json:"id"`
+	FestID               string                  `json:"fest_id"`
+	Slug                 string                  `json:"slug"`
+	Name                 string                  `json:"name"`
+	Description          string                  `json:"description"`
+	Venue                string                  `json:"venue"`
+	StartTime            time.Time               `json:"start_time"`
+	EndTime              time.Time               `json:"end_time"`
+	BannerURL            *string                 `json:"banner_url"`
+	BannerStatus         string                  `json:"banner_status"`
+	Status               string                  `json:"status"`
+	Visibility           string                  `json:"visibility"`
+	ParticipationMode    string                  `json:"participation_mode"`
+	CanFormTeams         bool                    `json:"can_form_teams"`
+	MinTeamSize          int                     `json:"min_team_size"`
+	MaxTeamSize          int                     `json:"max_team_size"`
+	TeamsRequireApproval bool                    `json:"teams_require_approval"`
+	AllowMultipleTeams   bool                    `json:"allow_multiple_teams"`
+	POCs                 []POCResponse           `json:"pocs"`
+	Sponsors             []LinkedSponsorResponse `json:"sponsors"`
+	AllowedUsers         []AllowedUserResponse   `json:"allowed_users,omitempty"`
+	AllowedRoles         []AllowedRoleResponse   `json:"allowed_roles,omitempty"`
+	CreatedAt            time.Time               `json:"created_at"`
+	UpdatedAt            time.Time               `json:"updated_at"`
+}
+
+type EventsResponse struct {
+	Events []EventResponse `json:"events"`
+}
+
+type BannerUploadResponse struct {
+	JobID  string `json:"job_id"`
+	Status string `json:"status"`
+}
+
+// --- Team DTOs ---
+
+type CreateTeamRequest struct {
+	Name string `json:"name"`
+}
+
+type JoinTeamRequest struct {
+	JoinCode string `json:"join_code"`
+}
+
+type TransferLeaderRequest struct {
+	UserID string `json:"user_id"`
+}
+
+type ReviewTeamRequest struct {
+	Status          string  `json:"status"`
+	RejectionReason *string `json:"rejection_reason,omitempty"`
+}
+
+type TeamMemberResponse struct {
+	UserID   string    `json:"user_id"`
+	Email    string    `json:"email"`
+	Name     string    `json:"name"`
+	IsLeader bool      `json:"is_leader"`
+	JoinedAt time.Time `json:"joined_at"`
+}
+
+type TeamResponse struct {
+	ID              string               `json:"id"`
+	EventID         string               `json:"event_id"`
+	Name            string               `json:"name"`
+	JoinCode        string               `json:"join_code"`
+	LeaderID        string               `json:"leader_id"`
+	Status          string               `json:"status"`
+	RejectionReason *string              `json:"rejection_reason,omitempty"`
+	ReviewedBy      *string              `json:"reviewed_by,omitempty"`
+	ReviewedAt      *time.Time           `json:"reviewed_at,omitempty"`
+	Members         []TeamMemberResponse `json:"members"`
+	CreatedAt       time.Time            `json:"created_at"`
+	UpdatedAt       time.Time            `json:"updated_at"`
+}
+
+type TeamsResponse struct {
+	Teams []TeamResponse `json:"teams"`
+}

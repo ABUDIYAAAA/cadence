@@ -26,6 +26,7 @@ import {
 } from "@/hooks/fests/use-fest-members";
 import { apiErrorMessage } from "@/lib/utils";
 import type { MemberResponse } from "@/types/fests";
+import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -43,11 +44,11 @@ import {
 } from "@/components/ui/table";
 import {
   AddMemberDialog,
-  BulkAddMembersDialog,
   EditMemberRolesDialog,
   RemoveMemberDialog,
   TransferOwnershipDialog,
 } from "@/components/fests/member-dialogs";
+import { BulkImportMembersDialog } from "@/components/fests/bulk-import-members-dialog";
 
 function MembersTableSkeleton() {
   return (
@@ -117,15 +118,19 @@ export default function MembersPageClient() {
     fest,
     isLoading: workspaceLoading,
     isOwner,
-    canManageMembers,
+    canReadMembers,
+    canAddMembers,
+    canUpdateMembers,
+    canRemoveMembers,
+    canReadRoles,
   } = useFestWorkspace();
 
-  // Route guard: redirect members without fest.members.manage to workspace overview
+  // Route guard: redirect members without fest.members.read to workspace overview
   useEffect(() => {
-    if (!workspaceLoading && fest && !canManageMembers) {
+    if (!workspaceLoading && fest && !canReadMembers) {
       router.replace(`/fests/${encodeURIComponent(slug)}`);
     }
-  }, [workspaceLoading, fest, canManageMembers, slug, router]);
+  }, [workspaceLoading, fest, canReadMembers, slug, router]);
 
   const {
     data: members = [],
@@ -135,11 +140,11 @@ export default function MembersPageClient() {
     error,
     refetch,
   } = useFestMembers(slug, {
-    enabled: Boolean(fest) && canManageMembers,
+    enabled: Boolean(fest) && canReadMembers,
   });
 
   const { data: groups = [] } = useFestGroups(slug, {
-    enabled: Boolean(fest) && canManageMembers,
+    enabled: Boolean(fest) && canReadRoles,
   });
 
   const addMember = useAddFestMember(slug);
@@ -185,7 +190,7 @@ export default function MembersPageClient() {
     });
   }, [members, searchQuery, groupFilter, statusFilter]);
 
-  if (workspaceLoading || !fest || !canManageMembers) {
+  if (workspaceLoading || !fest || !canReadMembers) {
     return <AdminTablePageSkeleton showMetrics />;
   }
 
@@ -231,9 +236,6 @@ export default function MembersPageClient() {
             <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-[var(--ink-primary)]">
               Members
             </h1>
-            <Badge variant="subtle" size="sm">
-              {metrics.total} {metrics.total === 1 ? "member" : "members"}
-            </Badge>
             {metrics.pending > 0 && (
               <Badge variant="amber" size="sm">
                 {metrics.pending} pending
@@ -261,7 +263,7 @@ export default function MembersPageClient() {
             <span className="hidden sm:inline">Refresh</span>
           </Button>
 
-          {canManageMembers && (
+          {canAddMembers && (
             <>
               <Button
                 variant="outline"
@@ -391,7 +393,7 @@ export default function MembersPageClient() {
             title="No members yet"
             description="Invite teammates individually or import a CSV list."
             action={
-              canManageMembers ? (
+              canAddMembers ? (
                 <Button
                   variant="primary"
                   size="sm"
@@ -440,14 +442,39 @@ export default function MembersPageClient() {
                   const isSelf = Boolean(
                     user?.id && member.user_id === user.id
                   );
-                  const canEditRoles = canManageMembers && !targetIsOwner;
+                  const canEditRoles = canUpdateMembers && !targetIsOwner;
                   const canRemove =
-                    canManageMembers && !targetIsOwner && !isSelf;
+                    canRemoveMembers && !targetIsOwner && !isSelf;
                   const canTransfer =
                     isOwner &&
                     !targetIsOwner &&
                     !member.pending &&
                     Boolean(member.user_id);
+
+                  const rowActions: ActionMenuItem[] = [];
+                  if (canEditRoles) {
+                    rowActions.push({
+                      label: "Edit roles",
+                      icon: Edit2,
+                      onClick: () => setEditingMember(member),
+                    });
+                  }
+                  if (canTransfer) {
+                    rowActions.push({
+                      label: "Transfer ownership",
+                      icon: ArrowLeftRight,
+                      variant: "warning",
+                      onClick: () => setTransferTarget(member),
+                    });
+                  }
+                  if (canRemove) {
+                    rowActions.push({
+                      label: "Remove member",
+                      icon: Trash2,
+                      variant: "danger",
+                      onClick: () => setRemovingMember(member),
+                    });
+                  }
 
                   return (
                     <TableRow key={member.id}>
@@ -522,49 +549,10 @@ export default function MembersPageClient() {
 
                       {/* Conditional Actions */}
                       <TableCell className="text-right whitespace-nowrap">
-                        <div className="inline-flex items-center justify-end gap-1">
-                          {canTransfer && (
-                            <button
-                              type="button"
-                              aria-label={`Transfer ownership to ${member.email}`}
-                              title="Transfer ownership"
-                              onClick={() => setTransferTarget(member)}
-                              className="flex h-8 w-8 items-center justify-center rounded-[8px] text-[var(--ink-tertiary)] hover:text-[var(--color-amber)] hover:bg-[var(--color-amber-dim)] transition-colors cursor-pointer"
-                            >
-                              <ArrowLeftRight className="h-3.5 w-3.5" />
-                            </button>
-                          )}
-
-                          {canEditRoles && (
-                            <button
-                              type="button"
-                              aria-label={`Edit roles for ${member.email}`}
-                              title="Edit roles"
-                              onClick={() => setEditingMember(member)}
-                              className="flex h-8 w-8 items-center justify-center rounded-[8px] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] hover:bg-[var(--card-solid-subtle)] transition-colors cursor-pointer"
-                            >
-                              <Edit2 className="h-3.5 w-3.5" />
-                            </button>
-                          )}
-
-                          {canRemove && (
-                            <button
-                              type="button"
-                              aria-label={`Remove ${member.email}`}
-                              title="Remove member"
-                              onClick={() => setRemovingMember(member)}
-                              className="flex h-8 w-8 items-center justify-center rounded-[8px] text-[var(--ink-tertiary)] hover:text-[var(--color-coral)] hover:bg-[var(--color-coral-dim)] transition-colors cursor-pointer"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          )}
-
-                          {!canTransfer && !canEditRoles && !canRemove && (
-                            <span className="text-xs text-[var(--ink-tertiary)] px-2">
-                              —
-                            </span>
-                          )}
-                        </div>
+                        <ActionMenu
+                          items={rowActions}
+                          label={`Actions for ${member.email}`}
+                        />
                       </TableCell>
                     </TableRow>
                   );
@@ -584,10 +572,11 @@ export default function MembersPageClient() {
         isPending={addMember.isPending}
       />
 
-      <BulkAddMembersDialog
+      <BulkImportMembersDialog
         open={bulkOpen}
         onClose={() => setBulkOpen(false)}
         groups={groups}
+        existingEmails={members.map((m) => m.email)}
         onSubmit={(payload) => bulkAddMembers.mutateAsync(payload)}
         isPending={bulkAddMembers.isPending}
       />

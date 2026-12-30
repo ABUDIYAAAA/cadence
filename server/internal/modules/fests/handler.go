@@ -113,10 +113,20 @@ func (h *Handler) HandleUpdateFest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "failed to read request body")
+		return
+	}
 	var req UpdateFestRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.Unmarshal(body, &req); err != nil {
 		utils.ErrorJSON(w, http.StatusBadRequest, "invalid JSON payload")
 		return
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(body, &raw); err == nil {
+		_, req.HasStart = raw["start_date"]
+		_, req.HasEnd = raw["end_date"]
 	}
 
 	fest, err := h.service.UpdateFest(r.Context(), chi.URLParam(r, "slug"), claims.UserID, req)
@@ -125,6 +135,42 @@ func (h *Handler) HandleUpdateFest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	utils.JSON(w, http.StatusOK, toFestResponse(*fest))
+}
+
+func (h *Handler) HandleGetPreferences(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.GetUserID(r.Context())
+	if !ok || userID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	prefs, err := h.service.GetPreferences(r.Context(), chi.URLParam(r, "slug"), userID)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, toFestPreferencesResponse(*prefs))
+}
+
+func (h *Handler) HandleUpdatePreferences(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.GetUserClaims(r.Context())
+	if !ok || claims == nil || claims.UserID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	var req UpdateFestPreferencesRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+
+	prefs, err := h.service.UpdatePreferences(r.Context(), chi.URLParam(r, "slug"), claims.UserID, req)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, toFestPreferencesResponse(*prefs))
 }
 
 func (h *Handler) HandleDeleteFest(w http.ResponseWriter, r *http.Request) {
@@ -577,7 +623,7 @@ func (h *Handler) HandleTransferOwnership(w http.ResponseWriter, r *http.Request
 
 func writeServiceError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, ErrFestNotFound), errors.Is(err, ErrMemberNotFound), errors.Is(err, ErrRoleNotFound):
+	case errors.Is(err, ErrFestNotFound), errors.Is(err, ErrMemberNotFound), errors.Is(err, ErrRoleNotFound), errors.Is(err, ErrSponsorNotFound):
 		utils.ErrorJSON(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, ErrForbidden),
 		errors.Is(err, ErrCannotModifyOwner),
@@ -589,7 +635,8 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		errors.Is(err, ErrMemberAlreadyExists),
 		errors.Is(err, ErrMaxActiveFests),
 		errors.Is(err, ErrCannotRemoveOwner),
-		errors.Is(err, ErrRoleAlreadyExists):
+		errors.Is(err, ErrRoleAlreadyExists),
+		errors.Is(err, ErrEventsOutsideFestDates):
 		utils.ErrorJSON(w, http.StatusConflict, err.Error())
 	case errors.Is(err, ErrImageTooLarge):
 		utils.ErrorJSON(w, http.StatusRequestEntityTooLarge, err.Error())
@@ -607,26 +654,38 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		errors.Is(err, ErrBatchTooLarge),
 		errors.Is(err, ErrEmptyRoles),
 		errors.Is(err, ErrInvalidRoleName),
-		errors.Is(err, ErrInvalidPermission):
+		errors.Is(err, ErrInvalidPermission),
+		errors.Is(err, ErrMultipleRolesNotAllowed),
+		errors.Is(err, ErrInvalidSponsorName),
+		errors.Is(err, ErrInvalidSponsorTitle):
 		utils.ErrorJSON(w, http.StatusBadRequest, err.Error())
 	default:
 		utils.ErrorJSON(w, http.StatusInternalServerError, "internal server error")
 	}
 }
 
+func toFestPreferencesResponse(p FestPreferences) FestPreferencesResponse {
+	return FestPreferencesResponse{
+		ShowInDraftToNonOrganisers:    p.ShowInDraftToNonOrganisers,
+		ShowInArchivedToNonOrganisers: p.ShowInArchivedToNonOrganisers,
+		UpdatedAt:                     p.UpdatedAt,
+	}
+}
+
 func toFestResponse(f Fest) FestResponse {
 	return FestResponse{
-		ID:         f.ID,
-		Slug:       f.Slug,
-		Name:       f.Name,
-		LogoURL:    f.LogoURL,
-		LogoStatus: f.LogoStatus,
-		StartDate:  f.StartDate,
-		EndDate:    f.EndDate,
-		Status:     f.Status,
-		OwnerID:    f.OwnerID,
-		CreatedAt:  f.CreatedAt,
-		UpdatedAt:  f.UpdatedAt,
+		ID:          f.ID,
+		Slug:        f.Slug,
+		Name:        f.Name,
+		LogoURL:     f.LogoURL,
+		LogoStatus:  f.LogoStatus,
+		StartDate:   f.StartDate,
+		EndDate:     f.EndDate,
+		Status:      f.Status,
+		OwnerID:     f.OwnerID,
+		Preferences: toFestPreferencesResponse(f.Preferences),
+		CreatedAt:   f.CreatedAt,
+		UpdatedAt:   f.UpdatedAt,
 	}
 }
 
@@ -650,12 +709,18 @@ func toMemberResponse(m Member) MemberResponse {
 	for _, g := range m.Groups {
 		groups = append(groups, toGroupResponse(g))
 	}
+	var role *GroupResponse
+	if len(groups) > 0 {
+		r := groups[0]
+		role = &r
+	}
 	return MemberResponse{
 		ID:        m.ID,
 		UserID:    m.UserID,
 		Email:     m.Email,
 		Name:      m.Name,
 		Pending:   m.Pending,
+		Role:      role,
 		Groups:    groups,
 		CreatedAt: m.CreatedAt,
 	}

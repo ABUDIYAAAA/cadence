@@ -29,9 +29,12 @@ var (
 	ErrInvalidGroup          = errors.New("one or more permission groups do not belong to this fest")
 	ErrMaxActiveFests        = errors.New("owner already has the maximum of 2 active fests")
 	ErrRoleNotFound          = errors.New("fest role not found")
-	ErrRoleAlreadyExists     = errors.New("a role with this name already exists in this fest")
-	ErrSystemRoleProtected   = errors.New("system roles cannot be modified or deleted")
-	ErrInvalidPermission     = errors.New("one or more permissions are invalid")
+	ErrRoleAlreadyExists       = errors.New("a role with this name already exists in this fest")
+	ErrSystemRoleProtected     = errors.New("system roles cannot be modified or deleted")
+	ErrInvalidPermission       = errors.New("one or more permissions are invalid")
+	ErrMultipleRolesNotAllowed = errors.New("a member can only hold one role at a time")
+	ErrSponsorNotFound         = errors.New("fest sponsor not found")
+	ErrEventsOutsideFestDates  = errors.New("cannot update fest dates: one or more existing events fall outside the new date range")
 )
 
 // Repository owns PostgreSQL persistence for fests, RBAC groups, members, and outbox jobs.
@@ -85,6 +88,20 @@ func (r *Repository) CreateFest(
 		return nil, mapPgError(err, "insert fest")
 	}
 
+	// 0. Seed default fest_preferences row (draft & archived hidden from non-organisers by default)
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO fest_preferences (fest_id)
+		VALUES ($1)
+		RETURNING fest_id, show_in_draft_to_non_organisers, show_in_archived_to_non_organisers, updated_at
+	`, f.ID).Scan(
+		&f.Preferences.FestID,
+		&f.Preferences.ShowInDraftToNonOrganisers,
+		&f.Preferences.ShowInArchivedToNonOrganisers,
+		&f.Preferences.UpdatedAt,
+	); err != nil {
+		return nil, fmt.Errorf("create fest preferences: %w", err)
+	}
+
 	// 1. Default Owner group (all permissions + organiser flag)
 	var ownerGroupID string
 	const insertGroupQ = `
@@ -103,7 +120,7 @@ func (r *Repository) CreateFest(
 		return nil, fmt.Errorf("grant owner group permissions: %w", err)
 	}
 
-	// 2. Default Organiser group (organiser flag + fest.read + full member management + roles.read)
+	// 2. Default Organiser group (organiser flag + fest.read + full member, sponsor, event, team management + roles.read)
 	var organiserGroupID string
 	if err := tx.QueryRow(ctx, insertGroupQ, f.ID, SystemGroupOrganiser).Scan(&organiserGroupID); err != nil {
 		return nil, fmt.Errorf("create organiser group: %w", err)
@@ -116,18 +133,31 @@ func (r *Repository) CreateFest(
 			($1, 'fest.members.add'),
 			($1, 'fest.members.update'),
 			($1, 'fest.members.remove'),
-			($1, 'fest.roles.read')
+			($1, 'fest.roles.read'),
+			($1, 'fest.sponsors.read'),
+			($1, 'fest.sponsors.create'),
+			($1, 'fest.sponsors.update'),
+			($1, 'fest.sponsors.delete'),
+			($1, 'fest.events.read'),
+			($1, 'fest.events.create'),
+			($1, 'fest.events.update'),
+			($1, 'fest.events.delete'),
+			($1, 'fest.teams.read'),
+			($1, 'fest.teams.manage')
 	`
 	if _, err := tx.Exec(ctx, grantOrganiserPermsQ, organiserGroupID); err != nil {
 		return nil, fmt.Errorf("grant organiser group permissions: %w", err)
 	}
 
-	// 3. Default Volunteer group (organiser flag + fest.read, NO member management)
+	// 3. Default Volunteer group (organiser flag + read-only on fest, sponsors, events, teams; NO member management)
 	var volunteerGroupID string
 	if err := tx.QueryRow(ctx, insertGroupQ, f.ID, SystemGroupVolunteer).Scan(&volunteerGroupID); err != nil {
 		return nil, fmt.Errorf("create volunteer group: %w", err)
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO fest_group_permissions (group_id, permission_key) VALUES ($1, 'fest.read')`, volunteerGroupID); err != nil {
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO fest_group_permissions (group_id, permission_key)
+		VALUES ($1, 'fest.read'), ($1, 'fest.sponsors.read'), ($1, 'fest.events.read'), ($1, 'fest.teams.read')
+	`, volunteerGroupID); err != nil {
 		return nil, fmt.Errorf("grant volunteer group permissions: %w", err)
 	}
 
@@ -177,17 +207,25 @@ func (r *Repository) CreateFest(
 	return &f, nil
 }
 
-// GetFestBySlug retrieves a fest by its unique slug.
+// GetFestBySlug retrieves a fest and its preferences by unique slug.
 func (r *Repository) GetFestBySlug(ctx context.Context, slug string) (*Fest, error) {
 	const q = `
-		SELECT id, slug, name, logo_url, logo_key, logo_status, start_date, end_date, status, owner_id, created_at, updated_at
-		FROM fests
-		WHERE slug = $1
+		SELECT f.id, f.slug, f.name, f.logo_url, f.logo_key, f.logo_status,
+		       f.start_date, f.end_date, f.status, f.owner_id, f.created_at, f.updated_at,
+		       COALESCE(fp.show_in_draft_to_non_organisers, FALSE),
+		       COALESCE(fp.show_in_archived_to_non_organisers, FALSE),
+		       COALESCE(fp.updated_at, f.updated_at)
+		FROM fests f
+		LEFT JOIN fest_preferences fp ON fp.fest_id = f.id
+		WHERE f.slug = $1
 	`
 	var f Fest
 	err := r.db.QueryRow(ctx, q, slug).Scan(
 		&f.ID, &f.Slug, &f.Name, &f.LogoURL, &f.LogoKey, &f.LogoStatus,
 		&f.StartDate, &f.EndDate, &f.Status, &f.OwnerID, &f.CreatedAt, &f.UpdatedAt,
+		&f.Preferences.ShowInDraftToNonOrganisers,
+		&f.Preferences.ShowInArchivedToNonOrganisers,
+		&f.Preferences.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -195,15 +233,18 @@ func (r *Repository) GetFestBySlug(ctx context.Context, slug string) (*Fest, err
 		}
 		return nil, fmt.Errorf("get fest by slug: %w", err)
 	}
+	f.Preferences.FestID = f.ID
 	return &f, nil
 }
 
-// UpdateFest updates fest fields and records a strongly-typed audit event in one transaction.
+// UpdateFest updates fest fields (and optional inline preferences) and records strongly-typed audit event(s) in one transaction.
 func (r *Repository) UpdateFest(
 	ctx context.Context,
 	festID string,
 	name, slug *string,
-	startDate, endDate *time.Time,
+	hasStart bool, startDate *time.Time,
+	hasEnd bool, endDate *time.Time,
+	prefs *UpdateFestPreferencesRequest,
 ) (*Fest, error) {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
@@ -215,14 +256,14 @@ func (r *Repository) UpdateFest(
 		UPDATE fests
 		SET name = COALESCE($2, name),
 		    slug = COALESCE($3, slug),
-		    start_date = COALESCE($4, start_date),
-		    end_date = COALESCE($5, end_date),
+		    start_date = CASE WHEN $4 THEN $5 ELSE start_date END,
+		    end_date = CASE WHEN $6 THEN $7 ELSE end_date END,
 		    updated_at = CURRENT_TIMESTAMP
 		WHERE id = $1
 		RETURNING id, slug, name, logo_url, logo_key, logo_status, start_date, end_date, status, owner_id, created_at, updated_at
 	`
 	var f Fest
-	err = tx.QueryRow(ctx, q, festID, name, slug, startDate, endDate).Scan(
+	err = tx.QueryRow(ctx, q, festID, name, slug, hasStart, startDate, hasEnd, endDate).Scan(
 		&f.ID, &f.Slug, &f.Name, &f.LogoURL, &f.LogoKey, &f.LogoStatus,
 		&f.StartDate, &f.EndDate, &f.Status, &f.OwnerID, &f.CreatedAt, &f.UpdatedAt,
 	)
@@ -231,6 +272,40 @@ func (r *Repository) UpdateFest(
 			return nil, ErrFestNotFound
 		}
 		return nil, mapPgError(err, "update fest")
+	}
+
+	// Reject fest date updates if any existing event falls outside the updated fest boundary.
+	if hasStart || hasEnd {
+		var outsideCount int
+		err = tx.QueryRow(ctx, `
+			SELECT COUNT(*)
+			FROM events
+			WHERE fest_id = $1
+			  AND (
+			      ($2::timestamptz IS NOT NULL AND start_time < $2::timestamptz)
+			   OR ($3::timestamptz IS NOT NULL AND end_time > $3::timestamptz)
+			  )
+		`, f.ID, f.StartDate, f.EndDate).Scan(&outsideCount)
+		if err != nil {
+			return nil, fmt.Errorf("check event fest boundaries: %w", err)
+		}
+		if outsideCount > 0 {
+			return nil, ErrEventsOutsideFestDates
+		}
+	}
+
+	if prefs != nil && (prefs.ShowInDraftToNonOrganisers != nil || prefs.ShowInArchivedToNonOrganisers != nil) {
+		p, err := upsertPreferencesTx(ctx, tx, f.ID, prefs.ShowInDraftToNonOrganisers, prefs.ShowInArchivedToNonOrganisers)
+		if err != nil {
+			return nil, err
+		}
+		f.Preferences = *p
+	} else {
+		p, err := getPreferencesTx(ctx, tx, f.ID, f.UpdatedAt)
+		if err != nil {
+			return nil, err
+		}
+		f.Preferences = *p
 	}
 
 	if r.auditor != nil {
@@ -247,12 +322,114 @@ func (r *Repository) UpdateFest(
 		if err := r.auditor.RecordTx(ctx, tx, ev); err != nil {
 			return nil, fmt.Errorf("record fest update audit: %w", err)
 		}
+		if prefs != nil && (prefs.ShowInDraftToNonOrganisers != nil || prefs.ShowInArchivedToNonOrganisers != nil) {
+			pev, err := pkgAudit.NewEvent(
+				pkgAudit.ActionFestPreferencesSet,
+				pkgAudit.TargetFestPreferences,
+				f.ID,
+				fmt.Sprintf("Updated preferences for fest %s", f.Name),
+				pkgAudit.FestPreferencesMetadata{
+					FestID:                        f.ID,
+					Slug:                          f.Slug,
+					ShowInDraftToNonOrganisers:    f.Preferences.ShowInDraftToNonOrganisers,
+					ShowInArchivedToNonOrganisers: f.Preferences.ShowInArchivedToNonOrganisers,
+				},
+			)
+			if err != nil {
+				return nil, err
+			}
+			if err := r.auditor.RecordTx(ctx, tx, pev); err != nil {
+				return nil, fmt.Errorf("record fest preferences audit: %w", err)
+			}
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("commit update fest tx: %w", err)
 	}
 	return &f, nil
+}
+
+// UpdatePreferences updates a fest's visibility preferences and records a strongly-typed audit event.
+func (r *Repository) UpdatePreferences(
+	ctx context.Context,
+	fest *Fest,
+	showInDraft, showInArchived *bool,
+) (*FestPreferences, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin update fest preferences tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	p, err := upsertPreferencesTx(ctx, tx, fest.ID, showInDraft, showInArchived)
+	if err != nil {
+		return nil, err
+	}
+
+	if r.auditor != nil {
+		ev, err := pkgAudit.NewEvent(
+			pkgAudit.ActionFestPreferencesSet,
+			pkgAudit.TargetFestPreferences,
+			fest.ID,
+			fmt.Sprintf("Updated preferences for fest %s", fest.Name),
+			pkgAudit.FestPreferencesMetadata{
+				FestID:                        fest.ID,
+				Slug:                          fest.Slug,
+				ShowInDraftToNonOrganisers:    p.ShowInDraftToNonOrganisers,
+				ShowInArchivedToNonOrganisers: p.ShowInArchivedToNonOrganisers,
+			},
+		)
+		if err != nil {
+			return nil, err
+		}
+		if err := r.auditor.RecordTx(ctx, tx, ev); err != nil {
+			return nil, fmt.Errorf("record fest preferences audit: %w", err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit update fest preferences tx: %w", err)
+	}
+	return p, nil
+}
+
+func upsertPreferencesTx(ctx context.Context, tx pgx.Tx, festID string, showInDraft, showInArchived *bool) (*FestPreferences, error) {
+	const q = `
+		INSERT INTO fest_preferences (fest_id, show_in_draft_to_non_organisers, show_in_archived_to_non_organisers)
+		VALUES ($1, COALESCE($2, FALSE), COALESCE($3, FALSE))
+		ON CONFLICT (fest_id) DO UPDATE
+		SET show_in_draft_to_non_organisers = COALESCE($2, fest_preferences.show_in_draft_to_non_organisers),
+		    show_in_archived_to_non_organisers = COALESCE($3, fest_preferences.show_in_archived_to_non_organisers),
+		    updated_at = CURRENT_TIMESTAMP
+		RETURNING fest_id, show_in_draft_to_non_organisers, show_in_archived_to_non_organisers, updated_at
+	`
+	var p FestPreferences
+	if err := tx.QueryRow(ctx, q, festID, showInDraft, showInArchived).Scan(
+		&p.FestID,
+		&p.ShowInDraftToNonOrganisers,
+		&p.ShowInArchivedToNonOrganisers,
+		&p.UpdatedAt,
+	); err != nil {
+		return nil, fmt.Errorf("upsert fest preferences: %w", err)
+	}
+	return &p, nil
+}
+
+func getPreferencesTx(ctx context.Context, tx pgx.Tx, festID string, fallbackUpdated time.Time) (*FestPreferences, error) {
+	var p FestPreferences
+	err := tx.QueryRow(ctx, `
+		SELECT fest_id, show_in_draft_to_non_organisers, show_in_archived_to_non_organisers, updated_at
+		FROM fest_preferences
+		WHERE fest_id = $1
+	`, festID).Scan(&p.FestID, &p.ShowInDraftToNonOrganisers, &p.ShowInArchivedToNonOrganisers, &p.UpdatedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return &FestPreferences{FestID: festID, UpdatedAt: fallbackUpdated}, nil
+		}
+		return nil, fmt.Errorf("get fest preferences: %w", err)
+	}
+	return &p, nil
 }
 
 // DeleteFest deletes a fest and records a strongly-typed audit event in one transaction.
@@ -420,14 +597,19 @@ func (r *Repository) GetMemberAccess(ctx context.Context, fest *Fest, userID str
 	return access, nil
 }
 
-// ListMyFests returns all fests the user is a member of, with their groups, organiser flag, and permissions.
+// ListMyFests returns all fests the user is a member of and allowed to see,
+// respecting draft/archived visibility preferences for non-organisers.
 func (r *Repository) ListMyFests(ctx context.Context, userID string) ([]MyFestItem, error) {
 	const q = `
 		SELECT f.id, f.slug, f.name, f.logo_url, f.logo_key, f.logo_status,
 		       f.start_date, f.end_date, f.status, f.owner_id, f.created_at, f.updated_at,
+		       COALESCE(fp.show_in_draft_to_non_organisers, FALSE),
+		       COALESCE(fp.show_in_archived_to_non_organisers, FALSE),
+		       COALESCE(fp.updated_at, f.updated_at),
 		       g.name, g.is_organiser, gp.permission_key
 		FROM fest_members fm
 		JOIN fests f ON f.id = fm.fest_id
+		LEFT JOIN fest_preferences fp ON fp.fest_id = f.id
 		LEFT JOIN fest_member_groups mg ON mg.member_id = fm.id
 		LEFT JOIN fest_permission_groups g ON g.id = mg.group_id
 		LEFT JOIN fest_group_permissions gp ON gp.group_id = g.id
@@ -458,10 +640,14 @@ func (r *Repository) ListMyFests(ctx context.Context, userID string) ([]MyFestIt
 		if err := rows.Scan(
 			&f.ID, &f.Slug, &f.Name, &f.LogoURL, &f.LogoKey, &f.LogoStatus,
 			&f.StartDate, &f.EndDate, &f.Status, &f.OwnerID, &f.CreatedAt, &f.UpdatedAt,
+			&f.Preferences.ShowInDraftToNonOrganisers,
+			&f.Preferences.ShowInArchivedToNonOrganisers,
+			&f.Preferences.UpdatedAt,
 			&groupName, &isOrganiser, &permKey,
 		); err != nil {
 			return nil, fmt.Errorf("scan my fest: %w", err)
 		}
+		f.Preferences.FestID = f.ID
 		entry, ok := byFest[f.ID]
 		if !ok {
 			entry = &acc{
@@ -492,6 +678,14 @@ func (r *Repository) ListMyFests(ctx context.Context, userID string) ([]MyFestIt
 	out := make([]MyFestItem, 0, len(order))
 	for _, id := range order {
 		entry := byFest[id]
+		if !entry.item.IsOwner && !entry.item.IsOrganiser {
+			if entry.item.Fest.Status == StatusDraft && !entry.item.Fest.Preferences.ShowInDraftToNonOrganisers {
+				continue
+			}
+			if entry.item.Fest.Status == StatusArchived && !entry.item.Fest.Preferences.ShowInArchivedToNonOrganisers {
+				continue
+			}
+		}
 		for g := range entry.groupSet {
 			entry.item.Groups = append(entry.item.Groups, g)
 		}
@@ -505,16 +699,18 @@ func (r *Repository) ListMyFests(ctx context.Context, userID string) ([]MyFestIt
 	return out, nil
 }
 
-// ListGroups returns all permission groups for a fest along with their granted permissions.
+// ListGroups returns all assignable/editable permission groups (roles) for a fest,
+// excluding the implicit system owner role.
 func (r *Repository) ListGroups(ctx context.Context, festID string) ([]PermissionGroup, error) {
 	const q = `
 		SELECT g.id, g.fest_id, g.name, g.is_system, g.is_organiser, g.created_at, gp.permission_key
 		FROM fest_permission_groups g
 		LEFT JOIN fest_group_permissions gp ON gp.group_id = g.id
 		WHERE g.fest_id = $1
+		  AND NOT (g.is_system = TRUE AND g.name = $2)
 		ORDER BY g.is_system DESC, g.name ASC
 	`
-	rows, err := r.db.Query(ctx, q, festID)
+	rows, err := r.db.Query(ctx, q, festID, SystemGroupOwner)
 	if err != nil {
 		return nil, fmt.Errorf("list fest groups: %w", err)
 	}
@@ -675,8 +871,8 @@ func (r *Repository) UpdateRole(
 		}
 		return nil, fmt.Errorf("lock fest role: %w", err)
 	}
-	if g.IsSystem {
-		return nil, ErrSystemRoleProtected
+	if g.IsSystem && g.Name == SystemGroupOwner {
+		return nil, ErrOwnerGroupProtected
 	}
 
 	if name != nil || isOrganiser != nil {
@@ -780,8 +976,8 @@ func (r *Repository) DeleteRole(ctx context.Context, fest *Fest, roleID string) 
 		}
 		return fmt.Errorf("lock fest role for delete: %w", err)
 	}
-	if isSystem {
-		return ErrSystemRoleProtected
+	if isSystem && name == SystemGroupOwner {
+		return ErrOwnerGroupProtected
 	}
 
 	if _, err := tx.Exec(ctx, `DELETE FROM fest_permission_groups WHERE id = $1 AND fest_id = $2`, roleID, fest.ID); err != nil {
@@ -1031,14 +1227,20 @@ func (r *Repository) AddMemberByEmail(
 		return nil, fmt.Errorf("lookup user by email: %w", err)
 	}
 
-	// Default to organiser group if no groups were supplied.
+	// Default to organiser group (or first non-owner organiser role) if no groups were supplied.
 	if len(groupIDs) == 0 {
 		var orgGroupID string
-		err := tx.QueryRow(ctx,
-			`SELECT id FROM fest_permission_groups WHERE fest_id = $1 AND name = $2`,
-			fest.ID, SystemGroupOrganiser,
-		).Scan(&orgGroupID)
+		err := tx.QueryRow(ctx, `
+			SELECT id FROM fest_permission_groups
+			WHERE fest_id = $1
+			  AND NOT (is_system = TRUE AND name = $2)
+			ORDER BY (name = $3) DESC, is_organiser DESC, created_at ASC
+			LIMIT 1
+		`, fest.ID, SystemGroupOwner, SystemGroupOrganiser).Scan(&orgGroupID)
 		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, ErrInvalidGroup
+			}
 			return nil, fmt.Errorf("lookup default organiser group: %w", err)
 		}
 		groupIDs = []string{orgGroupID}
@@ -1281,8 +1483,13 @@ func (r *Repository) BulkAddMembers(ctx context.Context, fest *Fest, rows []Bulk
 			}
 			assigned = append(assigned, *defaultOrganiserGroup)
 		} else {
+			uniqueIDs := dedupeStrings(row.GroupIDs)
+			if len(uniqueIDs) > 1 {
+				res.Errors = append(res.Errors, BulkAddMemberError{Index: row.Index, Email: row.Email, Reason: ErrMultipleRolesNotAllowed.Error()})
+				continue
+			}
 			invalidReason := ""
-			for _, gid := range dedupeStrings(row.GroupIDs) {
+			for _, gid := range uniqueIDs {
 				g, ok := groupByID[gid]
 				if !ok {
 					invalidReason = ErrInvalidGroup.Error()
@@ -1429,28 +1636,41 @@ func (r *Repository) TransferOwnership(ctx context.Context, festID, currentOwner
 		return nil, mapPgError(err, "transfer fest ownership")
 	}
 
-	// Resolve owner & organiser system group IDs.
-	var ownerGroupID, organiserGroupID string
+	// Resolve owner system group ID (and preferred fallback role for demoting previous owner).
+	var ownerGroupID string
 	if err := tx.QueryRow(ctx, `SELECT id FROM fest_permission_groups WHERE fest_id = $1 AND is_system = TRUE AND name = $2`, festID, SystemGroupOwner).Scan(&ownerGroupID); err != nil {
 		return nil, fmt.Errorf("lookup owner group: %w", err)
 	}
-	if err := tx.QueryRow(ctx, `SELECT id FROM fest_permission_groups WHERE fest_id = $1 AND is_system = TRUE AND name = $2`, festID, SystemGroupOrganiser).Scan(&organiserGroupID); err != nil {
-		return nil, fmt.Errorf("lookup organiser group: %w", err)
+	var fallbackRoleID *string
+	var fid string
+	if err := tx.QueryRow(ctx, `
+		SELECT id FROM fest_permission_groups
+		WHERE fest_id = $1
+		  AND NOT (is_system = TRUE AND name = $2)
+		ORDER BY (name = $3) DESC, is_organiser DESC, created_at ASC
+		LIMIT 1
+	`, festID, SystemGroupOwner, SystemGroupOrganiser).Scan(&fid); err == nil {
+		fallbackRoleID = &fid
 	}
 
-	// Grant owner group to target member.
-	if _, err := tx.Exec(ctx, `INSERT INTO fest_member_groups (member_id, group_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, targetMemberID, ownerGroupID); err != nil {
+	// Replace target member's role with owner group (single role per member).
+	if _, err := tx.Exec(ctx, `DELETE FROM fest_member_groups WHERE member_id = $1`, targetMemberID); err != nil {
+		return nil, fmt.Errorf("clear target member role: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO fest_member_groups (member_id, group_id) VALUES ($1, $2)`, targetMemberID, ownerGroupID); err != nil {
 		return nil, fmt.Errorf("assign owner group to target: %w", err)
 	}
 
-	// Move previous owner from owner group to organiser group.
+	// Move previous owner from owner group to organiser/fallback role.
 	var prevOwnerMemberID string
 	if err := tx.QueryRow(ctx, `SELECT id FROM fest_members WHERE fest_id = $1 AND user_id = $2`, festID, currentOwnerID).Scan(&prevOwnerMemberID); err == nil {
-		if _, err := tx.Exec(ctx, `DELETE FROM fest_member_groups WHERE member_id = $1 AND group_id = $2`, prevOwnerMemberID, ownerGroupID); err != nil {
+		if _, err := tx.Exec(ctx, `DELETE FROM fest_member_groups WHERE member_id = $1`, prevOwnerMemberID); err != nil {
 			return nil, fmt.Errorf("remove owner group from previous owner: %w", err)
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO fest_member_groups (member_id, group_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, prevOwnerMemberID, organiserGroupID); err != nil {
-			return nil, fmt.Errorf("assign organiser group to previous owner: %w", err)
+		if fallbackRoleID != nil {
+			if _, err := tx.Exec(ctx, `INSERT INTO fest_member_groups (member_id, group_id) VALUES ($1, $2)`, prevOwnerMemberID, *fallbackRoleID); err != nil {
+				return nil, fmt.Errorf("assign fallback role to previous owner: %w", err)
+			}
 		}
 	}
 
@@ -1486,6 +1706,9 @@ func validateAssignableGroupsTx(ctx context.Context, tx pgx.Tx, festID string, g
 	uniqueIDs := dedupeStrings(groupIDs)
 	if len(uniqueIDs) == 0 {
 		return nil, ErrInvalidGroup
+	}
+	if len(uniqueIDs) > 1 {
+		return nil, ErrMultipleRolesNotAllowed
 	}
 	rows, err := tx.Query(ctx,
 		`SELECT id, name, is_system, is_organiser FROM fest_permission_groups WHERE fest_id = $1 AND id = ANY($2::uuid[])`,
@@ -1598,6 +1821,8 @@ func mapPgError(err error, op string) error {
 				return ErrMemberAlreadyExists
 			case "fest_permission_groups_fest_id_name_key":
 				return ErrRoleAlreadyExists
+			case "uq_fest_member_groups_member_id":
+				return ErrMultipleRolesNotAllowed
 			}
 		case "23514": // check_violation
 			if strings.Contains(pgErr.Message, "already has 2 active fests") {

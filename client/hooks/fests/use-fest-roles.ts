@@ -6,7 +6,7 @@ import type { ApiError, SimpleMessageResponse } from "@/types/api";
 import type {
   CreateRoleRequest,
   GroupResponse,
-  PermissionResponse,
+  PermissionCategoryResponse,
   UpdateRoleRequest,
 } from "@/types/fests";
 import { FESTS_QUERY_KEYS } from "./query-keys";
@@ -15,11 +15,11 @@ export function useFestPermissions(
   slug: string | null,
   options?: { enabled?: boolean }
 ) {
-  return useQuery<PermissionResponse[], ApiError>({
+  return useQuery<PermissionCategoryResponse[], ApiError>({
     queryKey: FESTS_QUERY_KEYS.permissions(slug ?? ""),
     queryFn: async () => {
       const res = await festsService.listPermissions(slug!);
-      return res.permissions;
+      return res.categories ?? [];
     },
     enabled: Boolean(slug) && (options?.enabled ?? true),
     staleTime: 1000 * 60 * 10,

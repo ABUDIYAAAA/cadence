@@ -18,6 +18,7 @@ import type {
   GroupResponse,
   UpdateRoleRequest,
 } from "@/types/fests";
+import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -91,15 +92,18 @@ export default function RolesPageClient() {
     slug,
     fest,
     isLoading: workspaceLoading,
-    canManageRoles,
+    canReadRoles,
+    canCreateRoles,
+    canUpdateRoles,
+    canDeleteRoles,
   } = useFestWorkspace();
 
-  // Route guard: redirect members without fest.groups.manage to workspace overview
+  // Route guard: redirect members without fest.roles.read to workspace overview
   useEffect(() => {
-    if (!workspaceLoading && fest && !canManageRoles) {
+    if (!workspaceLoading && fest && !canReadRoles) {
       router.replace(`/fests/${encodeURIComponent(slug)}`);
     }
-  }, [workspaceLoading, fest, canManageRoles, slug, router]);
+  }, [workspaceLoading, fest, canReadRoles, slug, router]);
 
   const {
     data: roles = [],
@@ -109,11 +113,11 @@ export default function RolesPageClient() {
     error,
     refetch,
   } = useFestRoles(slug, {
-    enabled: Boolean(fest) && canManageRoles,
+    enabled: Boolean(fest) && canReadRoles,
   });
 
-  const { data: permissions = [] } = useFestPermissions(slug, {
-    enabled: Boolean(fest) && canManageRoles,
+  const { data: categories = [] } = useFestPermissions(slug, {
+    enabled: Boolean(fest) && canReadRoles,
   });
 
   const createRole = useCreateFestRole(slug);
@@ -126,8 +130,13 @@ export default function RolesPageClient() {
   const [deletingRole, setDeletingRole] = useState<GroupResponse | null>(null);
 
   const permissionDescByKey = useMemo(
-    () => new Map(permissions.map((p) => [p.key, p.description])),
-    [permissions]
+    () =>
+      new Map(
+        categories.flatMap((c) =>
+          c.permissions.map((p) => [p.key, p.description] as const)
+        )
+      ),
+    [categories]
   );
 
   const filteredRoles = useMemo(() => {
@@ -140,7 +149,7 @@ export default function RolesPageClient() {
     );
   }, [roles, searchQuery]);
 
-  if (workspaceLoading || !fest || !canManageRoles) {
+  if (workspaceLoading || !fest || !canReadRoles) {
     return <AdminTablePageSkeleton />;
   }
 
@@ -171,7 +180,7 @@ export default function RolesPageClient() {
             Roles
           </h1>
           <p className="text-sm text-[var(--ink-secondary)] mt-1">
-            Configure custom roles and permission sets for {fest.name}.
+            Configure custom roles and granular permission sets for {fest.name}.
           </p>
         </div>
 
@@ -191,7 +200,7 @@ export default function RolesPageClient() {
             <span className="hidden sm:inline">Refresh</span>
           </Button>
 
-          {canManageRoles && (
+          {canCreateRoles && (
             <Button
               variant="primary"
               size="sm"
@@ -257,7 +266,7 @@ export default function RolesPageClient() {
             title="No roles found"
             description="Create a custom role to grant tailored permissions to teammates."
             action={
-              canManageRoles ? (
+              canCreateRoles ? (
                 <Button
                   variant="primary"
                   size="sm"
@@ -297,26 +306,39 @@ export default function RolesPageClient() {
               </TableHeader>
               <TableBody>
                 {filteredRoles.map((role) => {
-                  const canModify = canManageRoles && !role.is_system;
+                  const isProtectedOwner =
+                    role.is_system && role.name.toLowerCase() === "owner";
+                  const canEdit = canUpdateRoles && !isProtectedOwner;
+                  const canDelete = canDeleteRoles && !isProtectedOwner;
+
+                  const rowActions: ActionMenuItem[] = [];
+                  if (canEdit) {
+                    rowActions.push({
+                      label: "Edit role",
+                      icon: Edit2,
+                      onClick: () => setEditingRole(role),
+                    });
+                  }
+                  if (canDelete) {
+                    rowActions.push({
+                      label: "Delete role",
+                      icon: Trash2,
+                      variant: "danger",
+                      onClick: () => setDeletingRole(role),
+                    });
+                  }
 
                   return (
                     <TableRow key={role.id}>
                       {/* Role Name Pill (no icon) */}
                       <TableCell className="whitespace-nowrap">
-                        <div className="flex items-center gap-2">
-                          <Badge
-                            variant={getRolePillVariant(role)}
-                            size="sm"
-                            className="capitalize"
-                          >
-                            {role.name}
-                          </Badge>
-                          {role.is_organiser && role.name !== "organiser" && (
-                            <span className="text-[11px] text-[var(--ink-tertiary)]">
-                              Organiser
-                            </span>
-                          )}
-                        </div>
+                        <Badge
+                          variant={getRolePillVariant(role)}
+                          size="sm"
+                          className="capitalize"
+                        >
+                          {role.name}
+                        </Badge>
                       </TableCell>
 
                       {/* System vs Custom */}
@@ -353,34 +375,12 @@ export default function RolesPageClient() {
                         )}
                       </TableCell>
 
-                      {/* Actions (Custom roles only) */}
+                      {/* Actions (all non-owner roles) */}
                       <TableCell className="text-right whitespace-nowrap">
-                        {canModify ? (
-                          <div className="inline-flex items-center justify-end gap-1">
-                            <button
-                              type="button"
-                              aria-label={`Edit ${role.name}`}
-                              title="Edit role"
-                              onClick={() => setEditingRole(role)}
-                              className="flex h-8 w-8 items-center justify-center rounded-[8px] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] hover:bg-[var(--card-solid-subtle)] transition-colors cursor-pointer"
-                            >
-                              <Edit2 className="h-3.5 w-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              aria-label={`Delete ${role.name}`}
-                              title="Delete role"
-                              onClick={() => setDeletingRole(role)}
-                              className="flex h-8 w-8 items-center justify-center rounded-[8px] text-[var(--ink-tertiary)] hover:text-[var(--color-coral)] hover:bg-[var(--color-coral-dim)] transition-colors cursor-pointer"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          </div>
-                        ) : (
-                          <span className="text-xs text-[var(--ink-tertiary)] px-2">
-                            —
-                          </span>
-                        )}
+                        <ActionMenu
+                          items={rowActions}
+                          label={`Actions for ${role.name}`}
+                        />
                       </TableCell>
                     </TableRow>
                   );
@@ -396,7 +396,7 @@ export default function RolesPageClient() {
         open={createOpen}
         mode="create"
         role={null}
-        permissions={permissions}
+        categories={categories}
         onClose={() => setCreateOpen(false)}
         onCreate={handleCreateRole}
         isPending={createRole.isPending}
@@ -407,7 +407,7 @@ export default function RolesPageClient() {
         open={Boolean(editingRole)}
         mode="edit"
         role={editingRole}
-        permissions={permissions}
+        categories={categories}
         onClose={() => setEditingRole(null)}
         onUpdate={handleUpdateRole}
         isPending={updateRole.isPending}

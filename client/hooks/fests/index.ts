@@ -24,3 +24,4 @@ export {
   useUpdateFestRole,
   useDeleteFestRole,
 } from "./use-fest-roles";
+export { useFestAuditLogs } from "./use-fest-audit";

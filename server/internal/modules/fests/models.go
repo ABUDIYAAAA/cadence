@@ -28,24 +28,43 @@ const (
 	PermFestRolesRead     = "fest.roles.read"
 	PermFestRolesCreate   = "fest.roles.create"
 	PermFestRolesUpdate   = "fest.roles.update"
-	PermFestRolesDelete   = "fest.roles.delete"
-	PermFestAuditRead     = "fest.audit.read"
+	PermFestRolesDelete    = "fest.roles.delete"
+	PermFestAuditRead      = "fest.audit.read"
+	PermFestSponsorsRead   = "fest.sponsors.read"
+	PermFestSponsorsCreate = "fest.sponsors.create"
+	PermFestSponsorsUpdate = "fest.sponsors.update"
+	PermFestSponsorsDelete = "fest.sponsors.delete"
+	PermFestEventsRead     = "fest.events.read"
+	PermFestEventsCreate   = "fest.events.create"
+	PermFestEventsUpdate   = "fest.events.update"
+	PermFestEventsDelete   = "fest.events.delete"
+	PermFestTeamsRead      = "fest.teams.read"
+	PermFestTeamsManage    = "fest.teams.manage"
 )
+
+// FestPreferences holds per-fest visibility and behavior settings.
+type FestPreferences struct {
+	FestID                        string
+	ShowInDraftToNonOrganisers    bool
+	ShowInArchivedToNonOrganisers bool
+	UpdatedAt                     time.Time
+}
 
 // Fest represents a fest row in the fests table.
 type Fest struct {
-	ID         string
-	Slug       string
-	Name       string
-	LogoURL    *string
-	LogoKey    *string
-	LogoStatus string
-	StartDate  *time.Time
-	EndDate    *time.Time
-	Status     string
-	OwnerID    string
-	CreatedAt  time.Time
-	UpdatedAt  time.Time
+	ID          string
+	Slug        string
+	Name        string
+	LogoURL     *string
+	LogoKey     *string
+	LogoStatus  string
+	StartDate   *time.Time
+	EndDate     *time.Time
+	Status      string
+	OwnerID     string
+	Preferences FestPreferences
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
 }
 
 // Permission represents an entry in the global permission catalog.
@@ -135,4 +154,19 @@ type AuditLogFilter struct {
 	To         *time.Time
 	Limit      int
 	Offset     int
+}
+
+// Sponsor represents a fest-scoped sponsor linkable to events.
+type Sponsor struct {
+	ID         string
+	FestID     string
+	Name       string
+	Title      string
+	WebsiteURL *string
+	LogoURL    *string
+	LogoKey    *string
+	LogoStatus string
+	SortOrder  int
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
 }

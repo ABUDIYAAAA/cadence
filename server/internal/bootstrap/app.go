@@ -21,6 +21,7 @@ import (
 	"devclubxnst.com/cadence/internal/media"
 	auditMod "devclubxnst.com/cadence/internal/modules/audit"
 	"devclubxnst.com/cadence/internal/modules/auth"
+	"devclubxnst.com/cadence/internal/modules/events"
 	"devclubxnst.com/cadence/internal/modules/fests"
 	"devclubxnst.com/cadence/internal/outbox"
 	"devclubxnst.com/cadence/internal/ratelimit"
@@ -110,10 +111,10 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	router.Use(logger.HTTPMiddleware(appLogger))
 	router.Use(middleware.Recoverer)
 
-	// Global request body size limiter (2 MiB default; logo upload endpoints enforce their own 10 MiB limit)
+	// Global request body size limiter (2 MiB default; logo/banner upload endpoints enforce their own 10 MiB limit)
 	router.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Body != nil && !strings.HasSuffix(r.URL.Path, "/logo") {
+			if r.Body != nil && !strings.HasSuffix(r.URL.Path, "/logo") && !strings.HasSuffix(r.URL.Path, "/banner") {
 				r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
 			}
 			next.ServeHTTP(w, r)
@@ -181,16 +182,26 @@ func NewApplication(ctx context.Context) (*Application, error) {
 		appLogger.Info("media R2 store disabled: R2_MEDIA_BUCKET not configured")
 	}
 
-	// Fests, RBAC & lazy email invites module
+	// Fests, RBAC, sponsors & lazy email invites module
 	festsRepo := fests.NewRepository(dbPool, outboxWriter, auditRecorder)
 	festsService := fests.NewService(festsRepo, mediaStore)
 	festsHandler := fests.NewHandler(festsService)
+
+	// Events & Teams module
+	eventsRepo := events.NewRepository(dbPool, outboxWriter, auditRecorder)
+	eventsService := events.NewService(eventsRepo, festsService, mediaStore)
+	eventsHandler := events.NewHandler(eventsService)
 
 	// v3 Auth module (Kael for identity, Cadence-owned JWT + refresh tokens, minimal users: id, email, name)
 	authRepo := auth.NewRepository(dbPool)
 	authService := auth.NewService(authRepo, kaelClient, cfg).
 		WithAuditor(auditRecorder).
-		WithOnUserAuthenticated(festsService.ClaimPendingMemberships)
+		WithOnUserAuthenticated(func(ctx context.Context, userID, email string) error {
+			if err := festsService.ClaimPendingMemberships(ctx, userID, email); err != nil {
+				return err
+			}
+			return eventsService.ClaimPendingAllowlist(ctx, userID, email)
+		})
 	authHandler := auth.NewHandler(authService, cookieManager, cfg)
 	authMiddleware := auth.AuthMiddleware(cfg, cookieManager)
 
@@ -211,6 +222,7 @@ func NewApplication(ctx context.Context) (*Application, error) {
 		media.RegisterRoutes(r, mediaStore)
 		auth.RegisterRoutes(r, authHandler, authMiddleware)
 		fests.RegisterRoutes(r, festsHandler, authMiddleware)
+		events.RegisterRoutes(r, eventsHandler, authMiddleware)
 	})
 
 	return &Application{

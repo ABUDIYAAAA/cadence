@@ -138,64 +138,38 @@ func (r *Repository) CreateFest(
 		return nil, fmt.Errorf("create fest preferences: %w", err)
 	}
 
-	// 1. Default Owner group (all permissions + organiser flag)
-	var ownerGroupID string
+	// 1. Default Owner, Organiser, Volunteer, and Participant groups (permissions driven by permissions.default_roles)
 	const insertGroupQ = `
 		INSERT INTO fest_permission_groups (fest_id, name, is_system, is_organiser)
 		VALUES ($1, $2, TRUE, TRUE)
 		RETURNING id
 	`
+	const grantDefaultRolePermsQ = `
+		INSERT INTO fest_group_permissions (group_id, permission_key)
+		SELECT $1, key FROM permissions WHERE $2 = ANY(default_roles)
+	`
+
+	var ownerGroupID string
 	if err := tx.QueryRow(ctx, insertGroupQ, f.ID, SystemGroupOwner).Scan(&ownerGroupID); err != nil {
 		return nil, fmt.Errorf("create owner group: %w", err)
 	}
-	const grantAllPermsQ = `
-		INSERT INTO fest_group_permissions (group_id, permission_key)
-		SELECT $1, key FROM permissions
-	`
-	if _, err := tx.Exec(ctx, grantAllPermsQ, ownerGroupID); err != nil {
+	if _, err := tx.Exec(ctx, grantDefaultRolePermsQ, ownerGroupID, SystemGroupOwner); err != nil {
 		return nil, fmt.Errorf("grant owner group permissions: %w", err)
 	}
 
-	// 2. Default Organiser group (organiser flag + fest.read + full member, sponsor, event, team management + roles.read)
 	var organiserGroupID string
 	if err := tx.QueryRow(ctx, insertGroupQ, f.ID, SystemGroupOrganiser).Scan(&organiserGroupID); err != nil {
 		return nil, fmt.Errorf("create organiser group: %w", err)
 	}
-	const grantOrganiserPermsQ = `
-		INSERT INTO fest_group_permissions (group_id, permission_key)
-		VALUES
-			($1, 'fest.read'),
-			($1, 'fest.members.read'),
-			($1, 'fest.members.add'),
-			($1, 'fest.members.update'),
-			($1, 'fest.members.remove'),
-			($1, 'fest.roles.read'),
-			($1, 'fest.sponsors.read'),
-			($1, 'fest.sponsors.create'),
-			($1, 'fest.sponsors.update'),
-			($1, 'fest.sponsors.delete'),
-			($1, 'fest.events.read'),
-			($1, 'fest.events.create'),
-			($1, 'fest.events.update'),
-			($1, 'fest.events.delete'),
-			($1, 'fest.teams.read'),
-			($1, 'fest.teams.manage'),
-			($1, 'fest.registrations.read'),
-			($1, 'fest.registrations.manage')
-	`
-	if _, err := tx.Exec(ctx, grantOrganiserPermsQ, organiserGroupID); err != nil {
+	if _, err := tx.Exec(ctx, grantDefaultRolePermsQ, organiserGroupID, SystemGroupOrganiser); err != nil {
 		return nil, fmt.Errorf("grant organiser group permissions: %w", err)
 	}
 
-	// 3. Default Volunteer group (organiser flag + read-only on fest, sponsors, events, teams; NO member management)
 	var volunteerGroupID string
 	if err := tx.QueryRow(ctx, insertGroupQ, f.ID, SystemGroupVolunteer).Scan(&volunteerGroupID); err != nil {
 		return nil, fmt.Errorf("create volunteer group: %w", err)
 	}
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO fest_group_permissions (group_id, permission_key)
-		VALUES ($1, 'fest.read'), ($1, 'fest.sponsors.read'), ($1, 'fest.events.read'), ($1, 'fest.teams.read'), ($1, 'fest.registrations.read')
-	`, volunteerGroupID); err != nil {
+	if _, err := tx.Exec(ctx, grantDefaultRolePermsQ, volunteerGroupID, SystemGroupVolunteer); err != nil {
 		return nil, fmt.Errorf("grant volunteer group permissions: %w", err)
 	}
 

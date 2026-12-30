@@ -15,8 +15,6 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
-const multipartOverheadBytes = 1 << 20
-
 type Handler struct {
 	service *Service
 }
@@ -155,30 +153,13 @@ func (h *Handler) HandleUploadBanner(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, media.MaxUploadBytes+multipartOverheadBytes)
-	if err := r.ParseMultipartForm(media.MaxUploadBytes); err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			utils.ErrorJSON(w, http.StatusRequestEntityTooLarge, ErrImageTooLarge.Error())
+	rawBytes, err := media.ReadMultipartImage(w, r, "banner")
+	if err != nil {
+		if errors.Is(err, media.ErrImageTooLarge) {
+			utils.ErrorJSON(w, http.StatusRequestEntityTooLarge, err.Error())
 			return
 		}
-		utils.ErrorJSON(w, http.StatusBadRequest, "invalid multipart form; expected 'banner' file field")
-		return
-	}
-	file, _, err := r.FormFile("banner")
-	if err != nil {
-		utils.ErrorJSON(w, http.StatusBadRequest, "missing 'banner' file field")
-		return
-	}
-	defer file.Close()
-
-	rawBytes, err := io.ReadAll(io.LimitReader(file, media.MaxUploadBytes+1))
-	if err != nil {
-		utils.ErrorJSON(w, http.StatusBadRequest, "failed to read uploaded file")
-		return
-	}
-	if len(rawBytes) > media.MaxUploadBytes {
-		utils.ErrorJSON(w, http.StatusRequestEntityTooLarge, ErrImageTooLarge.Error())
+		utils.ErrorJSON(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -220,9 +201,9 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		errors.Is(err, ErrCannotCancelStatus),
 		errors.Is(err, ErrCannotReviewStatus):
 		utils.ErrorJSON(w, http.StatusConflict, err.Error())
-	case errors.Is(err, ErrImageTooLarge):
+	case errors.Is(err, ErrImageTooLarge), errors.Is(err, media.ErrImageTooLarge):
 		utils.ErrorJSON(w, http.StatusRequestEntityTooLarge, err.Error())
-	case errors.Is(err, ErrMediaNotConfigured):
+	case errors.Is(err, ErrMediaNotConfigured), errors.Is(err, media.ErrStorageNotConfigured):
 		utils.ErrorJSON(w, http.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, ErrInvalidEventName),
 		errors.Is(err, fests.ErrInvalidSlug),
@@ -239,6 +220,7 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		errors.Is(err, ErrInvalidAllowedRole),
 		errors.Is(err, ErrInvalidAllowedEmail),
 		errors.Is(err, ErrInvalidImageType),
+		errors.Is(err, media.ErrInvalidImageType),
 		errors.Is(err, ErrInvalidTeamName),
 		errors.Is(err, ErrTeamsDisabled),
 		errors.Is(err, ErrEventNotPublished),

@@ -1,11 +1,9 @@
 package fests
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"net/mail"
 	"strings"
 
@@ -233,24 +231,10 @@ func (s *Service) QueueLogoUpload(ctx context.Context, slug, userID string, rawB
 		return nil, err
 	}
 
-	if len(rawBytes) == 0 {
-		return nil, ErrInvalidImageType
-	}
-	if len(rawBytes) > media.MaxUploadBytes {
-		return nil, ErrImageTooLarge
-	}
-
-	contentType := http.DetectContentType(rawBytes)
-	switch contentType {
-	case "image/jpeg", "image/png", "image/webp":
-	default:
-		return nil, ErrInvalidImageType
-	}
-
 	jobID := uuid.NewString()
 	rawKey := fmt.Sprintf("tmp/fests/%s/%s", fest.ID, jobID)
-	if err := s.store.Put(ctx, rawKey, bytes.NewReader(rawBytes), int64(len(rawBytes)), contentType, ""); err != nil {
-		return nil, fmt.Errorf("stage raw logo: %w", err)
+	if err := media.ValidateAndStageImage(ctx, s.store, rawKey, rawBytes); err != nil {
+		return nil, err
 	}
 
 	prevKey := ""

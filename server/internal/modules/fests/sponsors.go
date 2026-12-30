@@ -1,7 +1,6 @@
 package fests
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -420,23 +419,11 @@ func (s *Service) QueueSponsorLogoUpload(ctx context.Context, slug, sponsorID, u
 	if err != nil {
 		return nil, err
 	}
-	if len(rawBytes) == 0 {
-		return nil, ErrInvalidImageType
-	}
-	if len(rawBytes) > media.MaxUploadBytes {
-		return nil, ErrImageTooLarge
-	}
-	contentType := http.DetectContentType(rawBytes)
-	switch contentType {
-	case "image/jpeg", "image/png", "image/webp":
-	default:
-		return nil, ErrInvalidImageType
-	}
 
 	jobID := uuid.NewString()
 	rawKey := fmt.Sprintf("tmp/fests/%s/sponsors/%s/%s", fest.ID, sp.ID, jobID)
-	if err := s.store.Put(ctx, rawKey, bytes.NewReader(rawBytes), int64(len(rawBytes)), contentType, ""); err != nil {
-		return nil, fmt.Errorf("stage raw sponsor logo: %w", err)
+	if err := media.ValidateAndStageImage(ctx, s.store, rawKey, rawBytes); err != nil {
+		return nil, err
 	}
 
 	prevKey := ""
@@ -565,30 +552,13 @@ func (h *Handler) HandleUploadSponsorLogo(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, media.MaxUploadBytes+multipartOverheadBytes)
-	if err := r.ParseMultipartForm(media.MaxUploadBytes); err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			utils.ErrorJSON(w, http.StatusRequestEntityTooLarge, ErrImageTooLarge.Error())
+	rawBytes, err := media.ReadMultipartImage(w, r, "logo")
+	if err != nil {
+		if errors.Is(err, media.ErrImageTooLarge) {
+			utils.ErrorJSON(w, http.StatusRequestEntityTooLarge, err.Error())
 			return
 		}
-		utils.ErrorJSON(w, http.StatusBadRequest, "invalid multipart form; expected 'logo' file field")
-		return
-	}
-	file, _, err := r.FormFile("logo")
-	if err != nil {
-		utils.ErrorJSON(w, http.StatusBadRequest, "missing 'logo' file field")
-		return
-	}
-	defer file.Close()
-
-	rawBytes, err := io.ReadAll(io.LimitReader(file, media.MaxUploadBytes+1))
-	if err != nil {
-		utils.ErrorJSON(w, http.StatusBadRequest, "failed to read uploaded file")
-		return
-	}
-	if len(rawBytes) > media.MaxUploadBytes {
-		utils.ErrorJSON(w, http.StatusRequestEntityTooLarge, ErrImageTooLarge.Error())
+		utils.ErrorJSON(w, http.StatusBadRequest, err.Error())
 		return
 	}
 

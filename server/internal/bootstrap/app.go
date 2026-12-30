@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -111,10 +110,10 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	router.Use(logger.HTTPMiddleware(appLogger))
 	router.Use(middleware.Recoverer)
 
-	// Global request body size limiter (2 MiB default; logo/banner upload endpoints enforce their own 10 MiB limit)
+	// Global request body size limiter (2 MiB default; multipart image uploads enforce their own 10 MiB limit via media.ReadMultipartImage)
 	router.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Body != nil && !strings.HasSuffix(r.URL.Path, "/logo") && !strings.HasSuffix(r.URL.Path, "/banner") {
+			if r.Body != nil && !media.IsMultipartUpload(r) {
 				r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
 			}
 			next.ServeHTTP(w, r)

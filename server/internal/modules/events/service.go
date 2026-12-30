@@ -1,11 +1,9 @@
 package events
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"net/mail"
 	"strings"
 	"time"
@@ -351,23 +349,11 @@ func (s *Service) QueueBannerUpload(ctx context.Context, festSlug, eventSlug, us
 	if err != nil {
 		return nil, err
 	}
-	if len(rawBytes) == 0 {
-		return nil, ErrInvalidImageType
-	}
-	if len(rawBytes) > media.MaxUploadBytes {
-		return nil, ErrImageTooLarge
-	}
-	contentType := http.DetectContentType(rawBytes)
-	switch contentType {
-	case "image/jpeg", "image/png", "image/webp":
-	default:
-		return nil, ErrInvalidImageType
-	}
 
 	jobID := uuid.NewString()
 	rawKey := fmt.Sprintf("tmp/fests/%s/events/%s/%s", fest.ID, ev.ID, jobID)
-	if err := s.store.Put(ctx, rawKey, bytes.NewReader(rawBytes), int64(len(rawBytes)), contentType, ""); err != nil {
-		return nil, fmt.Errorf("stage raw event banner: %w", err)
+	if err := media.ValidateAndStageImage(ctx, s.store, rawKey, rawBytes); err != nil {
+		return nil, err
 	}
 
 	prevKey := ""

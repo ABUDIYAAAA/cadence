@@ -16,8 +16,6 @@ import (
 	"github.com/google/uuid"
 )
 
-const multipartOverheadBytes = 1 << 20 // 1 MiB slack for multipart headers
-
 type Handler struct {
 	service *Service
 }
@@ -194,32 +192,13 @@ func (h *Handler) HandleUploadLogo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Enforce explicit 10 MB upload limit (+ multipart framing overhead).
-	r.Body = http.MaxBytesReader(w, r.Body, media.MaxUploadBytes+multipartOverheadBytes)
-	if err := r.ParseMultipartForm(media.MaxUploadBytes); err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			utils.ErrorJSON(w, http.StatusRequestEntityTooLarge, ErrImageTooLarge.Error())
+	rawBytes, err := media.ReadMultipartImage(w, r, "logo")
+	if err != nil {
+		if errors.Is(err, media.ErrImageTooLarge) {
+			utils.ErrorJSON(w, http.StatusRequestEntityTooLarge, err.Error())
 			return
 		}
-		utils.ErrorJSON(w, http.StatusBadRequest, "invalid multipart form; expected 'logo' file field")
-		return
-	}
-
-	file, _, err := r.FormFile("logo")
-	if err != nil {
-		utils.ErrorJSON(w, http.StatusBadRequest, "missing 'logo' file field")
-		return
-	}
-	defer file.Close()
-
-	rawBytes, err := io.ReadAll(io.LimitReader(file, media.MaxUploadBytes+1))
-	if err != nil {
-		utils.ErrorJSON(w, http.StatusBadRequest, "failed to read uploaded file")
-		return
-	}
-	if len(rawBytes) > media.MaxUploadBytes {
-		utils.ErrorJSON(w, http.StatusRequestEntityTooLarge, ErrImageTooLarge.Error())
+		utils.ErrorJSON(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -664,9 +643,9 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		errors.Is(err, ErrRoleAlreadyExists),
 		errors.Is(err, ErrEventsOutsideFestDates):
 		utils.ErrorJSON(w, http.StatusConflict, err.Error())
-	case errors.Is(err, ErrImageTooLarge):
+	case errors.Is(err, ErrImageTooLarge), errors.Is(err, media.ErrImageTooLarge):
 		utils.ErrorJSON(w, http.StatusRequestEntityTooLarge, err.Error())
-	case errors.Is(err, ErrMediaNotConfigured):
+	case errors.Is(err, ErrMediaNotConfigured), errors.Is(err, media.ErrStorageNotConfigured):
 		utils.ErrorJSON(w, http.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, ErrInvalidFestName),
 		errors.Is(err, ErrInvalidSlug),
@@ -675,6 +654,7 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		errors.Is(err, ErrInvalidEmail),
 		errors.Is(err, ErrInvalidGroup),
 		errors.Is(err, ErrInvalidImageType),
+		errors.Is(err, media.ErrInvalidImageType),
 		errors.Is(err, ErrTransferTargetPending),
 		errors.Is(err, ErrTransferToSelf),
 		errors.Is(err, ErrBatchTooLarge),

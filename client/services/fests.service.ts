@@ -1,0 +1,112 @@
+import { apiClient } from "@/lib/api-client";
+import type { SimpleMessageResponse } from "@/types/api";
+import type {
+  AddMemberRequest,
+  CheckSlugResponse,
+  CreateFestRequest,
+  FestResponse,
+  GroupsResponse,
+  LogoUploadResponse,
+  MemberResponse,
+  MembersResponse,
+  MyFestsResponse,
+  UpdateFestRequest,
+} from "@/types/fests";
+
+export const festsService = {
+  async checkSlug(slug: string): Promise<CheckSlugResponse> {
+    const { data } = await apiClient.get<CheckSlugResponse>(
+      "/fests/check-slug",
+      {
+        params: { slug },
+      }
+    );
+    return data;
+  },
+
+  async listMyFests(): Promise<MyFestsResponse> {
+    const { data } = await apiClient.get<MyFestsResponse>("/fests/mine");
+    return data;
+  },
+
+  async createFest(payload: CreateFestRequest): Promise<FestResponse> {
+    const { data } = await apiClient.post<FestResponse>("/fests", payload);
+    return data;
+  },
+
+  async getFest(slug: string): Promise<FestResponse> {
+    const { data } = await apiClient.get<FestResponse>(
+      `/fests/${encodeURIComponent(slug)}`
+    );
+    return data;
+  },
+
+  async updateFest(
+    slug: string,
+    payload: UpdateFestRequest
+  ): Promise<FestResponse> {
+    const { data } = await apiClient.patch<FestResponse>(
+      `/fests/${encodeURIComponent(slug)}`,
+      payload
+    );
+    return data;
+  },
+
+  async deleteFest(slug: string): Promise<SimpleMessageResponse> {
+    const { data } = await apiClient.delete<SimpleMessageResponse>(
+      `/fests/${encodeURIComponent(slug)}`
+    );
+    return data;
+  },
+
+  async uploadLogo(slug: string, file: File): Promise<LogoUploadResponse> {
+    const formData = new FormData();
+    formData.append("logo", file);
+
+    const { data } = await apiClient.post<LogoUploadResponse>(
+      `/fests/${encodeURIComponent(slug)}/logo`,
+      formData,
+      {
+        headers: {
+          "Content-Type": "multipart/form-data",
+        },
+      }
+    );
+    return data;
+  },
+
+  async listGroups(slug: string): Promise<GroupsResponse> {
+    const { data } = await apiClient.get<GroupsResponse>(
+      `/fests/${encodeURIComponent(slug)}/groups`
+    );
+    return data;
+  },
+
+  async listMembers(slug: string): Promise<MembersResponse> {
+    const { data } = await apiClient.get<MembersResponse>(
+      `/fests/${encodeURIComponent(slug)}/members`
+    );
+    return data;
+  },
+
+  async addMember(
+    slug: string,
+    payload: AddMemberRequest
+  ): Promise<MemberResponse> {
+    const { data } = await apiClient.post<MemberResponse>(
+      `/fests/${encodeURIComponent(slug)}/members`,
+      payload
+    );
+    return data;
+  },
+
+  async removeMember(
+    slug: string,
+    memberId: string
+  ): Promise<SimpleMessageResponse> {
+    const { data } = await apiClient.delete<SimpleMessageResponse>(
+      `/fests/${encodeURIComponent(slug)}/members/${encodeURIComponent(memberId)}`
+    );
+    return data;
+  },
+};

@@ -2,98 +2,158 @@
 
 import React, {
   createContext,
-  useContext,
   useCallback,
+  useContext,
   useEffect,
   useMemo,
   useState,
 } from "react";
 import { useRouter } from "next/navigation";
-import { UserResponse, UserRole } from "@/types/auth";
-import { useCurrentUser, useLogout } from "@/hooks/use-auth";
 import {
-  clearTenantScope,
-  getTenantScope,
-  subscribeTenantScope,
-} from "@/lib/api-client";
-import { resolveEffectivePermissions } from "@/lib/auth-routes";
-import { unsubscribePush } from "@/lib/push-notifications";
+  useCurrentUser,
+  useLogout,
+  useUpdatePreferences,
+} from "@/hooks/use-auth";
+import type {
+  PreferencesResponse,
+  ThemePreference,
+  UserResponse,
+} from "@/types/auth";
 
 interface AuthContextType {
   user: UserResponse | null;
+  preferences: PreferencesResponse;
+  currentWorkspace: string | null;
+  theme: ThemePreference;
+  resolvedTheme: "light" | "dark";
   isLoading: boolean;
   isAuthenticated: boolean;
-  role: UserRole | null;
-  effectiveRole: UserRole | null;
-  isDev: boolean;
-  isOwner: boolean;
-  isAdmin: boolean;
-  isJudge: boolean;
-  isVolunteer: boolean;
-  isParticipant: boolean;
+  isUpdatingPreferences: boolean;
+  setTheme: (next: ThemePreference) => Promise<void>;
+  toggleTheme: () => Promise<void>;
+  setCurrentWorkspace: (slug: string | null) => Promise<void>;
   logout: () => Promise<void>;
   refetchUser: () => void;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
+const DEFAULT_PREFERENCES: PreferencesResponse = {
+  theme: "system",
+  current_workspace: null,
+};
+
+function readLocalTheme(): ThemePreference {
+  if (typeof window === "undefined") return "system";
+  try {
+    const saved = localStorage.getItem("theme");
+    if (saved === "light" || saved === "dark" || saved === "system") {
+      return saved;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return "system";
+}
+
+function resolveThemeMode(pref: ThemePreference): "light" | "dark" {
+  if (pref === "dark") return "dark";
+  if (pref === "light") return "light";
+  if (typeof window !== "undefined" && window.matchMedia) {
+    return window.matchMedia("(prefers-color-scheme: dark)").matches
+      ? "dark"
+      : "light";
+  }
+  return "light";
+}
+
+function applyThemeToDOM(pref: ThemePreference): "light" | "dark" {
+  const resolved = resolveThemeMode(pref);
+  if (typeof document !== "undefined") {
+    document.documentElement.classList.toggle("dark", resolved === "dark");
+    document.documentElement.classList.toggle("light", resolved === "light");
+  }
+  try {
+    localStorage.setItem("theme", pref);
+  } catch {
+    // Ignore storage errors
+  }
+  return resolved;
+}
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const router = useRouter();
   const { data: userData, isLoading, isError, refetch } = useCurrentUser();
   const logoutMutation = useLogout();
-  const [activeEventSlug, setActiveEventSlug] = useState<string | null>(
-    () => getTenantScope().eventSlug
-  );
+  const updatePreferencesMutation = useUpdatePreferences();
 
+  const user = isError ? null : (userData ?? null);
+  const isAuthenticated = Boolean(user);
+
+  const [localTheme, setLocalTheme] = useState<ThemePreference>(() =>
+    readLocalTheme()
+  );
+  const [resolvedTheme, setResolvedTheme] = useState<"light" | "dark">("light");
+
+  // Authoritative theme: server preference when authenticated, local preference otherwise.
+  const theme: ThemePreference = user?.preferences?.theme ?? localTheme;
+
+  // Apply theme to DOM and react to OS color-scheme changes when theme === "system".
   useEffect(() => {
-    return subscribeTenantScope((scope) => {
-      setActiveEventSlug(scope.eventSlug);
+    const nextResolved = applyThemeToDOM(theme);
+    const frame = requestAnimationFrame(() => {
+      setResolvedTheme(nextResolved);
     });
-  }, []);
 
-  // If there's an auth error (e.g. 401 unauthenticated), user is null
-  const rawUser = isError ? null : userData ?? null;
-  const permissions = useMemo(
-    () => resolveEffectivePermissions(rawUser, activeEventSlug),
-    [rawUser, activeEventSlug]
-  );
-
-  const role: UserRole | null =
-    permissions.isDev
-      ? "dev"
-      : permissions.effectiveRole ?? rawUser?.role ?? null;
-
-  const user = useMemo<UserResponse | null>(() => {
-    if (!rawUser) return null;
-    return {
-      ...rawUser,
-      role: (permissions.isDev ? "dev" : role ?? "participant") as UserRole,
-    };
-  }, [rawUser, role, permissions.isDev]);
-
-  const handleLogout = useCallback(async () => {
-    // 1. Attempt push notification cleanup with strict 400ms timeout
-    // Must NEVER block or hang the user logout
-    try {
-      const pushCleanupPromise = unsubscribePush();
-      const timeoutPromise = new Promise((resolve) => setTimeout(resolve, 400));
-      await Promise.race([pushCleanupPromise, timeoutPromise]);
-    } catch (pushErr) {
-      console.warn("Push subscription cleanup error during logout:", pushErr);
+    if (theme !== "system" || typeof window === "undefined" || !window.matchMedia) {
+      return () => cancelAnimationFrame(frame);
     }
 
-    try {
-      // 2. Clear any session-scoped notification prompt flags and active tenant scope
-      sessionStorage.removeItem("cadence_push_prompt_dismissed");
-      clearTenantScope();
-    } catch {}
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = () => {
+      setResolvedTheme(applyThemeToDOM("system"));
+    };
+    mq.addEventListener("change", onChange);
+    return () => {
+      cancelAnimationFrame(frame);
+      mq.removeEventListener("change", onChange);
+    };
+  }, [theme]);
 
+  const setTheme = useCallback(
+    async (next: ThemePreference) => {
+      setLocalTheme(next);
+      setResolvedTheme(applyThemeToDOM(next));
+      if (isAuthenticated) {
+        try {
+          await updatePreferencesMutation.mutateAsync({ theme: next });
+        } catch {
+          // Local theme already applied; server sync failure is non-blocking.
+        }
+      }
+    },
+    [isAuthenticated, updatePreferencesMutation]
+  );
+
+  const toggleTheme = useCallback(async () => {
+    const next: ThemePreference = resolvedTheme === "dark" ? "light" : "dark";
+    await setTheme(next);
+  }, [resolvedTheme, setTheme]);
+
+  const setCurrentWorkspace = useCallback(
+    async (slug: string | null) => {
+      if (!isAuthenticated) return;
+      await updatePreferencesMutation.mutateAsync({
+        current_workspace: slug?.trim() ?? "",
+      });
+    },
+    [isAuthenticated, updatePreferencesMutation]
+  );
+
+  const handleLogout = useCallback(async () => {
     try {
-      // 3. Invalidate auth cookies and revoke refresh token on backend
       await logoutMutation.mutateAsync();
-      router.push("/login");
-    } catch (err) {
-      console.error("Logout error", err);
+    } finally {
       router.push("/login");
     }
   }, [logoutMutation, router]);
@@ -102,23 +162,40 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     refetch();
   }, [refetch]);
 
-  const value = useMemo(
+  const preferences = user?.preferences ?? DEFAULT_PREFERENCES;
+  const currentWorkspace = preferences.current_workspace ?? null;
+
+  const value = useMemo<AuthContextType>(
     () => ({
-      user: user ?? null,
+      user,
+      preferences,
+      currentWorkspace,
+      theme,
+      resolvedTheme,
       isLoading,
-      isAuthenticated: Boolean(user),
-      role,
-      effectiveRole: permissions.effectiveRole,
-      isDev: permissions.isDev,
-      isOwner: permissions.isOwner,
-      isAdmin: permissions.isAdmin,
-      isJudge: permissions.isJudge,
-      isVolunteer: permissions.isVolunteer,
-      isParticipant: permissions.isParticipant,
+      isAuthenticated,
+      isUpdatingPreferences: updatePreferencesMutation.isPending,
+      setTheme,
+      toggleTheme,
+      setCurrentWorkspace,
       logout: handleLogout,
       refetchUser,
     }),
-    [user, isLoading, role, permissions, handleLogout, refetchUser]
+    [
+      user,
+      preferences,
+      currentWorkspace,
+      theme,
+      resolvedTheme,
+      isLoading,
+      isAuthenticated,
+      updatePreferencesMutation.isPending,
+      setTheme,
+      toggleTheme,
+      setCurrentWorkspace,
+      handleLogout,
+      refetchUser,
+    ]
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

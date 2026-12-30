@@ -4,9 +4,7 @@ import React, { Suspense, useEffect, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useAuth } from "@/providers/auth-provider";
 import { authService } from "@/services/auth.service";
-import { getTenantScope } from "@/lib/api-client";
-import { getAuthenticatedHomeRoute } from "@/lib/auth-routes";
-import { getOAuthErrorMessage } from "@/lib/oauth-callback";
+import { getOAuthErrorMessage, getPostAuthRoute } from "@/lib/oauth-callback";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -26,15 +24,17 @@ function LoginContent() {
   const [isRedirecting, setIsRedirecting] = useState(false);
 
   const errorCode = searchParams.get("error");
+  const retryAfter = searchParams.get("retry_after");
   const redirectParam = searchParams.get("redirect");
-  const errorMessage = errorCode ? getOAuthErrorMessage(errorCode) : null;
+  const errorMessage = errorCode
+    ? getOAuthErrorMessage(errorCode, retryAfter)
+    : null;
 
   useEffect(() => {
     if (!isLoading && isAuthenticated && user) {
-      const { eventSlug } = getTenantScope();
-      router.replace(getAuthenticatedHomeRoute(user, eventSlug));
+      router.replace(getPostAuthRoute(user, redirectParam));
     }
-  }, [isLoading, isAuthenticated, user, router]);
+  }, [isLoading, isAuthenticated, user, redirectParam, router]);
 
   const handleSignIn = () => {
     setIsRedirecting(true);
@@ -63,7 +63,7 @@ function LoginContent() {
               Sign in to access Cadence.
             </CardDescription>
             <p className="text-xs text-[var(--ink-secondary)] mt-3 rounded-[10px] border border-[var(--card-line)] bg-[var(--card-solid-subtle)] p-2.5">
-              Sign in with the email address registered by your event organizer. After signing in, you&apos;ll select which event to enter.
+              Sign in with your account to open your workspace or choose a fest.
             </p>
           </CardHeader>
 

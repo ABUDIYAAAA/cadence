@@ -3,8 +3,7 @@
 import { useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/providers/auth-provider";
-import { getTenantScope } from "@/lib/api-client";
-import { getAuthenticatedHomeRoute } from "@/lib/auth-routes";
+import { getPostAuthRoute } from "@/lib/oauth-callback";
 import { SkeletonCard } from "@/components/ui/skeleton";
 
 export default function RootPage() {
@@ -14,7 +13,7 @@ export default function RootPage() {
   useEffect(() => {
     if (!isLoading) {
       if (isAuthenticated && user) {
-        router.replace(getAuthenticatedHomeRoute(user, getTenantScope().eventSlug));
+        router.replace(getPostAuthRoute(user));
       } else {
         router.replace("/login");
       }

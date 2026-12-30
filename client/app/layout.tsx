@@ -4,9 +4,7 @@ import { Plus_Jakarta_Sans, Geist_Mono } from "next/font/google";
 import "./globals.css";
 import { QueryProvider } from "@/providers/query-provider";
 import { AuthProvider } from "@/providers/auth-provider";
-import { TenantProvider } from "@/providers/tenant-provider";
 import { ToastProvider } from "@/providers/toast-provider";
-import { NotificationProvider } from "@/providers/notification-provider";
 import { Navbar } from "@/components/layout/navbar";
 import { AppShell } from "@/components/layout/app-shell";
 
@@ -23,8 +21,8 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Cadence by DevClub — Campus Hackathon Operations",
-  description: "High-performance event operations, ticketing, and judging",
+  title: "Cadence by DevClub — Campus Fest Operations",
+  description: "High-performance fest operations, ticketing, and judging",
 };
 
 export default function RootLayout({
@@ -43,8 +41,9 @@ export default function RootLayout({
           dangerouslySetInnerHTML={{
             __html: `
               try {
-                var theme = localStorage.getItem('theme');
-                if (theme === 'dark') {
+                var theme = localStorage.getItem('theme') || 'system';
+                var isDark = theme === 'dark' || (theme === 'system' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+                if (isDark) {
                   document.documentElement.classList.add('dark');
                   document.documentElement.classList.remove('light');
                 } else {
@@ -64,18 +63,18 @@ export default function RootLayout({
       >
         <QueryProvider>
           <AuthProvider>
-            <TenantProvider>
-              <ToastProvider>
-                <NotificationProvider>
-                  <Suspense fallback={<header className="app-header h-14" />}>
-                    <Navbar />
-                  </Suspense>
-                  <Suspense fallback={<main className="flex-1 min-h-[calc(100vh-3.5rem)]" />}>
-                    <AppShell>{children}</AppShell>
-                  </Suspense>
-                </NotificationProvider>
-              </ToastProvider>
-            </TenantProvider>
+            <ToastProvider>
+              <Suspense fallback={<header className="app-header h-14" />}>
+                <Navbar />
+              </Suspense>
+              <Suspense
+                fallback={
+                  <main className="flex-1 min-h-[calc(100vh-3.5rem)]" />
+                }
+              >
+                <AppShell>{children}</AppShell>
+              </Suspense>
+            </ToastProvider>
           </AuthProvider>
         </QueryProvider>
       </body>

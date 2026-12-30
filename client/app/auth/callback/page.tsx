@@ -6,9 +6,10 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { useQueryClient } from "@tanstack/react-query";
 import { AUTH_QUERY_KEY } from "@/hooks/use-auth";
 import { authService } from "@/services/auth.service";
-import { clearTenantScope } from "@/lib/api-client";
-import { getAuthenticatedHomeRoute } from "@/lib/auth-routes";
-import { parseOAuthCallbackParams } from "@/lib/oauth-callback";
+import {
+  getPostAuthRoute,
+  parseOAuthCallbackParams,
+} from "@/lib/oauth-callback";
 import { useToast } from "@/providers/toast-provider";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -44,32 +45,17 @@ function OAuthCallbackContent() {
     hasCompletedRef.current = true;
 
     const targetRedirect = parsed.redirectPath;
-    const urlEvents = parsed.events;
 
     async function completeSignIn() {
       try {
-        // Clear any previous event selection so the user is prompted to choose their Event
-        clearTenantScope();
-
         const user = await queryClient.fetchQuery({
           queryKey: AUTH_QUERY_KEY,
           queryFn: () => authService.me(),
           staleTime: 60_000,
         });
 
-        if (urlEvents.length > 0 && (!user.events || user.events.length === 0)) {
-          queryClient.setQueryData(AUTH_QUERY_KEY, {
-            ...user,
-            events: urlEvents,
-          });
-        }
-
         toast.success(`Welcome, ${user.name}`);
-        const destination =
-          targetRedirect === "/events"
-            ? getAuthenticatedHomeRoute(user, null)
-            : targetRedirect;
-        router.replace(destination);
+        router.replace(getPostAuthRoute(user, targetRedirect));
       } catch {
         hasCompletedRef.current = false;
         setVerifyError(
@@ -145,8 +131,6 @@ function OAuthCallbackContent() {
     );
   }
 
-  const eventCount = parsed.events.length;
-
   return (
     <div className="flex min-h-[calc(100vh-3.5rem)] items-center justify-center p-4 font-sans">
       <div className="w-full max-w-md">
@@ -158,9 +142,7 @@ function OAuthCallbackContent() {
                 Completing sign-in...
               </h1>
               <p className="text-xs text-[var(--ink-secondary)]">
-                {eventCount > 0
-                  ? `Found ${eventCount} ${eventCount === 1 ? "event" : "events"} linked to your email. Redirecting to event selection...`
-                  : "Verifying your session and loading available events..."}
+                Verifying your session and loading your workspace...
               </p>
             </div>
           </CardContent>

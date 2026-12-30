@@ -1,24 +1,16 @@
-import type { EventRole, UserEventRole } from "@/types/auth";
+import type { UserResponse } from "@/types/auth";
 
 export type OAuthCallbackResult =
   | {
       status: "success";
-      events: UserEventRole[];
-      redirectPath: string;
+      redirectPath: string | null;
     }
   | {
       status: "error";
       code: string;
       message: string;
+      retryAfter?: string;
     };
-
-const VALID_ROLES = new Set<EventRole>([
-  "owner",
-  "admin",
-  "judge",
-  "volunteer",
-  "participant",
-]);
 
 const ERROR_MESSAGES: Record<string, string> = {
   access_denied: "Sign-in was cancelled or access was denied.",
@@ -26,19 +18,15 @@ const ERROR_MESSAGES: Record<string, string> = {
     "Incomplete sign-in response. Please try signing in again.",
   invalid_oauth_state:
     "Your sign-in session expired or became invalid. Please try again.",
-  account_deactivated:
-    "Your user access has been blacklisted. Contact an administrator.",
+  invalid_device:
+    "Device verification failed. Please enable cookies and try signing in again.",
   invalid_id_token:
     "Could not verify your identity token. Please try signing in again.",
-  oauth_exchange_failed:
-    "Could not verify your authorization code. Please try again.",
-  oauth_profile_failed:
-    "Could not retrieve your user details. Please try again.",
-  oauth_rate_limited:
+  rate_limited:
     "Too many sign-in attempts right now. Please wait a moment and try again.",
-  oauth_provider_unavailable:
+  auth_unavailable:
     "The identity provider is temporarily unavailable. Please try again shortly.",
-  authentication_failed:
+  auth_failed:
     "Authentication failed due to a server error. Please try again.",
 };
 
@@ -62,13 +50,36 @@ function isAuthLoopPath(path: string): boolean {
   );
 }
 
-export function resolvePostOAuthRedirect(
-  rawRedirect: string | null | undefined
+/**
+ * Returns the workspace URL for a fest slug.
+ */
+export function getWorkspaceRoute(slug: string): string {
+  return `/fests/${encodeURIComponent(slug)}`;
+}
+
+/**
+ * Resolves where to send an authenticated user:
+ * - If they have a saved `current_workspace`, push directly to that workspace URL.
+ * - Otherwise, send them to `/fests` (My Fests).
+ */
+export function getPostAuthRoute(
+  user: UserResponse | null | undefined,
+  explicitRedirect?: string | null
 ): string {
-  if (!isSafeRelativeRedirect(rawRedirect) || isAuthLoopPath(rawRedirect)) {
-    return "/events";
+  if (
+    explicitRedirect &&
+    isSafeRelativeRedirect(explicitRedirect) &&
+    !isAuthLoopPath(explicitRedirect)
+  ) {
+    return explicitRedirect;
   }
-  return rawRedirect;
+
+  const workspace = user?.preferences?.current_workspace?.trim();
+  if (workspace) {
+    return getWorkspaceRoute(workspace);
+  }
+
+  return "/fests";
 }
 
 export function buildLoginUrl(
@@ -79,68 +90,54 @@ export function buildLoginUrl(
   const safeRedirect =
     isSafeRelativeRedirect(redirectPath) && !isAuthLoopPath(redirectPath)
       ? redirectPath
-      : "/auth/callback";
+      : "/";
   return `${base}/auth/login?redirect=${encodeURIComponent(safeRedirect)}`;
 }
 
-export function getOAuthErrorMessage(code?: string | null): string {
-  if (!code) return ERROR_MESSAGES.authentication_failed;
-  return (
-    ERROR_MESSAGES[code] ||
-    `Authentication failed (${code.replace(/_/g, " ")}).`
-  );
-}
+export function getOAuthErrorMessage(
+  code?: string | null,
+  retryAfter?: string | null
+): string {
+  const base =
+    (code && ERROR_MESSAGES[code]) ||
+    (code
+      ? `Authentication failed (${code.replace(/_/g, " ")}).`
+      : ERROR_MESSAGES.auth_failed);
 
-function parseEventsParam(raw: string | null): UserEventRole[] {
-  if (!raw) return [];
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter((item): item is Record<string, unknown> =>
-        Boolean(item && typeof item === "object")
-      )
-      .map((item) => {
-        const role =
-          typeof item.role === "string" &&
-          VALID_ROLES.has(item.role as EventRole)
-            ? (item.role as EventRole)
-            : "participant";
-        return {
-          event_id: typeof item.event_id === "string" ? item.event_id : "",
-          event_slug:
-            typeof item.event_slug === "string" ? item.event_slug : "",
-          event_name:
-            typeof item.event_name === "string" ? item.event_name : "",
-          role,
-        };
-      })
-      .filter((item) => item.event_slug !== "");
-  } catch {
-    return [];
+  if (retryAfter && /^\d+$/.test(retryAfter)) {
+    return `${base} Retry in ${retryAfter}s.`;
   }
+  return base;
 }
 
+/**
+ * Parses the v3 backend OAuth callback query parameters:
+ * - Success: `?redirect=<path>` (no `error` parameter)
+ * - Error: `?error=<code>&retry_after=<seconds>`
+ */
 export function parseOAuthCallbackParams(
   params: URLSearchParams | { get(name: string): string | null }
 ): OAuthCallbackResult {
-  const successParam = params.get("success");
   const errorParam = params.get("error");
+  const retryAfter = params.get("retry_after") || undefined;
 
-  if (successParam !== "true") {
-    const code =
-      errorParam ||
-      (successParam === "false" ? "authentication_failed" : "missing_state_or_code");
+  if (errorParam) {
     return {
       status: "error",
-      code,
-      message: getOAuthErrorMessage(code),
+      code: errorParam,
+      message: getOAuthErrorMessage(errorParam, retryAfter),
+      retryAfter,
     };
   }
 
+  const rawRedirect = params.get("redirect");
+  const redirectPath =
+    isSafeRelativeRedirect(rawRedirect) && !isAuthLoopPath(rawRedirect)
+      ? rawRedirect
+      : null;
+
   return {
     status: "success",
-    events: parseEventsParam(params.get("events")),
-    redirectPath: resolvePostOAuthRedirect(params.get("redirect")),
+    redirectPath,
   };
 }

@@ -1,32 +1,49 @@
-export type EventRole = "owner" | "admin" | "judge" | "volunteer" | "participant";
+export type ThemePreference = "light" | "dark" | "system";
 
-export type AssignableEventRole = "admin" | "judge" | "volunteer" | "participant";
+export interface AuthURLResponse {
+  url: string;
+}
 
-export type UserRole = "dev" | "user" | EventRole;
+export interface PreferencesResponse {
+  theme: ThemePreference;
+  current_workspace: string | null;
+}
 
-export interface UserEventRole {
-  event_id: string;
-  event_slug: string;
-  event_name: string;
-  logo_url?: string | null;
-  member_count?: number;
-  role: EventRole;
+export interface UpdatePreferencesRequest {
+  theme?: ThemePreference;
+  /** Pass "" to clear current_workspace on the backend. */
+  current_workspace?: string;
 }
 
 export interface UserResponse {
   id: string;
   email: string;
   name: string;
-  phone_number?: string | null;
-  kael_sub?: string | null;
-  avatar_url?: string | null;
-  role: UserRole;
-  events?: UserEventRole[];
+  preferences: PreferencesResponse;
   created_at: string;
 }
 
 export interface AuthResponse {
   user: UserResponse;
+  message: string;
+}
+
+export interface SessionResponse {
+  id: string;
+  device_id: string;
+  user_agent?: string | null;
+  ip_address?: string | null;
+  created_at: string;
+  expires_at: string;
+  is_current: boolean;
+}
+
+export interface SessionsResponse {
+  sessions: SessionResponse[];
+}
+
+export interface RevokeSessionsResponse {
+  revoked: number;
   message: string;
 }
 

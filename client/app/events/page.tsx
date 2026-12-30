@@ -1,7 +1,5 @@
-import EventsPageClient from "./events-page-client";
+import { redirect } from "next/navigation";
 
-export const instant = false;
-
-export default function EventsSelectionPage() {
-  return <EventsPageClient />;
+export default function LegacyEventsRedirectPage() {
+  redirect("/fests");
 }

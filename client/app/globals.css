@@ -3,6 +3,7 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 :root {
+  color-scheme: light;
   --color-dark: #0F172A;
   
   /* Clean, calm neutral slate canvas */
@@ -66,6 +67,7 @@
 }
 
 html.dark {
+  color-scheme: dark;
   --color-dark: #F8FAFC;
   
   --canvas-bg: #0B0F17;

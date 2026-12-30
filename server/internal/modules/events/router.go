@@ -55,6 +55,7 @@ func RegisterRoutes(r chi.Router, h *Handler, authMiddleware func(http.Handler) 
 				r.Get("/", h.HandleListRegistrations)
 				r.Get("/mine", h.HandleMyRegistrations)
 				r.Post("/", h.HandleRegisterSolo)
+				r.Post("/import", h.HandleImportSoloRegistrations)
 
 				r.Route("/{regId}", func(r chi.Router) {
 					r.Post("/cancel", h.HandleCancelRegistration)
@@ -68,6 +69,7 @@ func RegisterRoutes(r chi.Router, h *Handler, authMiddleware func(http.Handler) 
 				r.Get("/mine", h.HandleMyTeams)
 				r.Post("/", h.HandleCreateTeam)
 				r.Post("/join", h.HandleJoinTeam)
+				r.Post("/import", h.HandleImportTeams)
 
 				r.Route("/{teamId}", func(r chi.Router) {
 					r.Get("/", h.HandleGetTeam)

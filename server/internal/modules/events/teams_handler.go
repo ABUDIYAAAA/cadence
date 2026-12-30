@@ -213,6 +213,7 @@ func toTeamResponse(t Team) TeamResponse {
 			Email:    m.Email,
 			Name:     m.Name,
 			IsLeader: m.IsLeader,
+			Pending:  m.Pending,
 			JoinedAt: m.JoinedAt,
 		})
 	}
@@ -222,6 +223,7 @@ func toTeamResponse(t Team) TeamResponse {
 		Name:               t.Name,
 		JoinCode:           t.JoinCode,
 		LeaderID:           t.LeaderID,
+		LeaderEmail:        t.LeaderEmail,
 		RegistrationStatus: t.RegistrationStatus,
 		Members:            members,
 		CreatedAt:          t.CreatedAt,

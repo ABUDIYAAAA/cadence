@@ -257,7 +257,7 @@ func (r *Repository) RegisterTeam(ctx context.Context, fest *fests.Fest, ev *Eve
 		teamName     string
 	)
 	err = tx.QueryRow(ctx, `
-		SELECT leader_id, name
+		SELECT COALESCE(leader_id::text, ''), name
 		FROM event_teams
 		WHERE id = $1 AND event_id = $2
 		FOR UPDATE
@@ -358,7 +358,7 @@ func (r *Repository) ListRegistrations(ctx context.Context, eventID, statusFilte
 		err  error
 	)
 	const baseSelect = `
-		SELECT er.id, er.event_id, er.user_id, u.email, u.name, er.team_id, COALESCE(t.name, er.team_name_snapshot),
+		SELECT er.id, er.event_id, er.user_id, COALESCE(u.email, er.participant_email), COALESCE(u.name, er.participant_name), er.team_id, COALESCE(t.name, er.team_name_snapshot),
 		       er.registered_by, er.status, er.rejection_reason,
 		       er.reviewed_by, er.reviewed_at, er.cancelled_at, er.cancelled_by,
 		       er.promoted_at, er.created_at, er.updated_at
@@ -863,7 +863,7 @@ func claimCapacitySlotTx(ctx context.Context, tx pgx.Tx, ev *Event) (string, err
 func loadRegistrationTx(ctx context.Context, tx pgx.Tx, regID string) (*Registration, error) {
 	var reg Registration
 	err := tx.QueryRow(ctx, `
-		SELECT er.id, er.event_id, er.user_id, u.email, u.name, er.team_id, COALESCE(t.name, er.team_name_snapshot),
+		SELECT er.id, er.event_id, er.user_id, COALESCE(u.email, er.participant_email), COALESCE(u.name, er.participant_name), er.team_id, COALESCE(t.name, er.team_name_snapshot),
 		       er.registered_by, er.status, er.rejection_reason,
 		       er.reviewed_by, er.reviewed_at, er.cancelled_at, er.cancelled_by,
 		       er.promoted_at, er.created_at, er.updated_at

@@ -332,7 +332,8 @@ func DecodeMetadata(event Event) (Metadata, error) {
 		return m, nil
 	case ActionFestEventCreated, ActionFestEventUpdated, ActionFestEventDeleted,
 		ActionFestEventBannerQueued, ActionFestEventFileUploaded, ActionFestEventFileDeleted,
-		ActionFestEventTimelineChanged, ActionFestEventOrganiserAdded, ActionFestEventOrganiserRemoved:
+		ActionFestEventTimelineChanged, ActionFestEventOrganiserAdded, ActionFestEventOrganiserRemoved,
+		ActionFestTeamsImported, ActionFestRegsImported:
 		var m FestEventMetadata
 		if err := json.Unmarshal(event.Metadata, &m); err != nil {
 			return nil, fmt.Errorf("decode FestEventMetadata: %w", err)

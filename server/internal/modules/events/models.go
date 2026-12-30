@@ -146,6 +146,7 @@ type Team struct {
 	Name               string
 	JoinCode           string
 	LeaderID           string
+	LeaderEmail        string
 	RegistrationStatus *string
 	Members            []TeamMember
 	CreatedAt          time.Time
@@ -157,6 +158,7 @@ type TeamMember struct {
 	Email    string
 	Name     string
 	IsLeader bool
+	Pending  bool
 	JoinedAt time.Time
 }
 

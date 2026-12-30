@@ -1616,4 +1616,171 @@ func TestEventsSponsorsTeams_FullStackWithTestcontainers(t *testing.T) {
 			t.Fatalf("expected 403 for event organiser accessing unscoped fest task calendar, got %d", unscopedCalRec.Code)
 		}
 	})
+
+	t.Run("CSV_Import_Teams_And_Solo_On_Hidden_Draft_Events_With_Lazy_Email_Binding", func(t *testing.T) {
+		// 1. Create a HIDDEN (draft + restricted) team event (min=2, max=4).
+		evStart := festStart.Add(8 * time.Hour)
+		evEnd := evStart.Add(10 * time.Hour)
+		hiddenTeamBody, _ := json.Marshal(map[string]any{
+			"name":               "Secret Finals",
+			"start_time":         evStart,
+			"end_time":           evEnd,
+			"status":             "draft",
+			"visibility":         "restricted",
+			"participation_mode": "team",
+			"min_team_size":      2,
+			"max_team_size":      4,
+		})
+		ctReq := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+fest.Slug+"/events", bytes.NewReader(hiddenTeamBody))
+		authOrg(ctReq)
+		ctRec := httptest.NewRecorder()
+		r.ServeHTTP(ctRec, ctReq)
+		if ctRec.Code != http.StatusCreated {
+			t.Fatalf("create hidden team event status=%d body=%s", ctRec.Code, ctRec.Body.String())
+		}
+		var hiddenTeamEv EventResponse
+		_ = json.Unmarshal(ctRec.Body.Bytes(), &hiddenTeamEv)
+
+		// Upload multipart CSV with 2 valid teams (mixing existing + never-logged-in emails) + 1 undersized team.
+		csvData := strings.Join([]string{
+			"team_name,email,name,role",
+			"Team Alpha,p1@example.com,Player One,member",
+			"Team Alpha,newleader@example.com,New Leader,leader",
+			"Team Beta,beta1@example.com,Beta One,",
+			"Team Beta,beta2@example.com,Beta Two,",
+			"Team Tiny,tiny@example.com,Solo Guy,",
+		}, "\n")
+
+		uploadTeamCSV := func() ImportTeamsResponse {
+			var body bytes.Buffer
+			mw := multipart.NewWriter(&body)
+			fw, _ := mw.CreateFormFile("file", "teams.csv")
+			_, _ = fw.Write([]byte(csvData))
+			_ = mw.Close()
+
+			req := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+fest.Slug+"/events/"+hiddenTeamEv.Slug+"/teams/import", &body)
+			req.Header.Set("Content-Type", mw.FormDataContentType())
+			authOrg(req)
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("import teams CSV status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			var resp ImportTeamsResponse
+			_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+			return resp
+		}
+
+		imp := uploadTeamCSV()
+		if imp.CreatedCount != 2 || imp.ErrorCount != 1 || imp.SkippedCount != 0 {
+			t.Fatalf("expected created=2 error=1 skipped=0, got %+v", imp)
+		}
+
+		// Verify GET /teams returns both teams with confirmed registration and pending=true for newleader@example.com.
+		listReq := httptest.NewRequest(http.MethodGet, "/api/v3/fests/"+fest.Slug+"/events/"+hiddenTeamEv.Slug+"/teams", nil)
+		authOrg(listReq)
+		listRec := httptest.NewRecorder()
+		r.ServeHTTP(listRec, listReq)
+		if listRec.Code != http.StatusOK {
+			t.Fatalf("list imported teams status=%d body=%s", listRec.Code, listRec.Body.String())
+		}
+		var teamsResp TeamsResponse
+		_ = json.Unmarshal(listRec.Body.Bytes(), &teamsResp)
+		if len(teamsResp.Teams) != 2 {
+			t.Fatalf("expected 2 imported teams, got %d", len(teamsResp.Teams))
+		}
+		var alpha TeamResponse
+		for _, tm := range teamsResp.Teams {
+			if tm.Name == "Team Alpha" {
+				alpha = tm
+			}
+		}
+		if alpha.RegistrationStatus == nil || *alpha.RegistrationStatus != RegStatusConfirmed {
+			t.Fatalf("expected Team Alpha auto-confirmed, got %v", alpha.RegistrationStatus)
+		}
+		if alpha.LeaderEmail != "newleader@example.com" || alpha.LeaderID != "" {
+			t.Fatalf("expected pending leader_email=newleader@example.com with empty leader_id, got email=%q id=%q", alpha.LeaderEmail, alpha.LeaderID)
+		}
+
+		// Simulate newleader@example.com signing in via Kael -> ClaimPendingMemberships + ClaimPendingAllowlist bind user_id!
+		newLeaderUID, _ := seedUser("newleader@example.com", "New Leader Real")
+		if err := festsSvc.ClaimPendingMemberships(ctx, newLeaderUID, "newleader@example.com"); err != nil {
+			t.Fatalf("claim fest memberships: %v", err)
+		}
+		if err := eventsSvc.ClaimPendingAllowlist(ctx, newLeaderUID, "newleader@example.com"); err != nil {
+			t.Fatalf("claim event imports: %v", err)
+		}
+
+		getAlphaReq := httptest.NewRequest(http.MethodGet, "/api/v3/fests/"+fest.Slug+"/events/"+hiddenTeamEv.Slug+"/teams/"+alpha.ID, nil)
+		authOrg(getAlphaReq)
+		getAlphaRec := httptest.NewRecorder()
+		r.ServeHTTP(getAlphaRec, getAlphaReq)
+		var alphaBound TeamResponse
+		_ = json.Unmarshal(getAlphaRec.Body.Bytes(), &alphaBound)
+		if alphaBound.LeaderID != newLeaderUID {
+			t.Fatalf("expected leader_id=%s after Kael login claim, got %q", newLeaderUID, alphaBound.LeaderID)
+		}
+
+		// Re-importing the same CSV skips existing teams cleanly.
+		imp2 := uploadTeamCSV()
+		if imp2.CreatedCount != 0 || imp2.SkippedCount != 2 || imp2.ErrorCount != 1 {
+			t.Fatalf("expected re-import created=0 skipped=2 error=1, got %+v", imp2)
+		}
+
+		// 2. Hidden (draft) solo event CSV import via text/csv.
+		hiddenSoloBody, _ := json.Marshal(map[string]any{
+			"name":               "Secret Solo Quiz",
+			"start_time":         evStart,
+			"end_time":           evEnd,
+			"status":             "draft",
+			"visibility":         "restricted",
+			"participation_mode": "solo",
+		})
+		csReq := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+fest.Slug+"/events", bytes.NewReader(hiddenSoloBody))
+		authOrg(csReq)
+		csRec := httptest.NewRecorder()
+		r.ServeHTTP(csRec, csReq)
+		if csRec.Code != http.StatusCreated {
+			t.Fatalf("create hidden solo event status=%d body=%s", csRec.Code, csRec.Body.String())
+		}
+		var hiddenSoloEv EventResponse
+		_ = json.Unmarshal(csRec.Body.Bytes(), &hiddenSoloEv)
+
+		soloCSV := "email,name\np1@example.com,Player One\nnewsolo@example.com,New Solo\n"
+		soloImpReq := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+fest.Slug+"/events/"+hiddenSoloEv.Slug+"/registrations/import", strings.NewReader(soloCSV))
+		soloImpReq.Header.Set("Content-Type", "text/csv")
+		authOrg(soloImpReq)
+		soloImpRec := httptest.NewRecorder()
+		r.ServeHTTP(soloImpRec, soloImpReq)
+		if soloImpRec.Code != http.StatusOK {
+			t.Fatalf("import solo CSV status=%d body=%s", soloImpRec.Code, soloImpRec.Body.String())
+		}
+		var soloResp ImportSoloRegistrationsResponse
+		_ = json.Unmarshal(soloImpRec.Body.Bytes(), &soloResp)
+		if soloResp.CreatedCount != 2 || soloResp.ErrorCount != 0 {
+			t.Fatalf("expected 2 solo registrations imported, got %+v", soloResp)
+		}
+
+		// Simulate newsolo@example.com logging in via Kael -> binds user_id on event_registrations.
+		newSoloUID, _ := seedUser("newsolo@example.com", "New Solo Real")
+		if err := eventsSvc.ClaimPendingAllowlist(ctx, newSoloUID, "newsolo@example.com"); err != nil {
+			t.Fatalf("claim solo registration: %v", err)
+		}
+
+		listSoloRegs := httptest.NewRequest(http.MethodGet, "/api/v3/fests/"+fest.Slug+"/events/"+hiddenSoloEv.Slug+"/registrations", nil)
+		authOrg(listSoloRegs)
+		listSoloRegsRec := httptest.NewRecorder()
+		r.ServeHTTP(listSoloRegsRec, listSoloRegs)
+		var soloRegs RegistrationsResponse
+		_ = json.Unmarshal(listSoloRegsRec.Body.Bytes(), &soloRegs)
+		var foundBound bool
+		for _, reg := range soloRegs.Registrations {
+			if reg.UserID != nil && *reg.UserID == newSoloUID && reg.Status == RegStatusConfirmed {
+				foundBound = true
+			}
+		}
+		if !foundBound {
+			t.Fatalf("expected newsolo@example.com registration bound to %s, got %+v", newSoloUID, soloRegs.Registrations)
+		}
+	})
 }

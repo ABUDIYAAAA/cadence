@@ -179,10 +179,11 @@ type TransferLeaderRequest struct {
 }
 
 type TeamMemberResponse struct {
-	UserID   string    `json:"user_id"`
+	UserID   string    `json:"user_id,omitempty"`
 	Email    string    `json:"email"`
 	Name     string    `json:"name"`
 	IsLeader bool      `json:"is_leader"`
+	Pending  bool      `json:"pending,omitempty"`
 	JoinedAt time.Time `json:"joined_at"`
 }
 
@@ -191,7 +192,8 @@ type TeamResponse struct {
 	EventID            string               `json:"event_id"`
 	Name               string               `json:"name"`
 	JoinCode           string               `json:"join_code"`
-	LeaderID           string               `json:"leader_id"`
+	LeaderID           string               `json:"leader_id,omitempty"`
+	LeaderEmail        string               `json:"leader_email,omitempty"`
 	RegistrationStatus *string              `json:"registration_status,omitempty"`
 	Members            []TeamMemberResponse `json:"members"`
 	CreatedAt          time.Time            `json:"created_at"`

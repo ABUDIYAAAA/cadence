@@ -246,7 +246,8 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		errors.Is(err, ErrInvalidFileType),
 		errors.Is(err, ErrInvalidTimelineTitle),
 		errors.Is(err, ErrInvalidTimelineTimes),
-		errors.Is(err, ErrInvalidTimelineFilter):
+		errors.Is(err, ErrInvalidTimelineFilter),
+		errors.Is(err, ErrInvalidImportPayload):
 		utils.ErrorJSON(w, http.StatusBadRequest, err.Error())
 	default:
 		utils.ErrorJSON(w, http.StatusInternalServerError, "internal server error")

@@ -868,21 +868,28 @@ func (u eventBannerUpdater) MarkImageFailed(ctx context.Context, eventID, jobID 
 	return nil
 }
 
-// ClaimPendingAllowlist binds lazy email allowlist entries to userID on Kael sign-in.
+// ClaimPendingAllowlist binds lazy email entries (event allowlist, imported teams, team members,
+// and solo registrations) to userID on Kael sign-in.
 func (r *Repository) ClaimPendingAllowlist(ctx context.Context, userID, email string) (int64, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
 	if userID == "" || email == "" {
 		return 0, nil
 	}
-	tag, err := r.db.Exec(ctx, `
-		UPDATE event_allowed_users
-		SET user_id = $1
-		WHERE LOWER(email) = $2 AND user_id IS NULL
-	`, userID, email)
-	if err != nil {
-		return 0, fmt.Errorf("claim pending event allowlist: %w", err)
+	var total int64
+	queries := []string{
+		`UPDATE event_allowed_users SET user_id = $1 WHERE LOWER(email) = $2 AND user_id IS NULL`,
+		`UPDATE event_teams SET leader_id = $1 WHERE LOWER(leader_email) = $2 AND leader_id IS NULL`,
+		`UPDATE event_team_members SET user_id = $1 WHERE LOWER(email) = $2 AND user_id IS NULL`,
+		`UPDATE event_registrations SET user_id = $1 WHERE LOWER(participant_email) = $2 AND user_id IS NULL`,
 	}
-	return tag.RowsAffected(), nil
+	for _, q := range queries {
+		tag, err := r.db.Exec(ctx, q, userID, email)
+		if err != nil {
+			return total, fmt.Errorf("claim pending event email binding: %w", err)
+		}
+		total += tag.RowsAffected()
+	}
+	return total, nil
 }
 
 // --- Internal helpers ---

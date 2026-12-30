@@ -41,22 +41,27 @@ func (r *Repository) CreateTeam(ctx context.Context, fest *fests.Fest, ev *Event
 		}
 	}
 
+	var leaderEmail string
+	if err := tx.QueryRow(ctx, `SELECT LOWER(email) FROM users WHERE id = $1`, leaderID).Scan(&leaderEmail); err != nil {
+		return nil, fmt.Errorf("lookup leader email: %w", err)
+	}
+
 	var t Team
 	err = tx.QueryRow(ctx, `
-		INSERT INTO event_teams (event_id, name, join_code, leader_id)
-		VALUES ($1, $2, $3, $4)
-		RETURNING id, event_id, name, join_code, leader_id, created_at, updated_at
-	`, ev.ID, name, joinCode, leaderID).Scan(
-		&t.ID, &t.EventID, &t.Name, &t.JoinCode, &t.LeaderID, &t.CreatedAt, &t.UpdatedAt,
+		INSERT INTO event_teams (event_id, name, join_code, leader_id, leader_email)
+		VALUES ($1, $2, $3, $4, $5)
+		RETURNING id, event_id, name, join_code, COALESCE(leader_id::text, ''), leader_email, created_at, updated_at
+	`, ev.ID, name, joinCode, leaderID, leaderEmail).Scan(
+		&t.ID, &t.EventID, &t.Name, &t.JoinCode, &t.LeaderID, &t.LeaderEmail, &t.CreatedAt, &t.UpdatedAt,
 	)
 	if err != nil {
 		return nil, mapPgError(err, "insert event team")
 	}
 
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO event_team_members (team_id, event_id, user_id)
-		VALUES ($1, $2, $3)
-	`, t.ID, ev.ID, leaderID); err != nil {
+		INSERT INTO event_team_members (team_id, event_id, user_id, email)
+		VALUES ($1, $2, $3, $4)
+	`, t.ID, ev.ID, leaderID, leaderEmail); err != nil {
 		return nil, fmt.Errorf("insert team leader member: %w", err)
 	}
 
@@ -105,12 +110,12 @@ func (r *Repository) JoinTeamByCode(ctx context.Context, fest *fests.Fest, ev *E
 
 	var t Team
 	err = tx.QueryRow(ctx, `
-		SELECT id, event_id, name, join_code, leader_id, created_at, updated_at
+		SELECT id, event_id, name, join_code, COALESCE(leader_id::text, ''), leader_email, created_at, updated_at
 		FROM event_teams
 		WHERE event_id = $1 AND UPPER(join_code) = UPPER($2)
 		FOR UPDATE
 	`, ev.ID, strings.TrimSpace(joinCode)).Scan(
-		&t.ID, &t.EventID, &t.Name, &t.JoinCode, &t.LeaderID, &t.CreatedAt, &t.UpdatedAt,
+		&t.ID, &t.EventID, &t.Name, &t.JoinCode, &t.LeaderID, &t.LeaderEmail, &t.CreatedAt, &t.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -141,10 +146,15 @@ func (r *Repository) JoinTeamByCode(ctx context.Context, fest *fests.Fest, ev *E
 		return nil, ErrTeamFull
 	}
 
+	var userEmail string
+	if err := tx.QueryRow(ctx, `SELECT LOWER(email) FROM users WHERE id = $1`, userID).Scan(&userEmail); err != nil {
+		return nil, fmt.Errorf("lookup joining user email: %w", err)
+	}
+
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO event_team_members (team_id, event_id, user_id)
-		VALUES ($1, $2, $3)
-	`, t.ID, ev.ID, userID); err != nil {
+		INSERT INTO event_team_members (team_id, event_id, user_id, email)
+		VALUES ($1, $2, $3, $4)
+	`, t.ID, ev.ID, userID, userEmail); err != nil {
 		return nil, fmt.Errorf("insert team member: %w", err)
 	}
 
@@ -181,7 +191,7 @@ func (r *Repository) ListTeams(ctx context.Context, eventID string, onlyUserID s
 		err  error
 	)
 	const selectCols = `
-		SELECT t.id, t.event_id, t.name, t.join_code, t.leader_id, er.status, t.created_at, t.updated_at
+		SELECT t.id, t.event_id, t.name, t.join_code, COALESCE(t.leader_id::text, ''), t.leader_email, er.status, t.created_at, t.updated_at
 		FROM event_teams t
 		LEFT JOIN event_registrations er
 		  ON er.team_id = t.id AND er.status IN ('pending_approval', 'confirmed', 'waitlisted')
@@ -209,7 +219,7 @@ func (r *Repository) ListTeams(ctx context.Context, eventID string, onlyUserID s
 	for rows.Next() {
 		var t Team
 		if err := rows.Scan(
-			&t.ID, &t.EventID, &t.Name, &t.JoinCode, &t.LeaderID, &t.RegistrationStatus, &t.CreatedAt, &t.UpdatedAt,
+			&t.ID, &t.EventID, &t.Name, &t.JoinCode, &t.LeaderID, &t.LeaderEmail, &t.RegistrationStatus, &t.CreatedAt, &t.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan event team: %w", err)
 		}
@@ -241,9 +251,9 @@ func (r *Repository) batchHydrateTeams(ctx context.Context, teams []Team) error 
 	}
 
 	rows, err := r.db.Query(ctx, `
-		SELECT tm.team_id, tm.user_id, u.email, u.name, tm.joined_at
+		SELECT tm.team_id, COALESCE(tm.user_id::text, ''), COALESCE(u.email, tm.email), COALESCE(u.name, tm.invited_name, ''), tm.joined_at
 		FROM event_team_members tm
-		JOIN users u ON u.id = tm.user_id
+		LEFT JOIN users u ON u.id = tm.user_id
 		WHERE tm.team_id = ANY($1::uuid[])
 		ORDER BY tm.joined_at ASC
 	`, ids)
@@ -260,8 +270,10 @@ func (r *Repository) batchHydrateTeams(ctx context.Context, teams []Team) error 
 		if err := rows.Scan(&teamID, &m.UserID, &m.Email, &m.Name, &m.JoinedAt); err != nil {
 			return fmt.Errorf("scan batched team member: %w", err)
 		}
+		m.Pending = m.UserID == ""
 		if t, ok := byID[teamID]; ok {
-			m.IsLeader = m.UserID == t.LeaderID
+			m.IsLeader = (t.LeaderID != "" && m.UserID == t.LeaderID) ||
+				(t.LeaderEmail != "" && strings.EqualFold(m.Email, t.LeaderEmail))
 			if m.IsLeader {
 				t.Members = append([]TeamMember{m}, t.Members...)
 			} else {
@@ -281,13 +293,13 @@ func (r *Repository) GetTeamByID(ctx context.Context, eventID, teamID string) (*
 
 	var t Team
 	err = tx.QueryRow(ctx, `
-		SELECT t.id, t.event_id, t.name, t.join_code, t.leader_id, er.status, t.created_at, t.updated_at
+		SELECT t.id, t.event_id, t.name, t.join_code, COALESCE(t.leader_id::text, ''), t.leader_email, er.status, t.created_at, t.updated_at
 		FROM event_teams t
 		LEFT JOIN event_registrations er
 		  ON er.team_id = t.id AND er.status IN ('pending_approval', 'confirmed', 'waitlisted')
 		WHERE t.id = $1 AND t.event_id = $2
 	`, teamID, eventID).Scan(
-		&t.ID, &t.EventID, &t.Name, &t.JoinCode, &t.LeaderID, &t.RegistrationStatus, &t.CreatedAt, &t.UpdatedAt,
+		&t.ID, &t.EventID, &t.Name, &t.JoinCode, &t.LeaderID, &t.LeaderEmail, &t.RegistrationStatus, &t.CreatedAt, &t.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -318,11 +330,11 @@ func (r *Repository) LeaveTeam(ctx context.Context, fest *fests.Fest, ev *Event,
 
 	var t Team
 	err = tx.QueryRow(ctx, `
-		SELECT id, event_id, name, leader_id
+		SELECT id, event_id, name, COALESCE(leader_id::text, ''), leader_email
 		FROM event_teams
 		WHERE id = $1 AND event_id = $2
 		FOR UPDATE
-	`, teamID, ev.ID).Scan(&t.ID, &t.EventID, &t.Name, &t.LeaderID)
+	`, teamID, ev.ID).Scan(&t.ID, &t.EventID, &t.Name, &t.LeaderID, &t.LeaderEmail)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, ErrTeamNotFound
@@ -417,11 +429,11 @@ func (r *Repository) KickTeamMember(ctx context.Context, fest *fests.Fest, ev *E
 
 	var t Team
 	err = tx.QueryRow(ctx, `
-		SELECT id, event_id, name, leader_id
+		SELECT id, event_id, name, COALESCE(leader_id::text, ''), leader_email
 		FROM event_teams
 		WHERE id = $1 AND event_id = $2
 		FOR UPDATE
-	`, teamID, ev.ID).Scan(&t.ID, &t.EventID, &t.Name, &t.LeaderID)
+	`, teamID, ev.ID).Scan(&t.ID, &t.EventID, &t.Name, &t.LeaderID, &t.LeaderEmail)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrTeamNotFound
@@ -482,12 +494,12 @@ func (r *Repository) TransferTeamLeadership(ctx context.Context, fest *fests.Fes
 
 	var t Team
 	err = tx.QueryRow(ctx, `
-		SELECT id, event_id, name, join_code, leader_id, created_at, updated_at
+		SELECT id, event_id, name, join_code, COALESCE(leader_id::text, ''), leader_email, created_at, updated_at
 		FROM event_teams
 		WHERE id = $1 AND event_id = $2
 		FOR UPDATE
 	`, teamID, ev.ID).Scan(
-		&t.ID, &t.EventID, &t.Name, &t.JoinCode, &t.LeaderID, &t.CreatedAt, &t.UpdatedAt,
+		&t.ID, &t.EventID, &t.Name, &t.JoinCode, &t.LeaderID, &t.LeaderEmail, &t.CreatedAt, &t.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -510,10 +522,12 @@ func (r *Repository) TransferTeamLeadership(ctx context.Context, fest *fests.Fes
 
 	if err := tx.QueryRow(ctx, `
 		UPDATE event_teams
-		SET leader_id = $2, updated_at = CURRENT_TIMESTAMP
+		SET leader_id = $2,
+		    leader_email = COALESCE((SELECT LOWER(email) FROM users WHERE id = $2), leader_email),
+		    updated_at = CURRENT_TIMESTAMP
 		WHERE id = $1
-		RETURNING leader_id, updated_at
-	`, t.ID, newLeaderID).Scan(&t.LeaderID, &t.UpdatedAt); err != nil {
+		RETURNING COALESCE(leader_id::text, ''), leader_email, updated_at
+	`, t.ID, newLeaderID).Scan(&t.LeaderID, &t.LeaderEmail, &t.UpdatedAt); err != nil {
 		return nil, fmt.Errorf("update team leader: %w", err)
 	}
 
@@ -566,7 +580,7 @@ func (r *Repository) DisbandTeam(ctx context.Context, fest *fests.Fest, ev *Even
 
 	var t Team
 	err = tx.QueryRow(ctx, `
-		SELECT id, event_id, name, leader_id
+		SELECT id, event_id, name, COALESCE(leader_id::text, '')
 		FROM event_teams
 		WHERE id = $1 AND event_id = $2
 		FOR UPDATE
@@ -664,12 +678,12 @@ func lockAndCheckSingleTeamTx(ctx context.Context, tx pgx.Tx, eventID, userID st
 
 func hydrateTeamMembersTx(ctx context.Context, tx pgx.Tx, t *Team) error {
 	rows, err := tx.Query(ctx, `
-		SELECT tm.user_id, u.email, u.name, tm.joined_at
+		SELECT COALESCE(tm.user_id::text, ''), COALESCE(u.email, tm.email), COALESCE(u.name, tm.invited_name, ''), tm.joined_at
 		FROM event_team_members tm
-		JOIN users u ON u.id = tm.user_id
+		LEFT JOIN users u ON u.id = tm.user_id
 		WHERE tm.team_id = $1
-		ORDER BY (tm.user_id = $2) DESC, tm.joined_at ASC
-	`, t.ID, t.LeaderID)
+		ORDER BY tm.joined_at ASC
+	`, t.ID)
 	if err != nil {
 		return fmt.Errorf("load team members: %w", err)
 	}
@@ -681,8 +695,14 @@ func hydrateTeamMembersTx(ctx context.Context, tx pgx.Tx, t *Team) error {
 		if err := rows.Scan(&m.UserID, &m.Email, &m.Name, &m.JoinedAt); err != nil {
 			return fmt.Errorf("scan team member: %w", err)
 		}
-		m.IsLeader = m.UserID == t.LeaderID
-		t.Members = append(t.Members, m)
+		m.Pending = m.UserID == ""
+		m.IsLeader = (t.LeaderID != "" && m.UserID == t.LeaderID) ||
+			(t.LeaderEmail != "" && strings.EqualFold(m.Email, t.LeaderEmail))
+		if m.IsLeader {
+			t.Members = append([]TeamMember{m}, t.Members...)
+		} else {
+			t.Members = append(t.Members, m)
+		}
 	}
 	return rows.Err()
 }

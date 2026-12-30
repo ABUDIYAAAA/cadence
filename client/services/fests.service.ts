@@ -6,15 +6,20 @@ import type {
   BulkAddMembersResponse,
   CheckSlugResponse,
   CreateFestRequest,
+  CreateRoleRequest,
   FestResponse,
+  GroupResponse,
   GroupsResponse,
   LogoUploadResponse,
   MemberResponse,
   MembersResponse,
   MyFestsResponse,
+  PermissionsResponse,
+  RolesResponse,
   TransferOwnershipRequest,
   UpdateFestRequest,
   UpdateMemberRolesRequest,
+  UpdateRoleRequest,
 } from "@/types/fests";
 
 export const festsService = {
@@ -75,6 +80,53 @@ export const festsService = {
           "Content-Type": "multipart/form-data",
         },
       }
+    );
+    return data;
+  },
+
+  async listPermissions(slug: string): Promise<PermissionsResponse> {
+    const { data } = await apiClient.get<PermissionsResponse>(
+      `/fests/${encodeURIComponent(slug)}/permissions`
+    );
+    return data;
+  },
+
+  async listRoles(slug: string): Promise<RolesResponse> {
+    const { data } = await apiClient.get<RolesResponse>(
+      `/fests/${encodeURIComponent(slug)}/roles`
+    );
+    return data;
+  },
+
+  async createRole(
+    slug: string,
+    payload: CreateRoleRequest
+  ): Promise<GroupResponse> {
+    const { data } = await apiClient.post<GroupResponse>(
+      `/fests/${encodeURIComponent(slug)}/roles`,
+      payload
+    );
+    return data;
+  },
+
+  async updateRole(
+    slug: string,
+    roleId: string,
+    payload: UpdateRoleRequest
+  ): Promise<GroupResponse> {
+    const { data } = await apiClient.patch<GroupResponse>(
+      `/fests/${encodeURIComponent(slug)}/roles/${encodeURIComponent(roleId)}`,
+      payload
+    );
+    return data;
+  },
+
+  async deleteRole(
+    slug: string,
+    roleId: string
+  ): Promise<SimpleMessageResponse> {
+    const { data } = await apiClient.delete<SimpleMessageResponse>(
+      `/fests/${encodeURIComponent(slug)}/roles/${encodeURIComponent(roleId)}`
     );
     return data;
   },

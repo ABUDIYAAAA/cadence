@@ -15,15 +15,15 @@ import {
 import { useAuth } from "@/providers/auth-provider";
 import { useFestWorkspace } from "@/providers/fest-workspace-provider";
 import { useToast } from "@/providers/toast-provider";
+import { useTransferFestOwnership } from "@/hooks/fests/use-fests";
+import { useFestGroups } from "@/hooks/fests/use-fest-roles";
 import {
   useAddFestMember,
   useBulkAddFestMembers,
-  useFestGroups,
   useFestMembers,
   useRemoveFestMember,
-  useTransferFestOwnership,
   useUpdateFestMemberRoles,
-} from "@/hooks/use-fests";
+} from "@/hooks/fests/use-fest-members";
 import { apiErrorMessage } from "@/lib/utils";
 import type { MemberResponse } from "@/types/fests";
 import { Alert } from "@/components/ui/alert";

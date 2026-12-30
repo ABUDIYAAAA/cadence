@@ -14,7 +14,7 @@ import {
 } from "lucide-react";
 import { useAuth } from "@/providers/auth-provider";
 import { useToast } from "@/providers/toast-provider";
-import { useMyFests } from "@/hooks/use-fests";
+import { useMyFests } from "@/hooks/fests/use-fests";
 import { getPostAuthRoute, getWorkspaceRoute } from "@/lib/oauth-callback";
 import { Button } from "@/components/ui/button";
 

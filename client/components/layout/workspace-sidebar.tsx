@@ -5,9 +5,12 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
   Calendar,
+  ChevronDown,
   ChevronUp,
   LayoutDashboard,
   LogOut,
+  Shield,
+  UserCog,
   Users,
   X,
 } from "lucide-react";
@@ -22,24 +25,30 @@ interface NavItem {
   icon: React.ComponentType<{ className?: string }>;
 }
 
-interface NavGroup {
-  label?: string;
+interface CollapsibleNavSection {
+  id: string;
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
   items: NavItem[];
 }
 
 const ITEM_H = 44;
 const ITEM_GAP = 4;
-const GROUP_HEADER_H = 28;
-const GROUP_GAP = 8;
 const EASE_DRAWER = "ease-[cubic-bezier(0.32,0.72,0,1)]";
 
-function NavList({
-  groups,
+function WorkspaceNav({
+  overviewItem,
+  collapsibleSections,
+  openSections,
+  onToggleSection,
   activeHref,
   pinned,
   onNavigate,
 }: {
-  groups: NavGroup[];
+  overviewItem: NavItem;
+  collapsibleSections: CollapsibleNavSection[];
+  openSections: Record<string, boolean>;
+  onToggleSection: (id: string) => void;
   activeHref: string | null;
   pinned?: boolean;
   onNavigate?: () => void;
@@ -51,105 +60,137 @@ function NavList({
       : "opacity-0 group-hover/rail:opacity-100 group-has-[:focus-visible]/rail:opacity-100"
   );
 
-  let cursorY = 0;
-  let activeY: number | null = null;
-  for (let g = 0; g < groups.length; g++) {
-    if (g > 0) cursorY += GROUP_GAP;
-    if (groups[g].label) cursorY += GROUP_HEADER_H;
-    for (let i = 0; i < groups[g].items.length; i++) {
-      if (groups[g].items[i].href === activeHref) {
-        activeY = cursorY;
-      }
-      cursorY += ITEM_H + (i < groups[g].items.length - 1 ? ITEM_GAP : 0);
-    }
-  }
+  const OverviewIcon = overviewItem.icon;
+  const overviewActive = overviewItem.href === activeHref;
 
   return (
-    <nav className="relative flex flex-col" aria-label="Workspace navigation">
-      {/* Gliding active indicator */}
-      <span
-        aria-hidden="true"
+    <nav className="flex flex-col gap-1" aria-label="Workspace navigation">
+      {/* Overview */}
+      <Link
+        href={overviewItem.href}
+        onClick={onNavigate}
+        aria-current={overviewActive ? "page" : undefined}
         className={cn(
-          "absolute left-0 top-0 w-full rounded-[14px] bg-[var(--color-dark)] shadow-[0_6px_16px_-6px_rgba(10,14,24,0.45)]",
-          "transition-[transform,opacity] duration-300 motion-reduce:transition-none",
-          EASE_DRAWER,
-          activeY === null ? "opacity-0" : "opacity-100"
+          "flex items-center rounded-[14px] outline-none",
+          "focus-visible:ring-2 focus-visible:ring-[var(--color-blue)] focus-visible:ring-offset-0",
+          "transition-[color,background-color,transform] duration-150 active:scale-[0.97]",
+          overviewActive
+            ? "bg-[var(--color-dark)] text-[var(--ink-inverse)] shadow-[0_6px_16px_-6px_rgba(10,14,24,0.45)]"
+            : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--card-solid-subtle)]"
         )}
-        style={{
-          height: ITEM_H,
-          transform: `translateY(${activeY ?? 0}px)`,
-        }}
-      />
-
-      {groups.map((group, groupIdx) => (
-        <div
-          key={group.label ?? `group-${groupIdx}`}
-          style={groupIdx > 0 ? { marginTop: GROUP_GAP } : undefined}
+        style={{ height: ITEM_H }}
+      >
+        <span
+          className="grid place-items-center shrink-0"
+          style={{ width: ITEM_H, height: ITEM_H }}
         >
-          {group.label && (
-            <div
-              className="relative flex items-center"
-              style={{ height: GROUP_HEADER_H }}
-            >
-              {!pinned && (
-                <span
-                  aria-hidden="true"
-                  className="absolute left-1/2 -translate-x-1/2 h-px w-6 bg-[var(--card-line)] transition-opacity duration-200 opacity-100 group-hover/rail:opacity-0 group-has-[:focus-visible]/rail:opacity-0 motion-reduce:transition-none"
-                />
+          <OverviewIcon className="h-[18px] w-[18px]" />
+        </span>
+        <span
+          className={cn(
+            labelCls,
+            overviewActive ? "font-semibold" : "font-medium"
+          )}
+        >
+          {overviewItem.label}
+        </span>
+      </Link>
+
+      {/* Collapsible Sections (e.g. User Management) */}
+      {collapsibleSections.map((section) => {
+        const SectionIcon = section.icon;
+        const isOpen = openSections[section.id] ?? true;
+        const hasActiveChild = section.items.some((i) => i.href === activeHref);
+        const parentHighlighted = hasActiveChild && !isOpen;
+
+        return (
+          <div key={section.id} className="flex flex-col" style={{ gap: ITEM_GAP }}>
+            <button
+              type="button"
+              onClick={() => onToggleSection(section.id)}
+              aria-expanded={isOpen}
+              className={cn(
+                "flex w-full items-center rounded-[14px] outline-none cursor-pointer",
+                "focus-visible:ring-2 focus-visible:ring-[var(--color-blue)] focus-visible:ring-offset-0",
+                "transition-[color,background-color,transform] duration-150 active:scale-[0.97]",
+                parentHighlighted
+                  ? "bg-[var(--color-dark)] text-[var(--ink-inverse)] shadow-[0_6px_16px_-6px_rgba(10,14,24,0.45)]"
+                  : hasActiveChild
+                    ? "text-[var(--ink-primary)] hover:bg-[var(--card-solid-subtle)]"
+                    : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--card-solid-subtle)]"
               )}
+              style={{ height: ITEM_H }}
+            >
+              <span
+                className="grid place-items-center shrink-0"
+                style={{ width: ITEM_H, height: ITEM_H }}
+              >
+                <SectionIcon className="h-[18px] w-[18px]" />
+              </span>
               <span
                 className={cn(
-                  "px-3 text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-tertiary)] whitespace-nowrap transition-opacity duration-200 motion-reduce:transition-none",
-                  pinned
-                    ? "opacity-100"
-                    : "opacity-0 group-hover/rail:opacity-100 group-has-[:focus-visible]/rail:opacity-100"
+                  labelCls,
+                  "flex-1 text-left",
+                  hasActiveChild ? "font-semibold" : "font-medium"
                 )}
               >
-                {group.label}
+                {section.label}
               </span>
-            </div>
-          )}
+              <ChevronDown
+                className={cn(
+                  "mr-3 h-3.5 w-3.5 shrink-0 transition-transform duration-200",
+                  labelCls,
+                  isOpen ? "rotate-180" : ""
+                )}
+              />
+            </button>
 
-          <div className="flex flex-col" style={{ gap: ITEM_GAP }}>
-            {group.items.map((item) => {
-              const active = item.href === activeHref;
-              const Icon = item.icon;
-              return (
-                <Link
-                  key={item.href}
-                  href={item.href}
-                  onClick={onNavigate}
-                  aria-current={active ? "page" : undefined}
-                  className={cn(
-                    "relative z-10 flex items-center rounded-[14px] outline-none",
-                    "focus-visible:ring-2 focus-visible:ring-[var(--color-blue)] focus-visible:ring-offset-0",
-                    "transition-[color,background-color,transform] duration-150 active:scale-[0.97]",
-                    active
-                      ? "text-[var(--ink-inverse)]"
-                      : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--card-solid-subtle)]"
-                  )}
-                  style={{ height: ITEM_H }}
-                >
-                  <span
-                    className="grid place-items-center shrink-0"
-                    style={{ width: ITEM_H, height: ITEM_H }}
-                  >
-                    <Icon className="h-[18px] w-[18px]" />
-                  </span>
-                  <span
-                    className={cn(
-                      labelCls,
-                      active ? "font-semibold" : "font-medium"
-                    )}
-                  >
-                    {item.label}
-                  </span>
-                </Link>
-              );
-            })}
+            {isOpen && (
+              <div
+                className="flex flex-col"
+                style={{ gap: ITEM_GAP }}
+              >
+                {section.items.map((item) => {
+                  const active = item.href === activeHref;
+                  const Icon = item.icon;
+                  return (
+                    <Link
+                      key={item.href}
+                      href={item.href}
+                      onClick={onNavigate}
+                      aria-current={active ? "page" : undefined}
+                      className={cn(
+                        "flex items-center rounded-[14px] outline-none",
+                        "focus-visible:ring-2 focus-visible:ring-[var(--color-blue)] focus-visible:ring-offset-0",
+                        "transition-[color,background-color,transform] duration-150 active:scale-[0.97]",
+                        active
+                          ? "bg-[var(--color-dark)] text-[var(--ink-inverse)] shadow-[0_6px_16px_-6px_rgba(10,14,24,0.45)]"
+                          : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--card-solid-subtle)]"
+                      )}
+                      style={{ height: ITEM_H }}
+                    >
+                      <span
+                        className="grid place-items-center shrink-0"
+                        style={{ width: ITEM_H, height: ITEM_H }}
+                      >
+                        <Icon className="h-[16px] w-[16px]" />
+                      </span>
+                      <span
+                        className={cn(
+                          labelCls,
+                          active ? "font-semibold" : "font-medium"
+                        )}
+                      >
+                        {item.label}
+                      </span>
+                    </Link>
+                  );
+                })}
+              </div>
+            )}
           </div>
-        </div>
-      ))}
+        );
+      })}
     </nav>
   );
 }
@@ -292,11 +333,21 @@ function UserChip({
 export function WorkspaceSidebar() {
   const pathname = usePathname();
   const { user } = useAuth();
-  const { slug, fest, isOwner, isOrganiser, groups, canManageMembers } =
-    useFestWorkspace();
+  const {
+    slug,
+    fest,
+    isOwner,
+    isOrganiser,
+    groups,
+    canManageMembers,
+    canManageRoles,
+  } = useFestWorkspace();
 
   const [mobileOpen, setMobileOpen] = useState(false);
   const [chipMenuOpen, setChipMenuOpen] = useState(false);
+  const [openSections, setOpenSections] = useState<Record<string, boolean>>({
+    "user-management": true,
+  });
 
   useEffect(() => {
     const toggle = () => setMobileOpen((prev) => !prev);
@@ -315,40 +366,60 @@ export function WorkspaceSidebar() {
 
   const baseHref = `/fests/${encodeURIComponent(slug)}`;
 
-  const navGroups = useMemo<NavGroup[]>(() => {
-    const primaryItems: NavItem[] = [
-      {
-        label: "Overview",
-        href: baseHref,
-        icon: LayoutDashboard,
-      },
-    ];
+  const overviewItem = useMemo<NavItem>(
+    () => ({
+      label: "Overview",
+      href: baseHref,
+      icon: LayoutDashboard,
+    }),
+    [baseHref]
+  );
 
+  const collapsibleSections = useMemo<CollapsibleNavSection[]>(() => {
+    const userMgmtItems: NavItem[] = [];
     if (canManageMembers) {
-      primaryItems.push({
+      userMgmtItems.push({
         label: "Members",
         href: `${baseHref}/members`,
         icon: Users,
       });
     }
+    if (canManageRoles) {
+      userMgmtItems.push({
+        label: "Roles",
+        href: `${baseHref}/roles`,
+        icon: Shield,
+      });
+    }
+
+    if (userMgmtItems.length === 0) return [];
 
     return [
       {
-        label: "Workspace",
-        items: primaryItems,
+        id: "user-management",
+        label: "User Management",
+        icon: UserCog,
+        items: userMgmtItems,
       },
     ];
-  }, [baseHref, canManageMembers]);
+  }, [baseHref, canManageMembers, canManageRoles]);
 
   const activeHref = useMemo(() => {
-    const allItems = navGroups.flatMap((g) => g.items);
+    const allItems = [
+      overviewItem,
+      ...collapsibleSections.flatMap((s) => s.items),
+    ];
     const exact = allItems.find((item) => pathname === item.href);
     if (exact) return exact.href;
     const prefix = allItems
       .filter((item) => item.href !== baseHref && pathname.startsWith(item.href))
       .sort((a, b) => b.href.length - a.href.length)[0];
     return prefix?.href ?? (pathname === baseHref ? baseHref : null);
-  }, [navGroups, pathname, baseHref]);
+  }, [overviewItem, collapsibleSections, pathname, baseHref]);
+
+  const toggleSection = (id: string) => {
+    setOpenSections((prev) => ({ ...prev, [id]: !(prev[id] ?? true) }));
+  };
 
   const roleLabel = isOwner
     ? "Owner"
@@ -370,8 +441,11 @@ export function WorkspaceSidebar() {
           )}
         >
           <div className="flex-1 overflow-y-auto overflow-x-hidden">
-            <NavList
-              groups={navGroups}
+            <WorkspaceNav
+              overviewItem={overviewItem}
+              collapsibleSections={collapsibleSections}
+              openSections={openSections}
+              onToggleSection={toggleSection}
               activeHref={activeHref}
               pinned={chipMenuOpen}
             />
@@ -417,8 +491,11 @@ export function WorkspaceSidebar() {
             </div>
 
             <div className="flex-1 overflow-y-auto">
-              <NavList
-                groups={navGroups}
+              <WorkspaceNav
+                overviewItem={overviewItem}
+                collapsibleSections={collapsibleSections}
+                openSections={openSections}
+                onToggleSection={toggleSection}
                 activeHref={activeHref}
                 pinned
                 onNavigate={() => setMobileOpen(false)}

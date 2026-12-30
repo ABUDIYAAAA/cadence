@@ -2,7 +2,7 @@
 
 import React from "react";
 import Link from "next/link";
-import { ArrowLeft, Users } from "lucide-react";
+import { ArrowLeft, Shield, Users } from "lucide-react";
 import { useFestWorkspace } from "@/providers/fest-workspace-provider";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -15,8 +15,15 @@ import {
 } from "@/components/ui/card";
 
 export default function WorkspacePageClient() {
-  const { slug, fest, isOwner, isOrganiser, groups, canManageMembers } =
-    useFestWorkspace();
+  const {
+    slug,
+    fest,
+    isOwner,
+    isOrganiser,
+    groups,
+    canManageMembers,
+    canManageRoles,
+  } = useFestWorkspace();
 
   const roleLabel = isOwner
     ? "Owner"
@@ -51,6 +58,14 @@ export default function WorkspacePageClient() {
               <Button variant="primary" size="sm" className="gap-1.5 text-xs">
                 <Users className="h-3.5 w-3.5" />
                 <span>Manage Members</span>
+              </Button>
+            </Link>
+          )}
+          {canManageRoles && (
+            <Link href={`/fests/${encodeURIComponent(slug)}/roles`}>
+              <Button variant="outline" size="sm" className="gap-1.5 text-xs">
+                <Shield className="h-3.5 w-3.5" />
+                <span>Manage Roles</span>
               </Button>
             </Link>
           )}

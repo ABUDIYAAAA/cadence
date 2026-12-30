@@ -9,7 +9,7 @@ import React, {
   useRef,
 } from "react";
 import { useAuth } from "@/providers/auth-provider";
-import { useMyFests } from "@/hooks/use-fests";
+import { useMyFests } from "@/hooks/fests/use-fests";
 import type { FestPermission, MyFestResponse } from "@/types/fests";
 
 interface FestWorkspaceContextType {
@@ -23,6 +23,7 @@ interface FestWorkspaceContextType {
   permissions: string[];
   hasPermission: (perm: FestPermission) => boolean;
   canManageMembers: boolean;
+  canManageRoles: boolean;
 }
 
 const FestWorkspaceContext = createContext<
@@ -87,6 +88,7 @@ export function FestWorkspaceProvider({
   );
 
   const canManageMembers = hasPermission("fest.members.manage");
+  const canManageRoles = hasPermission("fest.groups.manage");
 
   const value = useMemo<FestWorkspaceContextType>(
     () => ({
@@ -100,6 +102,7 @@ export function FestWorkspaceProvider({
       permissions,
       hasPermission,
       canManageMembers,
+      canManageRoles,
     }),
     [
       slug,
@@ -113,6 +116,7 @@ export function FestWorkspaceProvider({
       permissions,
       hasPermission,
       canManageMembers,
+      canManageRoles,
     ]
   );
 

@@ -64,6 +64,31 @@ export interface TransferOwnershipRequest {
   member_id: string;
 }
 
+export interface CreateRoleRequest {
+  name: string;
+  is_organiser: boolean;
+  permissions: string[];
+}
+
+export interface UpdateRoleRequest {
+  name?: string;
+  is_organiser?: boolean;
+  permissions?: string[];
+}
+
+export interface PermissionResponse {
+  key: string;
+  description: string;
+}
+
+export interface PermissionsResponse {
+  permissions: PermissionResponse[];
+}
+
+export interface RolesResponse {
+  roles: GroupResponse[];
+}
+
 export interface CheckSlugResponse {
   slug: string;
   valid: boolean;

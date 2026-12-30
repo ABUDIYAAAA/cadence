@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 import { useAuth } from "@/providers/auth-provider";
 import { useToast } from "@/providers/toast-provider";
-import { useDeleteFest, useMyFests } from "@/hooks/use-fests";
+import { useDeleteFest, useMyFests } from "@/hooks/fests/use-fests";
 import { resolveMediaUrl } from "@/lib/api-client";
 import { getWorkspaceRoute } from "@/lib/oauth-callback";
 import { apiErrorMessage } from "@/lib/utils";

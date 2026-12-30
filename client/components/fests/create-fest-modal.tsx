@@ -13,14 +13,13 @@ import {
   UserPlus,
   XCircle,
 } from "lucide-react";
+import { useCheckSlug, useCreateFest } from "@/hooks/fests/use-fests";
+import { useFestGroups } from "@/hooks/fests/use-fest-roles";
 import {
   useAddFestMember,
-  useCheckSlug,
-  useCreateFest,
-  useFestGroups,
   useFestMembers,
   useRemoveFestMember,
-} from "@/hooks/use-fests";
+} from "@/hooks/fests/use-fest-members";
 import { festsService } from "@/services/fests.service";
 import { useToast } from "@/providers/toast-provider";
 import { apiErrorMessage } from "@/lib/utils";

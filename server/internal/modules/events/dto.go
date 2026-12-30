@@ -159,11 +159,6 @@ type TransferLeaderRequest struct {
 	UserID string `json:"user_id"`
 }
 
-type ReviewTeamRequest struct {
-	Status          string  `json:"status"`
-	RejectionReason *string `json:"rejection_reason,omitempty"`
-}
-
 type TeamMemberResponse struct {
 	UserID   string    `json:"user_id"`
 	Email    string    `json:"email"`
@@ -173,18 +168,15 @@ type TeamMemberResponse struct {
 }
 
 type TeamResponse struct {
-	ID              string               `json:"id"`
-	EventID         string               `json:"event_id"`
-	Name            string               `json:"name"`
-	JoinCode        string               `json:"join_code"`
-	LeaderID        string               `json:"leader_id"`
-	Status          string               `json:"status"`
-	RejectionReason *string              `json:"rejection_reason,omitempty"`
-	ReviewedBy      *string              `json:"reviewed_by,omitempty"`
-	ReviewedAt      *time.Time           `json:"reviewed_at,omitempty"`
-	Members         []TeamMemberResponse `json:"members"`
-	CreatedAt       time.Time            `json:"created_at"`
-	UpdatedAt       time.Time            `json:"updated_at"`
+	ID                 string               `json:"id"`
+	EventID            string               `json:"event_id"`
+	Name               string               `json:"name"`
+	JoinCode           string               `json:"join_code"`
+	LeaderID           string               `json:"leader_id"`
+	RegistrationStatus *string              `json:"registration_status,omitempty"`
+	Members            []TeamMemberResponse `json:"members"`
+	CreatedAt          time.Time            `json:"created_at"`
+	UpdatedAt          time.Time            `json:"updated_at"`
 }
 
 type TeamsResponse struct {

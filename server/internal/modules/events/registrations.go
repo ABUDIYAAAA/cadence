@@ -203,14 +203,14 @@ func (r *Repository) RegisterTeam(ctx context.Context, fest *fests.Fest, ev *Eve
 
 	var (
 		teamLeaderID string
-		teamStatus   string
+		teamName     string
 	)
 	err = tx.QueryRow(ctx, `
-		SELECT leader_id, status
+		SELECT leader_id, name
 		FROM event_teams
 		WHERE id = $1 AND event_id = $2
 		FOR UPDATE
-	`, teamID, ev.ID).Scan(&teamLeaderID, &teamStatus)
+	`, teamID, ev.ID).Scan(&teamLeaderID, &teamName)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrTeamNotFound
@@ -219,9 +219,6 @@ func (r *Repository) RegisterTeam(ctx context.Context, fest *fests.Fest, ev *Eve
 	}
 	if teamLeaderID != leaderID {
 		return nil, ErrOnlyLeaderOrOrganiser
-	}
-	if teamStatus == TeamStatusRejected {
-		return nil, ErrTeamRejected
 	}
 
 	var memberCount int
@@ -260,10 +257,10 @@ func (r *Repository) RegisterTeam(ctx context.Context, fest *fests.Fest, ev *Eve
 
 	var regID string
 	err = tx.QueryRow(ctx, `
-		INSERT INTO event_registrations (event_id, team_id, registered_by, status)
-		VALUES ($1, $2, $3, $4)
+		INSERT INTO event_registrations (event_id, team_id, team_name_snapshot, registered_by, status)
+		VALUES ($1, $2, $3, $4, $5)
 		RETURNING id
-	`, ev.ID, teamID, leaderID, status).Scan(&regID)
+	`, ev.ID, teamID, teamName, leaderID, status).Scan(&regID)
 	if err != nil {
 		return nil, mapPgError(err, "insert team registration")
 	}
@@ -309,7 +306,7 @@ func (r *Repository) ListRegistrations(ctx context.Context, eventID, statusFilte
 		err  error
 	)
 	const baseSelect = `
-		SELECT er.id, er.event_id, er.user_id, u.email, u.name, er.team_id, t.name,
+		SELECT er.id, er.event_id, er.user_id, u.email, u.name, er.team_id, COALESCE(t.name, er.team_name_snapshot),
 		       er.registered_by, er.status, er.rejection_reason,
 		       er.reviewed_by, er.reviewed_at, er.cancelled_at, er.cancelled_by,
 		       er.promoted_at, er.created_at, er.updated_at
@@ -375,11 +372,33 @@ func (r *Repository) CancelRegistration(
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// Lock event row to serialize waitlist promotion if a confirmed slot is freed.
+	// Canonical lock order: events -> event_teams -> event_registrations
 	if _, err := tx.Exec(ctx, `SELECT id FROM events WHERE id = $1 FOR UPDATE`, ev.ID); err != nil {
 		return nil, nil, false, fmt.Errorf("lock event for cancel: %w", err)
 	}
 
+	cancelled, autoPromoted, teamDisbanded, err = r.cancelRegistrationTx(ctx, tx, fest, ev, regID, callerID, isOrganiser, false)
+	if err != nil {
+		return nil, nil, false, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, nil, false, fmt.Errorf("commit cancel registration tx: %w", err)
+	}
+	return cancelled, autoPromoted, teamDisbanded, nil
+}
+
+// cancelRegistrationTx executes cancellation + optional team disband + auto_fifo promotion inside an active tx
+// (caller must already hold FOR UPDATE lock on events).
+func (r *Repository) cancelRegistrationTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	fest *fests.Fest,
+	ev *Event,
+	regID, callerID string,
+	isOrganiser bool,
+	skipTeamDisband bool,
+) (cancelled *Registration, autoPromoted *Registration, teamDisbanded bool, err error) {
 	var (
 		userID       *string
 		teamID       *string
@@ -428,35 +447,18 @@ func (r *Repository) CancelRegistration(
 		return nil, nil, false, fmt.Errorf("mark registration cancelled: %w", err)
 	}
 
-	// Handle team state according to event_preferences.disband_team_on_cancel.
-	if teamID != nil {
-		if ev.Preferences.DisbandTeamOnCancel {
-			// Load cancelled snapshot BEFORE deleting team (ON DELETE CASCADE removes team_id rows).
-			cancelled, err = loadRegistrationTx(ctx, tx, regID)
-			if err != nil {
-				return nil, nil, false, err
-			}
-			if _, err := tx.Exec(ctx, `DELETE FROM event_teams WHERE id = $1`, *teamID); err != nil {
-				return nil, nil, false, fmt.Errorf("disband team on cancel: %w", err)
-			}
-			teamDisbanded = true
-		} else {
-			// Unlock team back to pending so members can edit/resubmit if desired.
-			if _, err := tx.Exec(ctx, `
-				UPDATE event_teams
-				SET status = $2, reviewed_by = NULL, reviewed_at = NULL, updated_at = CURRENT_TIMESTAMP
-				WHERE id = $1 AND status = $3
-			`, *teamID, TeamStatusPending, TeamStatusApproved); err != nil {
-				return nil, nil, false, fmt.Errorf("unlock team on cancel: %w", err)
-			}
+	// Handle team disband per event_preferences.disband_team_on_cancel.
+	// ON DELETE SET NULL preserves the cancelled registration row and team_name_snapshot!
+	if teamID != nil && !skipTeamDisband && ev.Preferences.DisbandTeamOnCancel {
+		if _, err := tx.Exec(ctx, `DELETE FROM event_teams WHERE id = $1`, *teamID); err != nil {
+			return nil, nil, false, fmt.Errorf("disband team on cancel: %w", err)
 		}
+		teamDisbanded = true
 	}
 
-	if cancelled == nil {
-		cancelled, err = loadRegistrationTx(ctx, tx, regID)
-		if err != nil {
-			return nil, nil, false, err
-		}
+	cancelled, err = loadRegistrationTx(ctx, tx, regID)
+	if err != nil {
+		return nil, nil, false, err
 	}
 
 	if r.auditor != nil {
@@ -548,9 +550,6 @@ func (r *Repository) CancelRegistration(
 		}
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return nil, nil, false, fmt.Errorf("commit cancel registration tx: %w", err)
-	}
 	return cancelled, autoPromoted, teamDisbanded, nil
 }
 
@@ -697,29 +696,11 @@ func (r *Repository) ReviewRegistration(
 		if err != nil {
 			return nil, err
 		}
-		if teamID != nil {
-			if _, err := tx.Exec(ctx, `
-				UPDATE event_teams
-				SET status = $2, reviewed_by = $3, reviewed_at = $4, rejection_reason = NULL, updated_at = CURRENT_TIMESTAMP
-				WHERE id = $1
-			`, *teamID, TeamStatusApproved, reviewerID, now); err != nil {
-				return nil, fmt.Errorf("sync team approved on reg approval: %w", err)
-			}
-		}
 	} else {
 		newStatus = RegStatusRejected
 		if rejectionReason != nil {
 			if trimmed := strings.TrimSpace(*rejectionReason); trimmed != "" {
 				rej = &trimmed
-			}
-		}
-		if teamID != nil {
-			if _, err := tx.Exec(ctx, `
-				UPDATE event_teams
-				SET status = $2, reviewed_by = $3, reviewed_at = $4, rejection_reason = $5, updated_at = CURRENT_TIMESTAMP
-				WHERE id = $1
-			`, *teamID, TeamStatusRejected, reviewerID, now, rej); err != nil {
-				return nil, fmt.Errorf("sync team rejected on reg rejection: %w", err)
 			}
 		}
 	}
@@ -797,7 +778,7 @@ func claimCapacitySlotTx(ctx context.Context, tx pgx.Tx, ev *Event) (string, err
 func loadRegistrationTx(ctx context.Context, tx pgx.Tx, regID string) (*Registration, error) {
 	var reg Registration
 	err := tx.QueryRow(ctx, `
-		SELECT er.id, er.event_id, er.user_id, u.email, u.name, er.team_id, t.name,
+		SELECT er.id, er.event_id, er.user_id, u.email, u.name, er.team_id, COALESCE(t.name, er.team_name_snapshot),
 		       er.registered_by, er.status, er.rejection_reason,
 		       er.reviewed_by, er.reviewed_at, er.cancelled_at, er.cancelled_by,
 		       er.promoted_at, er.created_at, er.updated_at

@@ -419,11 +419,12 @@ func TestEventsSponsorsTeams_FullStackWithTestcontainers(t *testing.T) {
 		}
 	})
 
-	// 4. Full team lifecycle: short code join, size bounds, multi-team guard, leader transfer, leave, kick, approval & lock.
-	t.Run("team lifecycle: short code join, leader transfer, approval size bounds, post-approval lock, and multi-team toggle", func(t *testing.T) {
+	// 4. Full team lifecycle: short code join, size bounds, multi-team guard, leader transfer, leave, kick, unified registration lock & auto-disband.
+	t.Run("team lifecycle: short code join, leader transfer, registration lock, kick, and sole-leader auto-disband", func(t *testing.T) {
 		baseURL := "/api/v3/fests/" + fest.Slug + "/events/" + teamEvent.Slug + "/teams"
+		regURL := "/api/v3/fests/" + fest.Slug + "/events/" + teamEvent.Slug + "/registrations"
 
-		// Player 1 creates team -> status=pending, 8-char join_code, leader=p1.
+		// Player 1 creates team -> 8-char join_code, leader=p1, no active registration yet.
 		ctReq := httptest.NewRequest(http.MethodPost, baseURL, bytes.NewReader([]byte(`{"name":"Byte Busters"}`)))
 		authPart1(ctReq)
 		ctRec := httptest.NewRecorder()
@@ -433,7 +434,7 @@ func TestEventsSponsorsTeams_FullStackWithTestcontainers(t *testing.T) {
 		}
 		var team TeamResponse
 		_ = json.Unmarshal(ctRec.Body.Bytes(), &team)
-		if team.Status != TeamStatusPending || team.LeaderID != part1ID || len(team.JoinCode) != 8 {
+		if team.RegistrationStatus != nil || team.LeaderID != part1ID || len(team.JoinCode) != 8 {
 			t.Fatalf("unexpected team: %+v", team)
 		}
 
@@ -444,15 +445,6 @@ func TestEventsSponsorsTeams_FullStackWithTestcontainers(t *testing.T) {
 		r.ServeHTTP(dupCreateRec, dupCreate)
 		if dupCreateRec.Code != http.StatusConflict {
 			t.Fatalf("expected 409 when creating 2nd team with allow_multiple_teams=false, got %d", dupCreateRec.Code)
-		}
-
-		// Organiser trying to approve a 1-member team when min_team_size=2 -> 409.
-		earlyApp := httptest.NewRequest(http.MethodPatch, baseURL+"/"+team.ID+"/review", bytes.NewReader([]byte(`{"status":"approved"}`)))
-		authOrg(earlyApp)
-		earlyAppRec := httptest.NewRecorder()
-		r.ServeHTTP(earlyAppRec, earlyApp)
-		if earlyAppRec.Code != http.StatusConflict {
-			t.Fatalf("expected 409 approving team below min_team_size, got %d body=%s", earlyAppRec.Code, earlyAppRec.Body.String())
 		}
 
 		// Player 2 joins via lowercase short code -> 200.
@@ -488,40 +480,62 @@ func TestEventsSponsorsTeams_FullStackWithTestcontainers(t *testing.T) {
 			t.Fatalf("expected leader_id=%s, got %s", part2ID, transferred.LeaderID)
 		}
 
-		// Organiser approves the 2-member team -> 200 (status=approved, now locked!).
-		appReq := httptest.NewRequest(http.MethodPatch, baseURL+"/"+team.ID+"/review", bytes.NewReader([]byte(`{"status":"approved"}`)))
+		// Leader (Player 2) submits team registration -> pending_approval, which immediately locks the roster!
+		subReq := httptest.NewRequest(http.MethodPost, baseURL+"/"+team.ID+"/register", nil)
+		authPart2(subReq)
+		subRec := httptest.NewRecorder()
+		r.ServeHTTP(subRec, subReq)
+		if subRec.Code != http.StatusCreated {
+			t.Fatalf("submit team registration status=%d body=%s", subRec.Code, subRec.Body.String())
+		}
+		var teamReg RegistrationResponse
+		_ = json.Unmarshal(subRec.Body.Bytes(), &teamReg)
+		if teamReg.Status != RegStatusPendingApproval {
+			t.Fatalf("expected pending_approval, got %s", teamReg.Status)
+		}
+
+		// Organiser approves the registration -> confirmed!
+		appReq := httptest.NewRequest(http.MethodPatch, regURL+"/"+teamReg.ID+"/review", bytes.NewReader([]byte(`{"status":"approved"}`)))
 		authOrg(appReq)
 		appRec := httptest.NewRecorder()
 		r.ServeHTTP(appRec, appReq)
 		if appRec.Code != http.StatusOK {
-			t.Fatalf("approve team status=%d body=%s", appRec.Code, appRec.Body.String())
+			t.Fatalf("approve team registration status=%d body=%s", appRec.Code, appRec.Body.String())
 		}
 
-		// Post-approval lock: Player 3 cannot join (409) and Player 1 cannot leave (409).
+		// Active registration lock: Player 3 cannot join (409), Player 1 cannot leave (409), Leader cannot disband (409).
 		j3Locked := httptest.NewRequest(http.MethodPost, baseURL+"/join", bytes.NewReader([]byte(`{"join_code":"`+team.JoinCode+`"}`)))
 		authPart3(j3Locked)
 		j3LockedRec := httptest.NewRecorder()
 		r.ServeHTTP(j3LockedRec, j3Locked)
 		if j3LockedRec.Code != http.StatusConflict {
-			t.Fatalf("expected 409 joining locked approved team, got %d", j3LockedRec.Code)
+			t.Fatalf("expected 409 joining locked team, got %d", j3LockedRec.Code)
 		}
 		l1Locked := httptest.NewRequest(http.MethodPost, baseURL+"/"+team.ID+"/leave", nil)
 		authPart1(l1Locked)
 		l1LockedRec := httptest.NewRecorder()
 		r.ServeHTTP(l1LockedRec, l1Locked)
 		if l1LockedRec.Code != http.StatusConflict {
-			t.Fatalf("expected 409 leaving locked approved team, got %d", l1LockedRec.Code)
+			t.Fatalf("expected 409 leaving locked team, got %d", l1LockedRec.Code)
+		}
+		dLocked := httptest.NewRequest(http.MethodDelete, baseURL+"/"+team.ID, nil)
+		authPart2(dLocked)
+		dLockedRec := httptest.NewRecorder()
+		r.ServeHTTP(dLockedRec, dLocked)
+		if dLockedRec.Code != http.StatusConflict {
+			t.Fatalf("expected 409 disbanding team with active registration, got %d", dLockedRec.Code)
 		}
 
-		// Organiser unapproves back to pending -> Player 3 joins (3/3), Player 1 leaves (2/3), Leader kicks Player 3 (1/3), Leader leaves -> auto-disbands!
-		unapp := httptest.NewRequest(http.MethodPatch, baseURL+"/"+team.ID+"/review", bytes.NewReader([]byte(`{"status":"pending"}`)))
-		authOrg(unapp)
-		unappRec := httptest.NewRecorder()
-		r.ServeHTTP(unappRec, unapp)
-		if unappRec.Code != http.StatusOK {
-			t.Fatalf("unapprove team status=%d", unappRec.Code)
+		// Leader cancels registration (disband_team_on_cancel=false) -> roster unlocks!
+		canReq := httptest.NewRequest(http.MethodPost, regURL+"/"+teamReg.ID+"/cancel", nil)
+		authPart2(canReq)
+		canRec := httptest.NewRecorder()
+		r.ServeHTTP(canRec, canReq)
+		if canRec.Code != http.StatusOK {
+			t.Fatalf("cancel team registration status=%d body=%s", canRec.Code, canRec.Body.String())
 		}
 
+		// Now Player 3 joins (3/3), Player 4 blocked (max_team_size=3), Player 1 leaves, Leader kicks Player 3, Leader leaves -> auto-disbands!
 		j3OK := httptest.NewRequest(http.MethodPost, baseURL+"/join", bytes.NewReader([]byte(`{"join_code":"`+team.JoinCode+`"}`)))
 		authPart3(j3OK)
 		j3OKRec := httptest.NewRecorder()
@@ -564,7 +578,7 @@ func TestEventsSponsorsTeams_FullStackWithTestcontainers(t *testing.T) {
 			t.Fatalf("expected auto-disband on sole leader leave, got status=%d body=%s", soleLeaveRec.Code, soleLeaveRec.Body.String())
 		}
 
-		// Verify audit events for sponsors, events, and teams landed in outbox_events.
+		// Verify audit events for sponsors, events, teams, and registrations landed in outbox_events.
 		var auditCnt int
 		if err := stack.PGPool.QueryRow(ctx, `
 			SELECT COUNT(DISTINCT event_type)
@@ -572,11 +586,11 @@ func TestEventsSponsorsTeams_FullStackWithTestcontainers(t *testing.T) {
 			WHERE event_type IN (
 				'fest.sponsor_created', 'fest.event_created',
 				'fest.team_created', 'fest.team_member_joined',
-				'fest.team_leader_transferred', 'fest.team_reviewed',
+				'fest.team_leader_transferred', 'fest.registration_reviewed',
 				'fest.team_member_kicked', 'fest.team_disbanded'
 			)
 		`).Scan(&auditCnt); err != nil || auditCnt != 8 {
-			t.Fatalf("expected all 8 distinct sponsor/event/team audit types in outbox_events, got %d err=%v", auditCnt, err)
+			t.Fatalf("expected all 8 distinct sponsor/event/team/reg audit types in outbox_events, got %d err=%v", auditCnt, err)
 		}
 	})
 
@@ -784,7 +798,8 @@ func TestEventsSponsorsTeams_FullStackWithTestcontainers(t *testing.T) {
 			t.Fatalf("expected confirmed after approval, got %s", approvedA.Status)
 		}
 
-		// Leader cancels Team A registration with disband_team_on_cancel=true -> team disbanded!
+		// Leader cancels Team A registration with disband_team_on_cancel=true -> team disbanded,
+		// AND cancelled registration row is preserved in DB with team_name_snapshot='Team Alpha'!
 		canA := httptest.NewRequest(http.MethodPost, tRegBase+"/"+regA.ID+"/cancel", nil)
 		authPart1(canA)
 		canARec := httptest.NewRecorder()
@@ -794,8 +809,80 @@ func TestEventsSponsorsTeams_FullStackWithTestcontainers(t *testing.T) {
 		}
 		var canAResp CancelRegistrationResponse
 		_ = json.Unmarshal(canARec.Body.Bytes(), &canAResp)
-		if !canAResp.TeamDisbanded {
-			t.Fatalf("expected team_disbanded=true when disband_team_on_cancel=true, got %+v", canAResp)
+		if !canAResp.TeamDisbanded || canAResp.Registration.TeamName == nil || *canAResp.Registration.TeamName != "Team Alpha" {
+			t.Fatalf("expected team_disbanded=true with preserved team_name_snapshot='Team Alpha', got %+v", canAResp)
+		}
+		var preservedStatus string
+		if err := stack.PGPool.QueryRow(ctx, `SELECT status FROM event_registrations WHERE id = $1`, regA.ID).Scan(&preservedStatus); err != nil || preservedStatus != RegStatusCancelled {
+			t.Fatalf("expected cancelled registration row preserved after team disband (ON DELETE SET NULL), got status=%q err=%v", preservedStatus, err)
+		}
+
+		// Organiser disbanding a confirmed team atomically cancels registration AND auto-promotes waitlisted team!
+		updAuto := httptest.NewRequest(http.MethodPatch, "/api/v3/fests/"+fest.Slug+"/events/"+teamEvent.Slug+"/preferences",
+			bytes.NewReader([]byte(`{"waitlist_promotion_mode":"auto_fifo"}`)))
+		authOrg(updAuto)
+		r.ServeHTTP(httptest.NewRecorder(), updAuto)
+
+		// Team B (p1+p2) confirmed, Team C (p3+p4) waitlisted.
+		ctB := httptest.NewRequest(http.MethodPost, tBase, bytes.NewReader([]byte(`{"name":"Team Bravo"}`)))
+		authPart1(ctB)
+		ctBRec := httptest.NewRecorder()
+		r.ServeHTTP(ctBRec, ctB)
+		var teamB TeamResponse
+		_ = json.Unmarshal(ctBRec.Body.Bytes(), &teamB)
+		r.ServeHTTP(httptest.NewRecorder(), func() *http.Request {
+			req := httptest.NewRequest(http.MethodPost, tBase+"/join", bytes.NewReader([]byte(`{"join_code":"`+teamB.JoinCode+`"}`)))
+			authPart2(req)
+			return req
+		}())
+		subB := httptest.NewRequest(http.MethodPost, tBase+"/"+teamB.ID+"/register", nil)
+		authPart1(subB)
+		subBRec := httptest.NewRecorder()
+		r.ServeHTTP(subBRec, subB)
+		var regB RegistrationResponse
+		_ = json.Unmarshal(subBRec.Body.Bytes(), &regB)
+		revB := httptest.NewRequest(http.MethodPatch, tRegBase+"/"+regB.ID+"/review", bytes.NewReader([]byte(`{"status":"approved"}`)))
+		authOrg(revB)
+		r.ServeHTTP(httptest.NewRecorder(), revB)
+
+		ctC := httptest.NewRequest(http.MethodPost, tBase, bytes.NewReader([]byte(`{"name":"Team Charlie"}`)))
+		authPart3(ctC)
+		ctCRec := httptest.NewRecorder()
+		r.ServeHTTP(ctCRec, ctC)
+		var teamC TeamResponse
+		_ = json.Unmarshal(ctCRec.Body.Bytes(), &teamC)
+		r.ServeHTTP(httptest.NewRecorder(), func() *http.Request {
+			req := httptest.NewRequest(http.MethodPost, tBase+"/join", bytes.NewReader([]byte(`{"join_code":"`+teamC.JoinCode+`"}`)))
+			authPart4(req)
+			return req
+		}())
+		subC := httptest.NewRequest(http.MethodPost, tBase+"/"+teamC.ID+"/register", nil)
+		authPart3(subC)
+		subCRec := httptest.NewRecorder()
+		r.ServeHTTP(subCRec, subC)
+		var regC RegistrationResponse
+		_ = json.Unmarshal(subCRec.Body.Bytes(), &regC)
+		revC := httptest.NewRequest(http.MethodPatch, tRegBase+"/"+regC.ID+"/review", bytes.NewReader([]byte(`{"status":"approved"}`)))
+		authOrg(revC)
+		revCRec := httptest.NewRecorder()
+		r.ServeHTTP(revCRec, revC)
+		var reviewedC RegistrationResponse
+		_ = json.Unmarshal(revCRec.Body.Bytes(), &reviewedC)
+		if reviewedC.Status != RegStatusWaitlisted {
+			t.Fatalf("expected Team Charlie waitlisted (capacity 1 full), got %s", reviewedC.Status)
+		}
+
+		// Organiser disbands Team Bravo -> regB becomes cancelled AND Team Charlie is auto-promoted to confirmed!
+		disB := httptest.NewRequest(http.MethodDelete, tBase+"/"+teamB.ID, nil)
+		authOrg(disB)
+		disBRec := httptest.NewRecorder()
+		r.ServeHTTP(disBRec, disB)
+		if disBRec.Code != http.StatusOK {
+			t.Fatalf("organiser disband Team Bravo status=%d body=%s", disBRec.Code, disBRec.Body.String())
+		}
+		var regCStatus string
+		if err := stack.PGPool.QueryRow(ctx, `SELECT status FROM event_registrations WHERE id = $1`, regC.ID).Scan(&regCStatus); err != nil || regCStatus != RegStatusConfirmed {
+			t.Fatalf("expected Team Charlie auto-promoted to confirmed when organiser disbanded Team Bravo, got %q err=%v", regCStatus, err)
 		}
 	})
 }

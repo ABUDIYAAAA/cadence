@@ -16,7 +16,7 @@ func (h *Handler) HandleListTeams(w http.ResponseWriter, r *http.Request) {
 		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	teams, err := h.service.ListTeams(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "eventSlug"), claims.UserID, claims.Email, r.URL.Query().Get("status"), false)
+	teams, err := h.service.ListTeams(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "eventSlug"), claims.UserID, claims.Email, false)
 	if err != nil {
 		writeServiceError(w, err)
 		return
@@ -34,7 +34,7 @@ func (h *Handler) HandleMyTeams(w http.ResponseWriter, r *http.Request) {
 		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	teams, err := h.service.ListTeams(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "eventSlug"), claims.UserID, claims.Email, "", true)
+	teams, err := h.service.ListTeams(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "eventSlug"), claims.UserID, claims.Email, true)
 	if err != nil {
 		writeServiceError(w, err)
 		return
@@ -195,30 +195,6 @@ func (h *Handler) HandleDisbandTeam(w http.ResponseWriter, r *http.Request) {
 	utils.JSON(w, http.StatusOK, map[string]string{"message": "team disbanded"})
 }
 
-func (h *Handler) HandleReviewTeam(w http.ResponseWriter, r *http.Request) {
-	claims, ok := auth.GetUserClaims(r.Context())
-	if !ok || claims == nil || claims.UserID == "" {
-		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
-		return
-	}
-	teamID := chi.URLParam(r, "teamId")
-	if _, err := uuid.Parse(teamID); err != nil {
-		utils.ErrorJSON(w, http.StatusBadRequest, "invalid team id")
-		return
-	}
-	var req ReviewTeamRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		utils.ErrorJSON(w, http.StatusBadRequest, "invalid JSON payload")
-		return
-	}
-	team, err := h.service.ReviewTeam(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "eventSlug"), teamID, claims.UserID, req)
-	if err != nil {
-		writeServiceError(w, err)
-		return
-	}
-	utils.JSON(w, http.StatusOK, toTeamResponse(*team))
-}
-
 func toTeamResponse(t Team) TeamResponse {
 	members := make([]TeamMemberResponse, 0, len(t.Members))
 	for _, m := range t.Members {
@@ -231,17 +207,14 @@ func toTeamResponse(t Team) TeamResponse {
 		})
 	}
 	return TeamResponse{
-		ID:              t.ID,
-		EventID:         t.EventID,
-		Name:            t.Name,
-		JoinCode:        t.JoinCode,
-		LeaderID:        t.LeaderID,
-		Status:          t.Status,
-		RejectionReason: t.RejectionReason,
-		ReviewedBy:      t.ReviewedBy,
-		ReviewedAt:      t.ReviewedAt,
-		Members:         members,
-		CreatedAt:       t.CreatedAt,
-		UpdatedAt:       t.UpdatedAt,
+		ID:                 t.ID,
+		EventID:            t.EventID,
+		Name:               t.Name,
+		JoinCode:           t.JoinCode,
+		LeaderID:           t.LeaderID,
+		RegistrationStatus: t.RegistrationStatus,
+		Members:            members,
+		CreatedAt:          t.CreatedAt,
+		UpdatedAt:          t.UpdatedAt,
 	}
 }

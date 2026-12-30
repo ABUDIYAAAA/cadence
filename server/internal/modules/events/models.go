@@ -18,10 +18,6 @@ const (
 	BannerStatusReady      = "ready"
 	BannerStatusFailed     = "failed"
 
-	TeamStatusPending  = "pending"
-	TeamStatusApproved = "approved"
-	TeamStatusRejected = "rejected"
-
 	WaitlistPromoteManual   = "manual"
 	WaitlistPromoteAutoFIFO = "auto_fifo"
 
@@ -104,18 +100,15 @@ type AllowedRole struct {
 }
 
 type Team struct {
-	ID              string
-	EventID         string
-	Name            string
-	JoinCode        string
-	LeaderID        string
-	Status          string
-	RejectionReason *string
-	ReviewedBy      *string
-	ReviewedAt      *time.Time
-	Members         []TeamMember
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
+	ID                 string
+	EventID            string
+	Name               string
+	JoinCode           string
+	LeaderID           string
+	RegistrationStatus *string
+	Members            []TeamMember
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
 }
 
 type TeamMember struct {

@@ -522,8 +522,9 @@ func (r *Repository) DisbandTeam(ctx context.Context, fest *fests.Fest, ev *Even
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	// Canonical lock order: events -> event_teams -> event_registrations
-	if _, err := tx.Exec(ctx, `SELECT id FROM events WHERE id = $1 FOR UPDATE`, ev.ID); err != nil {
-		return fmt.Errorf("lock event for disband: %w", err)
+	liveEv, err := lockEventForWriteTx(ctx, tx, ev)
+	if err != nil {
+		return err
 	}
 
 	var t Team
@@ -532,7 +533,7 @@ func (r *Repository) DisbandTeam(ctx context.Context, fest *fests.Fest, ev *Even
 		FROM event_teams
 		WHERE id = $1 AND event_id = $2
 		FOR UPDATE
-	`, teamID, ev.ID).Scan(&t.ID, &t.EventID, &t.Name, &t.LeaderID)
+	`, teamID, liveEv.ID).Scan(&t.ID, &t.EventID, &t.Name, &t.LeaderID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrTeamNotFound
@@ -553,7 +554,7 @@ func (r *Repository) DisbandTeam(ctx context.Context, fest *fests.Fest, ev *Even
 			return ErrTeamLocked
 		}
 		// Route through unified cancellation so audit + auto_fifo promotion always run!
-		if _, _, _, err := r.cancelRegistrationTx(ctx, tx, fest, ev, activeRegID, callerID, true, true); err != nil {
+		if _, _, _, err := r.cancelRegistrationTx(ctx, tx, fest, liveEv, activeRegID, callerID, true, true); err != nil {
 			return err
 		}
 	}

@@ -28,9 +28,9 @@ var (
 	ErrTransferToSelf        = errors.New("user is already the owner of this fest")
 	ErrInvalidGroup          = errors.New("one or more permission groups do not belong to this fest")
 	ErrMaxActiveFests        = errors.New("owner already has the maximum of 2 active fests")
-	ErrRoleNotFound          = errors.New("fest role not found")
+	ErrRoleNotFound            = errors.New("fest role not found")
 	ErrRoleAlreadyExists       = errors.New("a role with this name already exists in this fest")
-	ErrSystemRoleProtected     = errors.New("system roles cannot be modified or deleted")
+	ErrPrivilegeEscalation     = errors.New("cannot grant or modify permissions/organiser status that you do not hold")
 	ErrInvalidPermission       = errors.New("one or more permissions are invalid")
 	ErrMultipleRolesNotAllowed = errors.New("a member can only hold one role at a time")
 	ErrSponsorNotFound         = errors.New("fest sponsor not found")
@@ -844,10 +844,12 @@ func (r *Repository) CreateRole(
 	return &g, nil
 }
 
-// UpdateRole updates a custom (non-system) role's name, organiser flag, and/or permissions atomically.
+// UpdateRole updates a non-owner role's name, organiser flag, and/or permissions atomically,
+// enforcing no-escalation when callerAccess is non-owner.
 func (r *Repository) UpdateRole(
 	ctx context.Context,
 	fest *Fest,
+	callerAccess *MemberAccess,
 	roleID string,
 	name *string,
 	isOrganiser *bool,
@@ -875,6 +877,13 @@ func (r *Repository) UpdateRole(
 	}
 	if g.IsSystem && g.Name == SystemGroupOwner {
 		return nil, ErrOwnerGroupProtected
+	}
+
+	// Non-owners cannot modify a role that currently holds organiser status or permissions they lack.
+	if callerAccess != nil && !callerAccess.IsOwner {
+		if err := ensureCallerDominatesRoleTx(ctx, tx, g.ID, g.IsOrganiser, callerAccess); err != nil {
+			return nil, err
+		}
 	}
 
 	if name != nil || isOrganiser != nil {
@@ -953,8 +962,9 @@ func (r *Repository) UpdateRole(
 	return &g, nil
 }
 
-// DeleteRole deletes a custom (non-system) role from a fest and audits the deletion.
-func (r *Repository) DeleteRole(ctx context.Context, fest *Fest, roleID string) error {
+// DeleteRole deletes a non-owner role from a fest and audits the deletion,
+// enforcing no-escalation when callerAccess is non-owner.
+func (r *Repository) DeleteRole(ctx context.Context, fest *Fest, callerAccess *MemberAccess, roleID string) error {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin delete role tx: %w", err)
@@ -980,6 +990,11 @@ func (r *Repository) DeleteRole(ctx context.Context, fest *Fest, roleID string) 
 	}
 	if isSystem && name == SystemGroupOwner {
 		return ErrOwnerGroupProtected
+	}
+	if callerAccess != nil && !callerAccess.IsOwner {
+		if err := ensureCallerDominatesRoleTx(ctx, tx, roleID, isOrganiser, callerAccess); err != nil {
+			return err
+		}
 	}
 
 	if _, err := tx.Exec(ctx, `DELETE FROM fest_permission_groups WHERE id = $1 AND fest_id = $2`, roleID, fest.ID); err != nil {
@@ -1012,6 +1027,27 @@ func (r *Repository) DeleteRole(ctx context.Context, fest *Fest, roleID string) 
 		return fmt.Errorf("commit delete role tx: %w", err)
 	}
 	return nil
+}
+
+func ensureCallerDominatesRoleTx(ctx context.Context, tx pgx.Tx, roleID string, roleIsOrganiser bool, caller *MemberAccess) error {
+	if roleIsOrganiser && !caller.IsOrganiser {
+		return ErrPrivilegeEscalation
+	}
+	rows, err := tx.Query(ctx, `SELECT permission_key FROM fest_group_permissions WHERE group_id = $1`, roleID)
+	if err != nil {
+		return fmt.Errorf("load role permissions for escalation check: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var pk string
+		if err := rows.Scan(&pk); err != nil {
+			return fmt.Errorf("scan role permission for escalation check: %w", err)
+		}
+		if !caller.HasPermission(pk) {
+			return ErrPrivilegeEscalation
+		}
+	}
+	return rows.Err()
 }
 
 func validatePermissionsTx(ctx context.Context, tx pgx.Tx, perms []string) ([]string, error) {
@@ -1750,11 +1786,21 @@ func (r *Repository) RemoveMember(ctx context.Context, fest *Fest, memberID stri
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// Lock parent fest row FOR SHARE (canonical lock order: fests -> fest_members) and check live owner_id
+	// so concurrent TransferOwnership can never race with RemoveMember.
+	var liveOwnerID string
+	if err := tx.QueryRow(ctx, `SELECT owner_id FROM fests WHERE id = $1 FOR SHARE`, fest.ID).Scan(&liveOwnerID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrFestNotFound
+		}
+		return fmt.Errorf("lock fest for remove member: %w", err)
+	}
+
 	var (
 		targetUserID *string
 		targetEmail  string
 	)
-	err = tx.QueryRow(ctx, `SELECT user_id, email FROM fest_members WHERE id = $1 AND fest_id = $2`, memberID, fest.ID).
+	err = tx.QueryRow(ctx, `SELECT user_id, email FROM fest_members WHERE id = $1 AND fest_id = $2 FOR UPDATE`, memberID, fest.ID).
 		Scan(&targetUserID, &targetEmail)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -1762,7 +1808,7 @@ func (r *Repository) RemoveMember(ctx context.Context, fest *Fest, memberID stri
 		}
 		return fmt.Errorf("lookup fest member: %w", err)
 	}
-	if targetUserID != nil && *targetUserID == fest.OwnerID {
+	if targetUserID != nil && *targetUserID == liveOwnerID {
 		return ErrCannotRemoveOwner
 	}
 

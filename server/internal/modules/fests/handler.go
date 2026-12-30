@@ -629,7 +629,7 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		errors.Is(err, ErrCannotModifyOwner),
 		errors.Is(err, ErrOwnerGroupProtected),
 		errors.Is(err, ErrOnlyOwnerCanTransfer),
-		errors.Is(err, ErrSystemRoleProtected):
+		errors.Is(err, ErrPrivilegeEscalation):
 		utils.ErrorJSON(w, http.StatusForbidden, err.Error())
 	case errors.Is(err, ErrSlugTaken),
 		errors.Is(err, ErrMemberAlreadyExists),

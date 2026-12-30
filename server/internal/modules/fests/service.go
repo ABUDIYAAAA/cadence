@@ -291,9 +291,9 @@ func (s *Service) ListPermissions(ctx context.Context, slug, userID string) ([]P
 	return s.repo.ListPermissions(ctx)
 }
 
-// CreateRole creates a custom role inside a fest (requires fest.roles.create).
+// CreateRole creates a custom role inside a fest (requires fest.roles.create; non-owners cannot escalate).
 func (s *Service) CreateRole(ctx context.Context, slug, userID string, req CreateRoleRequest) (*PermissionGroup, error) {
-	fest, _, err := s.authorize(ctx, slug, userID, PermFestRolesCreate)
+	fest, access, err := s.authorize(ctx, slug, userID, PermFestRolesCreate)
 	if err != nil {
 		return nil, err
 	}
@@ -301,12 +301,22 @@ func (s *Service) CreateRole(ctx context.Context, slug, userID string, req Creat
 	if len(name) < 2 || len(name) > 80 {
 		return nil, ErrInvalidRoleName
 	}
+	if !access.IsOwner {
+		if req.IsOrganiser && !access.IsOrganiser {
+			return nil, ErrPrivilegeEscalation
+		}
+		for _, pk := range req.Permissions {
+			if trimmed := strings.TrimSpace(pk); trimmed != "" && !access.HasPermission(trimmed) {
+				return nil, ErrPrivilegeEscalation
+			}
+		}
+	}
 	return s.repo.CreateRole(ctx, fest, name, req.IsOrganiser, req.Permissions)
 }
 
-// UpdateRole updates a custom (non-system) role inside a fest (requires fest.roles.update).
+// UpdateRole updates a non-owner role inside a fest (requires fest.roles.update; non-owners cannot escalate).
 func (s *Service) UpdateRole(ctx context.Context, slug, roleID, userID string, req UpdateRoleRequest) (*PermissionGroup, error) {
-	fest, _, err := s.authorize(ctx, slug, userID, PermFestRolesUpdate)
+	fest, access, err := s.authorize(ctx, slug, userID, PermFestRolesUpdate)
 	if err != nil {
 		return nil, err
 	}
@@ -318,16 +328,28 @@ func (s *Service) UpdateRole(ctx context.Context, slug, roleID, userID string, r
 		}
 		name = &trimmed
 	}
-	return s.repo.UpdateRole(ctx, fest, roleID, name, req.IsOrganiser, req.HasPermissions, req.Permissions)
+	if !access.IsOwner {
+		if req.IsOrganiser != nil && *req.IsOrganiser && !access.IsOrganiser {
+			return nil, ErrPrivilegeEscalation
+		}
+		if req.HasPermissions {
+			for _, pk := range req.Permissions {
+				if trimmed := strings.TrimSpace(pk); trimmed != "" && !access.HasPermission(trimmed) {
+					return nil, ErrPrivilegeEscalation
+				}
+			}
+		}
+	}
+	return s.repo.UpdateRole(ctx, fest, access, roleID, name, req.IsOrganiser, req.HasPermissions, req.Permissions)
 }
 
-// DeleteRole deletes a custom (non-system) role from a fest (requires fest.roles.delete).
+// DeleteRole deletes a non-owner role from a fest (requires fest.roles.delete; non-owners cannot delete higher roles).
 func (s *Service) DeleteRole(ctx context.Context, slug, roleID, userID string) error {
-	fest, _, err := s.authorize(ctx, slug, userID, PermFestRolesDelete)
+	fest, access, err := s.authorize(ctx, slug, userID, PermFestRolesDelete)
 	if err != nil {
 		return err
 	}
-	return s.repo.DeleteRole(ctx, fest, roleID)
+	return s.repo.DeleteRole(ctx, fest, access, roleID)
 }
 
 // ListAuditLogs returns paginated, filtered audit logs scoped to a fest (requires fest.audit.read).

@@ -13,6 +13,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -883,6 +885,69 @@ func TestEventsSponsorsTeams_FullStackWithTestcontainers(t *testing.T) {
 		var regCStatus string
 		if err := stack.PGPool.QueryRow(ctx, `SELECT status FROM event_registrations WHERE id = $1`, regC.ID).Scan(&regCStatus); err != nil || regCStatus != RegStatusConfirmed {
 			t.Fatalf("expected Team Charlie auto-promoted to confirmed when organiser disbanded Team Bravo, got %q err=%v", regCStatus, err)
+		}
+
+		// Concurrency race test: 8 concurrent users racing for max_capacity=2 (waitlist_enabled=false) ->
+		// MUST confirm exactly 2 and reject 6 with 409 Conflict (zero oversell).
+		raceBody, _ := json.Marshal(map[string]any{
+			"name":               "Capacity Race Solo",
+			"start_time":         festStart.Add(2 * time.Hour),
+			"end_time":           festEnd.Add(-2 * time.Hour),
+			"max_capacity":       2,
+			"waitlist_enabled":   false,
+			"status":             "published",
+			"visibility":         "public",
+			"participation_mode": "solo",
+		})
+		raceEvReq := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+fest.Slug+"/events", bytes.NewReader(raceBody))
+		authOrg(raceEvReq)
+		raceEvRec := httptest.NewRecorder()
+		r.ServeHTTP(raceEvRec, raceEvReq)
+		if raceEvRec.Code != http.StatusCreated {
+			t.Fatalf("create race event status=%d body=%s", raceEvRec.Code, raceEvRec.Body.String())
+		}
+		var raceEv EventResponse
+		_ = json.Unmarshal(raceEvRec.Body.Bytes(), &raceEv)
+
+		const racers = 8
+		authRacers := make([]func(*http.Request), racers)
+		for i := 0; i < racers; i++ {
+			em := "racer-" + uuid.NewString()[:8] + "@example.com"
+			_, authFn := seedUser(em, "Racer")
+			_ = addMember(em, partRoleID)
+			authRacers[i] = authFn
+		}
+
+		var (
+			wg        sync.WaitGroup
+			createdOK atomic.Int32
+			conflictN atomic.Int32
+		)
+		startCh := make(chan struct{})
+		for i := 0; i < racers; i++ {
+			wg.Add(1)
+			authFn := authRacers[i]
+			go func() {
+				defer wg.Done()
+				<-startCh
+				req := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+fest.Slug+"/events/"+raceEv.Slug+"/registrations", nil)
+				authFn(req)
+				rec := httptest.NewRecorder()
+				r.ServeHTTP(rec, req)
+				switch rec.Code {
+				case http.StatusCreated:
+					createdOK.Add(1)
+				case http.StatusConflict:
+					conflictN.Add(1)
+				default:
+					t.Errorf("unexpected race status=%d body=%s", rec.Code, rec.Body.String())
+				}
+			}()
+		}
+		close(startCh)
+		wg.Wait()
+		if createdOK.Load() != 2 || conflictN.Load() != racers-2 {
+			t.Fatalf("expected exactly 2 confirmed and %d conflicts, got confirmed=%d conflicts=%d", racers-2, createdOK.Load(), conflictN.Load())
 		}
 	})
 }

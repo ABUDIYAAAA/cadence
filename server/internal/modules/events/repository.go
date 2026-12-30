@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"devclubxnst.com/cadence/internal/media"
 	"devclubxnst.com/cadence/internal/modules/fests"
@@ -72,6 +73,12 @@ func (r *Repository) CreateEvent(
 		return nil, fmt.Errorf("begin create event tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Lock parent fest row FOR SHARE and re-validate event timings against live fest date bounds
+	// so concurrent UpdateFest cannot race past the boundary check.
+	if err := validateLiveFestBoundsTx(ctx, tx, fest.ID, ev.StartTime, ev.EndTime); err != nil {
+		return nil, err
+	}
 
 	var out Event
 	err = tx.QueryRow(ctx, `
@@ -354,6 +361,11 @@ func (r *Repository) UpdateEvent(
 		return nil, fmt.Errorf("begin update event tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Lock parent fest row FOR SHARE and re-validate event timings against live fest date bounds.
+	if err := validateLiveFestBoundsTx(ctx, tx, fest.ID, ev.StartTime, ev.EndTime); err != nil {
+		return nil, err
+	}
 
 	var out Event
 	err = tx.QueryRow(ctx, `
@@ -814,6 +826,23 @@ func hydrateEventTx(ctx context.Context, tx pgx.Tx, ev *Event, includeAllowlist 
 	}
 	arRows.Close()
 	return arRows.Err()
+}
+
+func validateLiveFestBoundsTx(ctx context.Context, tx pgx.Tx, festID string, start, end time.Time) error {
+	var festStart, festEnd *time.Time
+	if err := tx.QueryRow(ctx, `SELECT start_date, end_date FROM fests WHERE id = $1 FOR SHARE`, festID).Scan(&festStart, &festEnd); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fests.ErrFestNotFound
+		}
+		return fmt.Errorf("lock fest for event bounds: %w", err)
+	}
+	if festStart != nil && start.Before(*festStart) {
+		return ErrOutsideFestDates
+	}
+	if festEnd != nil && end.After(*festEnd) {
+		return ErrOutsideFestDates
+	}
+	return nil
 }
 
 func mapPgError(err error, op string) error {

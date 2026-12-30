@@ -991,6 +991,65 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 		`).Scan(&roleAuditCount); err != nil || roleAuditCount < 3 {
 			t.Fatalf("expected >=3 role audit rows, got %d err=%v", roleAuditCount, err)
 		}
+
+		// No-escalation invariant: delegated role admin cannot mint/edit roles with permissions they lack,
+		// nor modify/delete higher-privileged roles like organiser.
+		jrRoleReq := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+rf.Slug+"/roles",
+			bytes.NewReader([]byte(`{"name":"Junior Role Admin","is_organiser":true,"permissions":["fest.read","fest.roles.read","fest.roles.create","fest.roles.update","fest.roles.delete"]}`)))
+		authOwner(jrRoleReq)
+		jrRoleRec := httptest.NewRecorder()
+		r.ServeHTTP(jrRoleRec, jrRoleReq)
+		if jrRoleRec.Code != http.StatusCreated {
+			t.Fatalf("create junior role admin status=%d body=%s", jrRoleRec.Code, jrRoleRec.Body.String())
+		}
+		var jrRole GroupResponse
+		_ = json.Unmarshal(jrRoleRec.Body.Bytes(), &jrRole)
+
+		_, authJr := seedUser("jr-admin@example.com", "Junior Admin")
+		addJr := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+rf.Slug+"/members",
+			bytes.NewReader([]byte(`{"email":"jr-admin@example.com","role_id":"`+jrRole.ID+`"}`)))
+		authOwner(addJr)
+		r.ServeHTTP(httptest.NewRecorder(), addJr)
+
+		// Cannot mint a role with fest.delete (caller doesn't hold it) -> 403.
+		escCreate := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+rf.Slug+"/roles",
+			bytes.NewReader([]byte(`{"name":"Escalated","is_organiser":true,"permissions":["fest.delete"]}`)))
+		authJr(escCreate)
+		escCreateRec := httptest.NewRecorder()
+		r.ServeHTTP(escCreateRec, escCreate)
+		if escCreateRec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 when non-owner grants permission they lack, got %d body=%s", escCreateRec.Code, escCreateRec.Body.String())
+		}
+
+		// Can mint a subset role (fest.read) -> 201, then cannot escalate it to fest.audit.read -> 403.
+		subCreate := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+rf.Slug+"/roles",
+			bytes.NewReader([]byte(`{"name":"Read Helper","is_organiser":false,"permissions":["fest.read"]}`)))
+		authJr(subCreate)
+		subCreateRec := httptest.NewRecorder()
+		r.ServeHTTP(subCreateRec, subCreate)
+		if subCreateRec.Code != http.StatusCreated {
+			t.Fatalf("expected 201 creating subset role, got %d body=%s", subCreateRec.Code, subCreateRec.Body.String())
+		}
+		var subRole GroupResponse
+		_ = json.Unmarshal(subCreateRec.Body.Bytes(), &subRole)
+
+		escPatch := httptest.NewRequest(http.MethodPatch, "/api/v3/fests/"+rf.Slug+"/roles/"+subRole.ID,
+			bytes.NewReader([]byte(`{"permissions":["fest.audit.read"]}`)))
+		authJr(escPatch)
+		escPatchRec := httptest.NewRecorder()
+		r.ServeHTTP(escPatchRec, escPatch)
+		if escPatchRec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 when non-owner escalates role permissions, got %d", escPatchRec.Code)
+		}
+
+		// Cannot edit or delete organiser role (holds permissions junior admin lacks) -> 403.
+		delOrgRole := httptest.NewRequest(http.MethodDelete, "/api/v3/fests/"+rf.Slug+"/roles/"+roleIDs[SystemGroupOrganiser], nil)
+		authJr(delOrgRole)
+		delOrgRoleRec := httptest.NewRecorder()
+		r.ServeHTTP(delOrgRoleRec, delOrgRole)
+		if delOrgRoleRec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 when junior admin tries to delete higher-privileged organiser role, got %d", delOrgRoleRec.Code)
+		}
 	})
 
 	// 9. Fest-scoped audit logs end-to-end (outbox -> RabbitMQ -> audit worker -> GET /audit-logs + RBAC).

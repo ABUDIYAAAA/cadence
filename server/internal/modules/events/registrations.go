@@ -75,6 +75,11 @@ func (r *Repository) UpdateEventPreferences(ctx context.Context, fest *fests.Fes
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// Lock parent event row so preference updates serialize cleanly with registrations/cancellations.
+	if _, err := tx.Exec(ctx, `SELECT id FROM events WHERE id = $1 FOR UPDATE`, ev.ID); err != nil {
+		return nil, fmt.Errorf("lock event for preferences update: %w", err)
+	}
+
 	ep, err := upsertEventPreferencesTx(ctx, tx, ev.ID, req.WaitlistPromotionMode, req.AllowReregister, req.DisbandTeamOnCancel)
 	if err != nil {
 		return nil, err
@@ -110,6 +115,38 @@ func (r *Repository) UpdateEventPreferences(ctx context.Context, fest *fests.Fes
 	return ep, nil
 }
 
+// lockEventForWriteTx locks the events row FOR UPDATE and returns fresh, authoritative
+// event & preference fields so write decisions never rely on stale pre-transaction reads.
+func lockEventForWriteTx(ctx context.Context, tx pgx.Tx, base *Event) (*Event, error) {
+	live := *base
+	err := tx.QueryRow(ctx, `
+		SELECT e.status, e.start_time, e.end_time, e.reg_start, e.reg_end,
+		       e.max_capacity, e.waitlist_enabled, e.participation_mode,
+		       e.can_form_teams, e.min_team_size, e.max_team_size,
+		       e.teams_require_approval, e.allow_multiple_teams,
+		       COALESCE(ep.waitlist_promotion_mode, 'manual'),
+		       COALESCE(ep.allow_reregister, TRUE),
+		       COALESCE(ep.disband_team_on_cancel, FALSE)
+		FROM events e
+		LEFT JOIN event_preferences ep ON ep.event_id = e.id
+		WHERE e.id = $1
+		FOR UPDATE OF e
+	`, base.ID).Scan(
+		&live.Status, &live.StartTime, &live.EndTime, &live.RegStart, &live.RegEnd,
+		&live.MaxCapacity, &live.WaitlistEnabled, &live.ParticipationMode,
+		&live.CanFormTeams, &live.MinTeamSize, &live.MaxTeamSize,
+		&live.TeamsRequireApproval, &live.AllowMultipleTeams,
+		&live.Preferences.WaitlistPromotionMode, &live.Preferences.AllowReregister, &live.Preferences.DisbandTeamOnCancel,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrEventNotFound
+		}
+		return nil, fmt.Errorf("lock event for write: %w", err)
+	}
+	return &live, nil
+}
+
 // --- Registrations Repository ---
 
 func (r *Repository) RegisterSolo(ctx context.Context, fest *fests.Fest, ev *Event, userID string) (*Registration, error) {
@@ -119,19 +156,26 @@ func (r *Repository) RegisterSolo(ctx context.Context, fest *fests.Fest, ev *Eve
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// Lock event row to serialize capacity checks across concurrent registrations.
-	if _, err := tx.Exec(ctx, `SELECT id FROM events WHERE id = $1 FOR UPDATE`, ev.ID); err != nil {
-		return nil, fmt.Errorf("lock event for solo register: %w", err)
+	// Lock event row and reload authoritative capacity/window/preferences inside the tx.
+	liveEv, err := lockEventForWriteTx(ctx, tx, ev)
+	if err != nil {
+		return nil, err
+	}
+	if liveEv.ParticipationMode != ParticipationSolo {
+		return nil, ErrSoloEventOnly
+	}
+	if err := checkRegistrationOpen(liveEv, time.Now().UTC()); err != nil {
+		return nil, err
 	}
 
-	if !ev.Preferences.AllowReregister {
+	if !liveEv.Preferences.AllowReregister {
 		var priorCancelled bool
 		if err := tx.QueryRow(ctx, `
 			SELECT EXISTS(
 				SELECT 1 FROM event_registrations
 				WHERE event_id = $1 AND user_id = $2 AND status = 'cancelled'
 			)
-		`, ev.ID, userID).Scan(&priorCancelled); err != nil {
+		`, liveEv.ID, userID).Scan(&priorCancelled); err != nil {
 			return nil, fmt.Errorf("check prior solo cancellation: %w", err)
 		}
 		if priorCancelled {
@@ -139,7 +183,7 @@ func (r *Repository) RegisterSolo(ctx context.Context, fest *fests.Fest, ev *Eve
 		}
 	}
 
-	status, err := claimCapacitySlotTx(ctx, tx, ev)
+	status, err := claimCapacitySlotTx(ctx, tx, liveEv)
 	if err != nil {
 		return nil, err
 	}
@@ -196,9 +240,16 @@ func (r *Repository) RegisterTeam(ctx context.Context, fest *fests.Fest, ev *Eve
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// Lock event row first (consistent lock order: events -> event_teams) to avoid deadlocks.
-	if _, err := tx.Exec(ctx, `SELECT id FROM events WHERE id = $1 FOR UPDATE`, ev.ID); err != nil {
-		return nil, fmt.Errorf("lock event for team register: %w", err)
+	// Canonical lock order: events -> event_teams -> event_registrations
+	liveEv, err := lockEventForWriteTx(ctx, tx, ev)
+	if err != nil {
+		return nil, err
+	}
+	if liveEv.ParticipationMode != ParticipationTeam {
+		return nil, ErrTeamEventOnly
+	}
+	if err := checkRegistrationOpen(liveEv, time.Now().UTC()); err != nil {
+		return nil, err
 	}
 
 	var (
@@ -210,7 +261,7 @@ func (r *Repository) RegisterTeam(ctx context.Context, fest *fests.Fest, ev *Eve
 		FROM event_teams
 		WHERE id = $1 AND event_id = $2
 		FOR UPDATE
-	`, teamID, ev.ID).Scan(&teamLeaderID, &teamName)
+	`, teamID, liveEv.ID).Scan(&teamLeaderID, &teamName)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrTeamNotFound
@@ -225,18 +276,18 @@ func (r *Repository) RegisterTeam(ctx context.Context, fest *fests.Fest, ev *Eve
 	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM event_team_members WHERE team_id = $1`, teamID).Scan(&memberCount); err != nil {
 		return nil, fmt.Errorf("count team members for register: %w", err)
 	}
-	if memberCount < ev.MinTeamSize || memberCount > ev.MaxTeamSize {
+	if memberCount < liveEv.MinTeamSize || memberCount > liveEv.MaxTeamSize {
 		return nil, ErrTeamSizeOutOfBounds
 	}
 
-	if !ev.Preferences.AllowReregister {
+	if !liveEv.Preferences.AllowReregister {
 		var priorCancelled bool
 		if err := tx.QueryRow(ctx, `
 			SELECT EXISTS(
 				SELECT 1 FROM event_registrations
 				WHERE event_id = $1 AND team_id = $2 AND status = 'cancelled'
 			)
-		`, ev.ID, teamID).Scan(&priorCancelled); err != nil {
+		`, liveEv.ID, teamID).Scan(&priorCancelled); err != nil {
 			return nil, fmt.Errorf("check prior team cancellation: %w", err)
 		}
 		if priorCancelled {
@@ -245,11 +296,11 @@ func (r *Repository) RegisterTeam(ctx context.Context, fest *fests.Fest, ev *Eve
 	}
 
 	var status string
-	if ev.TeamsRequireApproval {
+	if liveEv.TeamsRequireApproval {
 		// Pending approval does NOT consume capacity yet; slot is claimed on organiser approval.
 		status = RegStatusPendingApproval
 	} else {
-		status, err = claimCapacitySlotTx(ctx, tx, ev)
+		status, err = claimCapacitySlotTx(ctx, tx, liveEv)
 		if err != nil {
 			return nil, err
 		}
@@ -373,11 +424,26 @@ func (r *Repository) CancelRegistration(
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	// Canonical lock order: events -> event_teams -> event_registrations
-	if _, err := tx.Exec(ctx, `SELECT id FROM events WHERE id = $1 FOR UPDATE`, ev.ID); err != nil {
-		return nil, nil, false, fmt.Errorf("lock event for cancel: %w", err)
+	liveEv, err := lockEventForWriteTx(ctx, tx, ev)
+	if err != nil {
+		return nil, nil, false, err
 	}
 
-	cancelled, autoPromoted, teamDisbanded, err = r.cancelRegistrationTx(ctx, tx, fest, ev, regID, callerID, isOrganiser, false)
+	// Pre-read team_id (without locking) so if it's a team registration we lock event_teams BEFORE event_registrations.
+	var maybeTeamID *string
+	if err := tx.QueryRow(ctx, `SELECT team_id FROM event_registrations WHERE id = $1 AND event_id = $2`, regID, liveEv.ID).Scan(&maybeTeamID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil, false, ErrRegistrationNotFound
+		}
+		return nil, nil, false, fmt.Errorf("lookup registration team: %w", err)
+	}
+	if maybeTeamID != nil {
+		if _, err := tx.Exec(ctx, `SELECT id FROM event_teams WHERE id = $1 FOR UPDATE`, *maybeTeamID); err != nil {
+			return nil, nil, false, fmt.Errorf("lock team for cancel: %w", err)
+		}
+	}
+
+	cancelled, autoPromoted, teamDisbanded, err = r.cancelRegistrationTx(ctx, tx, fest, liveEv, regID, callerID, isOrganiser, false)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -560,8 +626,9 @@ func (r *Repository) PromoteRegistration(ctx context.Context, fest *fests.Fest, 
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := tx.Exec(ctx, `SELECT id FROM events WHERE id = $1 FOR UPDATE`, ev.ID); err != nil {
-		return nil, fmt.Errorf("lock event for promote: %w", err)
+	liveEv, err := lockEventForWriteTx(ctx, tx, ev)
+	if err != nil {
+		return nil, err
 	}
 
 	var status string
@@ -569,7 +636,7 @@ func (r *Repository) PromoteRegistration(ctx context.Context, fest *fests.Fest, 
 		SELECT status FROM event_registrations
 		WHERE id = $1 AND event_id = $2
 		FOR UPDATE
-	`, regID, ev.ID).Scan(&status)
+	`, regID, liveEv.ID).Scan(&status)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrRegistrationNotFound
@@ -580,12 +647,12 @@ func (r *Repository) PromoteRegistration(ctx context.Context, fest *fests.Fest, 
 		return nil, ErrNotWaitlisted
 	}
 
-	if ev.MaxCapacity != nil {
+	if liveEv.MaxCapacity != nil {
 		var confirmed int
-		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM event_registrations WHERE event_id = $1 AND status = $2`, ev.ID, RegStatusConfirmed).Scan(&confirmed); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM event_registrations WHERE event_id = $1 AND status = $2`, liveEv.ID, RegStatusConfirmed).Scan(&confirmed); err != nil {
 			return nil, fmt.Errorf("count confirmed registrations: %w", err)
 		}
-		if confirmed >= *ev.MaxCapacity {
+		if confirmed >= *liveEv.MaxCapacity {
 			return nil, ErrEventFull
 		}
 	}
@@ -653,8 +720,22 @@ func (r *Repository) ReviewRegistration(
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := tx.Exec(ctx, `SELECT id FROM events WHERE id = $1 FOR UPDATE`, ev.ID); err != nil {
-		return nil, fmt.Errorf("lock event for review registration: %w", err)
+	liveEv, err := lockEventForWriteTx(ctx, tx, ev)
+	if err != nil {
+		return nil, err
+	}
+
+	var maybeTeamID *string
+	if err := tx.QueryRow(ctx, `SELECT team_id FROM event_registrations WHERE id = $1 AND event_id = $2`, regID, liveEv.ID).Scan(&maybeTeamID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrRegistrationNotFound
+		}
+		return nil, fmt.Errorf("lookup registration team for review: %w", err)
+	}
+	if maybeTeamID != nil {
+		if _, err := tx.Exec(ctx, `SELECT id FROM event_teams WHERE id = $1 FOR SHARE`, *maybeTeamID); err != nil {
+			return nil, fmt.Errorf("lock team for review: %w", err)
+		}
 	}
 
 	var (
@@ -666,7 +747,7 @@ func (r *Repository) ReviewRegistration(
 		FROM event_registrations
 		WHERE id = $1 AND event_id = $2
 		FOR UPDATE
-	`, regID, ev.ID).Scan(&teamID, &status)
+	`, regID, liveEv.ID).Scan(&teamID, &status)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrRegistrationNotFound
@@ -688,11 +769,11 @@ func (r *Repository) ReviewRegistration(
 			if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM event_team_members WHERE team_id = $1`, *teamID).Scan(&memberCount); err != nil {
 				return nil, fmt.Errorf("count team members on reg approval: %w", err)
 			}
-			if memberCount < ev.MinTeamSize || memberCount > ev.MaxTeamSize {
+			if memberCount < liveEv.MinTeamSize || memberCount > liveEv.MaxTeamSize {
 				return nil, ErrTeamSizeOutOfBounds
 			}
 		}
-		newStatus, err = claimCapacitySlotTx(ctx, tx, ev)
+		newStatus, err = claimCapacitySlotTx(ctx, tx, liveEv)
 		if err != nil {
 			return nil, err
 		}

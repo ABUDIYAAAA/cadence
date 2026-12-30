@@ -163,7 +163,7 @@ func startFestsTestEnv(t *testing.T) *festsTestEnv {
 		AccessKeyID:     "minioadmin",
 		SecretAccessKey: "minioadmin",
 		Bucket:          "cadence-media-test",
-		PublicBaseURL:   "https://cdn.cadence.test",
+		PublicBaseURL:   "/api/v3/media",
 		UseSSL:          false,
 		Region:          "us-east-1",
 	})
@@ -226,6 +226,7 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 	r := chi.NewRouter()
 	r.Use(ratelimit.DeviceIDMiddleware(cm))
 	r.Route("/api/v3", func(r chi.Router) {
+		media.RegisterRoutes(r, env.store)
 		RegisterRoutes(r, festsHandler, auth.AuthMiddleware(cfg, cm))
 	})
 
@@ -514,6 +515,32 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 		rawKey := "tmp/fests/" + created.ID + "/" + upResp.JobID
 		if _, err := env.store.Get(ctx, rawKey); err == nil {
 			t.Fatalf("expected raw staged key %q to be deleted after processing", rawKey)
+		}
+
+		// Verify public GET /api/v3/media/* serves the immutable WebP without auth and blocks tmp/ traversal.
+		proxyReq := httptest.NewRequest(http.MethodGet, *updated.LogoURL, nil)
+		proxyRec := httptest.NewRecorder()
+		r.ServeHTTP(proxyRec, proxyReq)
+		if proxyRec.Code != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", *updated.LogoURL, proxyRec.Code, proxyRec.Body.String())
+		}
+		if got := proxyRec.Header().Get("Content-Type"); got != "image/webp" {
+			t.Fatalf("Content-Type = %q, want image/webp", got)
+		}
+		if got := proxyRec.Header().Get("Cache-Control"); got != "public, max-age=31536000, immutable" {
+			t.Fatalf("Cache-Control = %q", got)
+		}
+		proxyBody := proxyRec.Body.Bytes()
+		if len(proxyBody) < 12 || string(proxyBody[0:4]) != "RIFF" || string(proxyBody[8:12]) != "WEBP" {
+			t.Fatalf("proxied body is not valid WebP (len=%d)", len(proxyBody))
+		}
+
+		// Non-fests / tmp paths must be rejected with 404.
+		blockedReq := httptest.NewRequest(http.MethodGet, "/api/v3/media/tmp/fests/secret.webp", nil)
+		blockedRec := httptest.NewRecorder()
+		r.ServeHTTP(blockedRec, blockedReq)
+		if blockedRec.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for tmp/ media path, got %d", blockedRec.Code)
 		}
 	})
 

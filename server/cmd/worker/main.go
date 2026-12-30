@@ -107,7 +107,7 @@ func main() {
 			AccessKeyID:     cfg.MediaAccessKeyID(),
 			SecretAccessKey: cfg.MediaSecretAccessKey(),
 			Bucket:          cfg.R2MediaBucket,
-			PublicBaseURL:   cfg.R2MediaPublicURL,
+			PublicBaseURL:   cfg.GetR2MediaPublicURL(),
 			UseSSL:          cfg.R2MediaUseSSL,
 		})
 		if err != nil {

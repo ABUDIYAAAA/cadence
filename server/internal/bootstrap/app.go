@@ -18,6 +18,7 @@ import (
 	"devclubxnst.com/cadence/internal/config"
 	"devclubxnst.com/cadence/internal/database"
 	"devclubxnst.com/cadence/internal/mailer"
+	"devclubxnst.com/cadence/internal/media"
 	auditMod "devclubxnst.com/cadence/internal/modules/audit"
 	"devclubxnst.com/cadence/internal/modules/auth"
 	"devclubxnst.com/cadence/internal/modules/fests"
@@ -168,7 +169,7 @@ func NewApplication(ctx context.Context) (*Application, error) {
 			AccessKeyID:     cfg.MediaAccessKeyID(),
 			SecretAccessKey: cfg.MediaSecretAccessKey(),
 			Bucket:          cfg.R2MediaBucket,
-			PublicBaseURL:   cfg.R2MediaPublicURL,
+			PublicBaseURL:   cfg.GetR2MediaPublicURL(),
 			UseSSL:          cfg.R2MediaUseSSL,
 		})
 		if r2Err != nil {
@@ -206,6 +207,7 @@ func NewApplication(ctx context.Context) (*Application, error) {
 
 	router.Route("/api/v3", func(r chi.Router) {
 		r.Get("/health", HealthHandler(cfg, dbPool, redisClient, mailQueue))
+		media.RegisterRoutes(r, mediaStore)
 		auth.RegisterRoutes(r, authHandler, authMiddleware)
 		fests.RegisterRoutes(r, festsHandler, authMiddleware)
 	})

@@ -146,6 +146,14 @@ func (c *Config) MediaSecretAccessKey() string {
 	return c.R2SecretAccessKey
 }
 
+// GetR2MediaPublicURL returns the public base URL for served media, defaulting to the API proxy /api/v3/media.
+func (c *Config) GetR2MediaPublicURL() string {
+	if trimmed := strings.TrimRight(strings.TrimSpace(c.R2MediaPublicURL), "/"); trimmed != "" {
+		return trimmed
+	}
+	return "/api/v3/media"
+}
+
 // GetKaelIssuer returns the configured Kael OIDC issuer URL without trailing slash.
 func (c *Config) GetKaelIssuer() string {
 	issuer := strings.TrimRight(strings.TrimSpace(c.KaelIssuer), "/")

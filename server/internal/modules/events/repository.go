@@ -987,6 +987,46 @@ func hydrateEventTx(ctx context.Context, tx pgx.Tx, ev *Event, includeAllowlist 
 	return arRows.Err()
 }
 
+// HasEventsOutsideBoundsTx reports whether any events in festID fall outside [start, end].
+// Wired into fests.Repository via WithEventBoundsChecker so fests never queries events directly.
+func (r *Repository) HasEventsOutsideBoundsTx(ctx context.Context, tx pgx.Tx, festID string, start, end *time.Time) (bool, error) {
+	var count int
+	err := tx.QueryRow(ctx, `
+		SELECT COUNT(*)
+		FROM events
+		WHERE fest_id = $1
+		  AND (
+		      ($2::timestamptz IS NOT NULL AND start_time < $2::timestamptz)
+		   OR ($3::timestamptz IS NOT NULL AND end_time > $3::timestamptz)
+		  )
+	`, festID, start, end).Scan(&count)
+	if err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
+// CollectFestBannerKeysTx returns all R2 banner keys for events belonging to festID.
+// Wired into fests.Repository via WithExtraMediaKeysCollector so fests never queries events directly.
+func (r *Repository) CollectFestBannerKeysTx(ctx context.Context, tx pgx.Tx, festID string) ([]string, error) {
+	rows, err := tx.Query(ctx, `SELECT banner_key FROM events WHERE fest_id = $1 AND banner_key IS NOT NULL`, festID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var keys []string
+	for rows.Next() {
+		var k string
+		if err := rows.Scan(&k); err != nil {
+			return nil, err
+		}
+		if k != "" {
+			keys = append(keys, k)
+		}
+	}
+	return keys, rows.Err()
+}
+
 func validateLiveFestBoundsTx(ctx context.Context, tx pgx.Tx, festID string, start, end time.Time) error {
 	var festStart, festEnd *time.Time
 	if err := tx.QueryRow(ctx, `SELECT start_date, end_date FROM fests WHERE id = $1 FOR SHARE`, festID).Scan(&festStart, &festEnd); err != nil {

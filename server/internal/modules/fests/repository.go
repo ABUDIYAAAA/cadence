@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"devclubxnst.com/cadence/internal/media"
+	auditMod "devclubxnst.com/cadence/internal/modules/audit"
 	"devclubxnst.com/cadence/internal/outbox"
 	pkgAudit "devclubxnst.com/cadence/pkg/audit"
 	"github.com/jackc/pgx/v5"
@@ -37,11 +38,25 @@ var (
 	ErrEventsOutsideFestDates  = errors.New("cannot update fest dates: one or more existing events fall outside the new date range")
 )
 
-// Repository owns PostgreSQL persistence for fests, RBAC groups, members, and outbox jobs.
+// FestAuditReader is the narrow read port implemented by internal/modules/audit.Repository.
+type FestAuditReader interface {
+	ListByFest(ctx context.Context, festID string, filter auditMod.FestLogFilter) ([]auditMod.LogEntry, int64, error)
+}
+
+// EventBoundsChecker reports whether any child events in festID fall outside [start, end].
+type EventBoundsChecker func(ctx context.Context, tx pgx.Tx, festID string, start, end *time.Time) (bool, error)
+
+// ExtraMediaKeysCollector gathers R2 object keys owned by child modules (e.g. event banners) before fest deletion.
+type ExtraMediaKeysCollector func(ctx context.Context, tx pgx.Tx, festID string) ([]string, error)
+
+// Repository owns PostgreSQL persistence for fests, RBAC groups, members, sponsors, and outbox jobs.
 type Repository struct {
-	db           *pgxpool.Pool
-	outboxWriter *outbox.Writer
-	auditor      pkgAudit.Recorder
+	db                  *pgxpool.Pool
+	outboxWriter        *outbox.Writer
+	auditor             pkgAudit.Recorder
+	auditReader         FestAuditReader
+	eventBoundsChecker  EventBoundsChecker
+	extraMediaCollector ExtraMediaKeysCollector
 }
 
 func NewRepository(db *pgxpool.Pool, outboxWriter *outbox.Writer, auditor pkgAudit.Recorder) *Repository {
@@ -49,7 +64,28 @@ func NewRepository(db *pgxpool.Pool, outboxWriter *outbox.Writer, auditor pkgAud
 		db:           db,
 		outboxWriter: outboxWriter,
 		auditor:      auditor,
+		auditReader:  auditMod.NewRepository(db),
 	}
+}
+
+// WithAuditReader overrides the audit log reader port (defaults to audit.NewRepository(db)).
+func (r *Repository) WithAuditReader(reader FestAuditReader) *Repository {
+	if reader != nil {
+		r.auditReader = reader
+	}
+	return r
+}
+
+// WithEventBoundsChecker registers a callback to validate child events when fest dates change.
+func (r *Repository) WithEventBoundsChecker(fn EventBoundsChecker) *Repository {
+	r.eventBoundsChecker = fn
+	return r
+}
+
+// WithExtraMediaKeysCollector registers a callback to collect child-module R2 keys on fest deletion.
+func (r *Repository) WithExtraMediaKeysCollector(fn ExtraMediaKeysCollector) *Repository {
+	r.extraMediaCollector = fn
+	return r
 }
 
 // SlugExists reports whether a fest with the given slug already exists.
@@ -276,22 +312,13 @@ func (r *Repository) UpdateFest(
 		return nil, mapPgError(err, "update fest")
 	}
 
-	// Reject fest date updates if any existing event falls outside the updated fest boundary.
-	if hasStart || hasEnd {
-		var outsideCount int
-		err = tx.QueryRow(ctx, `
-			SELECT COUNT(*)
-			FROM events
-			WHERE fest_id = $1
-			  AND (
-			      ($2::timestamptz IS NOT NULL AND start_time < $2::timestamptz)
-			   OR ($3::timestamptz IS NOT NULL AND end_time > $3::timestamptz)
-			  )
-		`, f.ID, f.StartDate, f.EndDate).Scan(&outsideCount)
+	// Reject fest date updates if any existing child events fall outside the updated fest boundary.
+	if (hasStart || hasEnd) && r.eventBoundsChecker != nil {
+		outside, err := r.eventBoundsChecker(ctx, tx, f.ID, f.StartDate, f.EndDate)
 		if err != nil {
 			return nil, fmt.Errorf("check event fest boundaries: %w", err)
 		}
-		if outsideCount > 0 {
+		if outside {
 			return nil, ErrEventsOutsideFestDates
 		}
 	}
@@ -443,16 +470,12 @@ func (r *Repository) DeleteFest(ctx context.Context, fest *Fest) error {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// Collect all R2 media keys belonging to this fest before cascading delete.
+	// Collect all R2 media keys belonging to this fest (plus child modules via hook) before cascading delete.
 	var deleteKeys []string
 	if fest.LogoKey != nil && *fest.LogoKey != "" {
 		deleteKeys = append(deleteKeys, *fest.LogoKey)
 	}
-	if rows, err := tx.Query(ctx, `
-		SELECT logo_key FROM fest_sponsors WHERE fest_id = $1 AND logo_key IS NOT NULL
-		UNION ALL
-		SELECT banner_key FROM events WHERE fest_id = $1 AND banner_key IS NOT NULL
-	`, fest.ID); err == nil {
+	if rows, err := tx.Query(ctx, `SELECT logo_key FROM fest_sponsors WHERE fest_id = $1 AND logo_key IS NOT NULL`, fest.ID); err == nil {
 		for rows.Next() {
 			var k string
 			if err := rows.Scan(&k); err == nil && k != "" {
@@ -460,6 +483,11 @@ func (r *Repository) DeleteFest(ctx context.Context, fest *Fest) error {
 			}
 		}
 		rows.Close()
+	}
+	if r.extraMediaCollector != nil {
+		if extra, err := r.extraMediaCollector(ctx, tx, fest.ID); err == nil {
+			deleteKeys = append(deleteKeys, extra...)
+		}
 	}
 
 	tag, err := tx.Exec(ctx, `DELETE FROM fests WHERE id = $1`, fest.ID)
@@ -710,13 +738,11 @@ func (r *Repository) ListMyFests(ctx context.Context, userID string) ([]MyFestIt
 	out := make([]MyFestItem, 0, len(order))
 	for _, id := range order {
 		entry := byFest[id]
-		if !entry.item.IsOwner && !entry.item.IsOrganiser {
-			if entry.item.Fest.Status == StatusDraft && !entry.item.Fest.Preferences.ShowInDraftToNonOrganisers {
-				continue
-			}
-			if entry.item.Fest.Status == StatusArchived && !entry.item.Fest.Preferences.ShowInArchivedToNonOrganisers {
-				continue
-			}
+		if !CanViewFest(&entry.item.Fest, &MemberAccess{
+			IsOwner:     entry.item.IsOwner,
+			IsOrganiser: entry.item.IsOrganiser,
+		}) {
+			continue
 		}
 		for g := range entry.groupSet {
 			entry.item.Groups = append(entry.item.Groups, g)
@@ -1116,89 +1142,46 @@ func validatePermissionsTx(ctx context.Context, tx pgx.Tx, perms []string) ([]st
 	return valid, nil
 }
 
-// ListAuditLogs returns paginated, filtered audit log entries scoped strictly to festID.
+// ListAuditLogs delegates fest-scoped audit log queries to the audit module's reader port.
 func (r *Repository) ListAuditLogs(ctx context.Context, festID string, filter AuditLogFilter) ([]AuditLogEntry, int64, error) {
-	where := []string{"fest_id = $1"}
-	args := []any{festID}
-	argIdx := 2
-
-	if filter.Action != "" {
-		where = append(where, fmt.Sprintf("action = $%d", argIdx))
-		args = append(args, filter.Action)
-		argIdx++
+	if r.auditReader == nil {
+		return nil, 0, errors.New("fests: audit reader not configured")
 	}
-	if filter.ActorID != "" {
-		where = append(where, fmt.Sprintf("actor_id = $%d", argIdx))
-		args = append(args, filter.ActorID)
-		argIdx++
-	}
-	if filter.TargetType != "" {
-		where = append(where, fmt.Sprintf("target_type = $%d", argIdx))
-		args = append(args, filter.TargetType)
-		argIdx++
-	}
-	if filter.From != nil {
-		where = append(where, fmt.Sprintf("created_at >= $%d", argIdx))
-		args = append(args, *filter.From)
-		argIdx++
-	}
-	if filter.To != nil {
-		where = append(where, fmt.Sprintf("created_at <= $%d", argIdx))
-		args = append(args, *filter.To)
-		argIdx++
-	}
-
-	whereSQL := strings.Join(where, " AND ")
-
-	var total int64
-	countSQL := `SELECT COUNT(*) FROM audit_logs WHERE ` + whereSQL
-	if err := r.db.QueryRow(ctx, countSQL, args...).Scan(&total); err != nil {
-		return nil, 0, fmt.Errorf("count fest audit logs: %w", err)
-	}
-
-	limit := filter.Limit
-	if limit <= 0 {
-		limit = 50
-	}
-	if limit > 100 {
-		limit = 100
-	}
-	offset := filter.Offset
-	if offset < 0 {
-		offset = 0
-	}
-
-	listSQL := fmt.Sprintf(`
-		SELECT id, fest_id, actor_id, actor_email, action, target_type, target_id,
-		       description, metadata, device_id, user_agent, ip_address, created_at
-		FROM audit_logs
-		WHERE %s
-		ORDER BY created_at DESC
-		LIMIT $%d OFFSET $%d
-	`, whereSQL, argIdx, argIdx+1)
-	args = append(args, limit, offset)
-
-	rows, err := r.db.Query(ctx, listSQL, args...)
+	rows, total, err := r.auditReader.ListByFest(ctx, festID, auditMod.FestLogFilter{
+		Action:     filter.Action,
+		ActorID:    filter.ActorID,
+		TargetType: filter.TargetType,
+		From:       filter.From,
+		To:         filter.To,
+		Limit:      filter.Limit,
+		Offset:     filter.Offset,
+	})
 	if err != nil {
-		return nil, 0, fmt.Errorf("list fest audit logs: %w", err)
+		return nil, 0, err
 	}
-	defer rows.Close()
-
-	entries := make([]AuditLogEntry, 0)
-	for rows.Next() {
-		var e AuditLogEntry
-		if err := rows.Scan(
-			&e.ID, &e.FestID, &e.ActorID, &e.ActorEmail, &e.Action, &e.TargetType, &e.TargetID,
-			&e.Description, &e.Metadata, &e.DeviceID, &e.UserAgent, &e.IPAddress, &e.CreatedAt,
-		); err != nil {
-			return nil, 0, fmt.Errorf("scan fest audit log: %w", err)
+	out := make([]AuditLogEntry, 0, len(rows))
+	for _, row := range rows {
+		fid := festID
+		if row.FestID != nil {
+			fid = *row.FestID
 		}
-		entries = append(entries, e)
+		out = append(out, AuditLogEntry{
+			ID:          row.ID,
+			FestID:      fid,
+			ActorID:     row.ActorID,
+			ActorEmail:  row.ActorEmail,
+			Action:      row.Action,
+			TargetType:  row.TargetType,
+			TargetID:    row.TargetID,
+			Description: row.Description,
+			Metadata:    row.Metadata,
+			DeviceID:    row.DeviceID,
+			UserAgent:   row.UserAgent,
+			IPAddress:   row.IPAddress,
+			CreatedAt:   row.CreatedAt,
+		})
 	}
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("iterate fest audit logs: %w", err)
-	}
-	return entries, total, nil
+	return out, total, nil
 }
 
 func clampPage(limit, offset int) (int, int) {

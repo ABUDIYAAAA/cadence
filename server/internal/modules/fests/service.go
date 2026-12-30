@@ -559,16 +559,8 @@ func (s *Service) authorize(ctx context.Context, slug, userID, requiredPerm stri
 	if err != nil {
 		return nil, nil, err
 	}
-	if access == nil || !access.HasPermission(requiredPerm) {
+	if access == nil || !access.HasPermission(requiredPerm) || !CanViewFest(fest, access) {
 		return nil, nil, ErrForbidden
-	}
-	if !access.IsOwner && !access.IsOrganiser {
-		if fest.Status == StatusDraft && !fest.Preferences.ShowInDraftToNonOrganisers {
-			return nil, nil, ErrForbidden
-		}
-		if fest.Status == StatusArchived && !fest.Preferences.ShowInArchivedToNonOrganisers {
-			return nil, nil, ErrForbidden
-		}
 	}
 	return fest, access, nil
 }

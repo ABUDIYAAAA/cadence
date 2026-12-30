@@ -188,7 +188,7 @@ func (s *Service) ListEvents(ctx context.Context, festSlug, userID, userEmail, s
 	}
 	canReadAll := access != nil && access.HasPermission(fests.PermFestEventsRead)
 	if !canReadAll {
-		if !isFestVisibleToNonOrganiser(fest, access) {
+		if !fests.CanViewFest(fest, access) {
 			return nil, 0, 0, ErrForbidden
 		}
 	}
@@ -400,7 +400,7 @@ func (s *Service) resolveEventForViewer(ctx context.Context, festSlug, eventSlug
 		return nil, nil, nil, mapFestErr(err)
 	}
 	canReadAll := access != nil && access.HasPermission(fests.PermFestEventsRead)
-	if !canReadAll && !isFestVisibleToNonOrganiser(fest, access) {
+	if !canReadAll && !fests.CanViewFest(fest, access) {
 		return nil, nil, nil, ErrForbidden
 	}
 
@@ -424,23 +424,6 @@ func (s *Service) resolveEventForViewer(ctx context.Context, festSlug, eventSlug
 		}
 	}
 	return fest, access, ev, nil
-}
-
-func isFestVisibleToNonOrganiser(fest *fests.Fest, access *fests.MemberAccess) bool {
-	// Strict fest-membership gate: only members added to the fest can access its events & resources.
-	if access == nil {
-		return false
-	}
-	if access.IsOwner || access.IsOrganiser {
-		return true
-	}
-	if fest.Status == fests.StatusDraft && !fest.Preferences.ShowInDraftToNonOrganisers {
-		return false
-	}
-	if fest.Status == fests.StatusArchived && !fest.Preferences.ShowInArchivedToNonOrganisers {
-		return false
-	}
-	return true
 }
 
 func validateRegConfig(regStart, regEnd *time.Time, eventEnd time.Time, maxCap *int, prefs *EventPreferencesRequest) error {

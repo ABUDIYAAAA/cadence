@@ -187,8 +187,11 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	festsService := fests.NewService(festsRepo, mediaStore)
 	festsHandler := fests.NewHandler(festsService)
 
-	// Events & Teams module
+	// Events & Teams module (wires child-event hooks into fests so fests never queries events directly)
 	eventsRepo := events.NewRepository(dbPool, outboxWriter, auditRecorder)
+	festsRepo.
+		WithEventBoundsChecker(eventsRepo.HasEventsOutsideBoundsTx).
+		WithExtraMediaKeysCollector(eventsRepo.CollectFestBannerKeysTx)
 	eventsService := events.NewService(eventsRepo, festsService, mediaStore)
 	eventsHandler := events.NewHandler(eventsService)
 

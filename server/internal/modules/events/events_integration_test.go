@@ -74,6 +74,9 @@ func TestEventsSponsorsTeams_FullStackWithTestcontainers(t *testing.T) {
 	festsHandler := fests.NewHandler(festsSvc)
 
 	eventsRepo := NewRepository(stack.PGPool, outboxWriter, auditRecorder)
+	festsRepo.
+		WithEventBoundsChecker(eventsRepo.HasEventsOutsideBoundsTx).
+		WithExtraMediaKeysCollector(eventsRepo.CollectFestBannerKeysTx)
 	eventsSvc := NewService(eventsRepo, festsSvc, stack.Store)
 	eventsHandler := NewHandler(eventsSvc)
 

@@ -121,6 +121,24 @@ func (a *MemberAccess) HasPermission(perm string) bool {
 	return a.Permissions[perm]
 }
 
+// CanViewFest is the single source of truth for whether a member can view a fest
+// given its status (draft/active/archived) and visibility preferences.
+func CanViewFest(fest *Fest, access *MemberAccess) bool {
+	if fest == nil || access == nil {
+		return false
+	}
+	if access.IsOwner || access.IsOrganiser {
+		return true
+	}
+	if fest.Status == StatusDraft && !fest.Preferences.ShowInDraftToNonOrganisers {
+		return false
+	}
+	if fest.Status == StatusArchived && !fest.Preferences.ShowInArchivedToNonOrganisers {
+		return false
+	}
+	return true
+}
+
 // MyFestItem pairs a fest with the caller's effective role and permissions.
 type MyFestItem struct {
 	Fest        Fest

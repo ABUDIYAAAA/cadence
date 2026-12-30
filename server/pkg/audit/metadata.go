@@ -198,6 +198,23 @@ type FestRegistrationMetadata struct {
 func (FestRegistrationMetadata) auditMetadata()       {}
 func (FestRegistrationMetadata) MetadataKind() string { return "fest_registration" }
 
+// FestTaskMetadata captures structured details for fest-wide task lifecycle events.
+type FestTaskMetadata struct {
+	FestID      string `json:"fest_id"`
+	Slug        string `json:"slug"`
+	TaskID      string `json:"task_id"`
+	Title       string `json:"title,omitempty"`
+	Status      string `json:"status,omitempty"`
+	SubtaskID   string `json:"subtask_id,omitempty"`
+	IsCompleted *bool  `json:"is_completed,omitempty"`
+	CommentID   string `json:"comment_id,omitempty"`
+	LinkedType  string `json:"linked_type,omitempty"`
+	LinkedID    string `json:"linked_id,omitempty"`
+}
+
+func (FestTaskMetadata) auditMetadata()       {}
+func (FestTaskMetadata) MetadataKind() string { return "fest_task" }
+
 // NewEvent constructs a strongly-typed Event with compile-time checked Metadata.
 func NewEvent[M Metadata](action Action, targetType TargetType, targetID string, description string, meta M) (Event, error) {
 	raw, err := json.Marshal(meta)
@@ -332,6 +349,13 @@ func DecodeMetadata(event Event) (Metadata, error) {
 		var m FestRegistrationMetadata
 		if err := json.Unmarshal(event.Metadata, &m); err != nil {
 			return nil, fmt.Errorf("decode FestRegistrationMetadata: %w", err)
+		}
+		return m, nil
+	case ActionFestTaskCreated, ActionFestTaskUpdated, ActionFestTaskDeleted,
+		ActionFestTaskToggled, ActionFestSubtaskToggled, ActionFestTaskCommentAdded:
+		var m FestTaskMetadata
+		if err := json.Unmarshal(event.Metadata, &m); err != nil {
+			return nil, fmt.Errorf("decode FestTaskMetadata: %w", err)
 		}
 		return m, nil
 	default:

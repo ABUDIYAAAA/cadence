@@ -76,6 +76,12 @@ const (
 	ActionFestRegCancelled       Action = "fest.registration_cancelled"
 	ActionFestRegPromoted        Action = "fest.registration_promoted"
 	ActionFestRegReviewed        Action = "fest.registration_reviewed"
+	ActionFestTaskCreated        Action = "fest.task_created"
+	ActionFestTaskUpdated        Action = "fest.task_updated"
+	ActionFestTaskDeleted        Action = "fest.task_deleted"
+	ActionFestTaskToggled        Action = "fest.task_toggled"
+	ActionFestSubtaskToggled     Action = "fest.task_subtask_toggled"
+	ActionFestTaskCommentAdded   Action = "fest.task_comment_added"
 
 	// System actions (no human actor)
 	ActionSystemBackupFailed    Action = "system.backup_failed"
@@ -95,6 +101,7 @@ const (
 	TargetFestEventPrefs   TargetType = "fest_event_preferences"
 	TargetFestTeam         TargetType = "fest_team"
 	TargetFestRegistration TargetType = "fest_registration"
+	TargetFestTask         TargetType = "fest_task"
 	TargetSystem           TargetType = "system"
 )
 

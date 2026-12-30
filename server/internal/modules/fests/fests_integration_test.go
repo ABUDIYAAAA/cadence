@@ -203,10 +203,10 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 			}
 			byName[g.Name] = g
 		}
-		if g, ok := byName[SystemGroupOrganiser]; !ok || !g.IsOrganiser || len(g.Permissions) != 18 {
+		if g, ok := byName[SystemGroupOrganiser]; !ok || !g.IsOrganiser || len(g.Permissions) != 22 {
 			t.Fatalf("unexpected organiser group: %+v", g)
 		}
-		if g, ok := byName[SystemGroupVolunteer]; !ok || !g.IsOrganiser || len(g.Permissions) != 5 {
+		if g, ok := byName[SystemGroupVolunteer]; !ok || !g.IsOrganiser || len(g.Permissions) != 6 {
 			t.Fatalf("unexpected volunteer group: %+v", g)
 		}
 		if g, ok := byName[SystemGroupParticipant]; !ok || g.IsOrganiser || len(g.Permissions) != 0 {
@@ -742,8 +742,8 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 		}
 		var pResp PermissionsResponse
 		_ = json.Unmarshal(pRec.Body.Bytes(), &pResp)
-		if len(pResp.Categories) != 8 {
-			t.Fatalf("expected 8 permission categories, got %d (%+v)", len(pResp.Categories), pResp.Categories)
+		if len(pResp.Categories) != 9 {
+			t.Fatalf("expected 9 permission categories, got %d (%+v)", len(pResp.Categories), pResp.Categories)
 		}
 		totalPerms := 0
 		for _, cat := range pResp.Categories {
@@ -752,8 +752,8 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 			}
 			totalPerms += len(cat.Permissions)
 		}
-		if totalPerms != 25 {
-			t.Fatalf("expected 25 total granular permissions, got %d", totalPerms)
+		if totalPerms != 29 {
+			t.Fatalf("expected 29 total granular permissions, got %d", totalPerms)
 		}
 
 		// GET /roles returns 3 visible default roles (organiser, volunteer, participant); owner is hidden.

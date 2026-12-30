@@ -40,8 +40,12 @@ const (
 	PermFestEventsDelete   = "fest.events.delete"
 	PermFestTeamsRead          = "fest.teams.read"
 	PermFestTeamsManage        = "fest.teams.manage"
-	PermFestRegistrationsRead  = "fest.registrations.read"
+	PermFestRegistrationsRead   = "fest.registrations.read"
 	PermFestRegistrationsManage = "fest.registrations.manage"
+	PermFestTasksRead           = "fest.tasks.read"
+	PermFestTasksCreate         = "fest.tasks.create"
+	PermFestTasksUpdate         = "fest.tasks.update"
+	PermFestTasksDelete         = "fest.tasks.delete"
 )
 
 // FestPreferences holds per-fest visibility and behavior settings.

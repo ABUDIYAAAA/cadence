@@ -1,0 +1,37 @@
+package tasks
+
+import (
+	"net/http"
+
+	"github.com/go-chi/chi/v5"
+)
+
+// RegisterRoutes mounts fest-wide task, subtask, and comment endpoints under /fests/{slug}/tasks.
+func RegisterRoutes(r chi.Router, h *Handler, authMiddleware func(http.Handler) http.Handler) {
+	r.Route("/fests/{slug}/tasks", func(r chi.Router) {
+		r.Use(authMiddleware)
+
+		r.Get("/", h.HandleListTasks)
+		r.Post("/", h.HandleCreateTask)
+
+		r.Route("/{taskId}", func(r chi.Router) {
+			r.Get("/", h.HandleGetTask)
+			r.Patch("/", h.HandleUpdateTask)
+			r.Delete("/", h.HandleDeleteTask)
+			r.Post("/toggle", h.HandleToggleTask)
+
+			r.Route("/subtasks", func(r chi.Router) {
+				r.Post("/", h.HandleAddSubtask)
+				r.Patch("/{subtaskId}", h.HandleUpdateSubtask)
+				r.Post("/{subtaskId}/toggle", h.HandleToggleSubtask)
+				r.Delete("/{subtaskId}", h.HandleDeleteSubtask)
+			})
+
+			r.Route("/comments", func(r chi.Router) {
+				r.Get("/", h.HandleListComments)
+				r.Post("/", h.HandleAddComment)
+				r.Delete("/{commentId}", h.HandleDeleteComment)
+			})
+		})
+	})
+}

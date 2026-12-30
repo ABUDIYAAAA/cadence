@@ -22,6 +22,7 @@ import (
 	"devclubxnst.com/cadence/internal/modules/auth"
 	"devclubxnst.com/cadence/internal/modules/events"
 	"devclubxnst.com/cadence/internal/modules/fests"
+	"devclubxnst.com/cadence/internal/modules/tasks"
 	"devclubxnst.com/cadence/internal/outbox"
 	"devclubxnst.com/cadence/internal/ratelimit"
 	"devclubxnst.com/cadence/internal/storage"
@@ -194,6 +195,11 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	eventsService := events.NewService(eventsRepo, festsService, mediaStore)
 	eventsHandler := events.NewHandler(eventsService)
 
+	// Fest-wide Tasks module (plugs into events, sponsors, or any future entity via polymorphic links)
+	tasksRepo := tasks.NewRepository(dbPool, auditRecorder)
+	tasksService := tasks.NewService(tasksRepo, festsService)
+	tasksHandler := tasks.NewHandler(tasksService)
+
 	// v3 Auth module (Kael for identity, Cadence-owned JWT + refresh tokens, minimal users: id, email, name)
 	authRepo := auth.NewRepository(dbPool)
 	authService := auth.NewService(authRepo, kaelClient, cfg).
@@ -222,6 +228,7 @@ func NewApplication(ctx context.Context) (*Application, error) {
 		auth.RegisterRoutes(r, authHandler, authMiddleware)
 		fests.RegisterRoutes(r, festsHandler, authMiddleware)
 		events.RegisterRoutes(r, eventsHandler, authMiddleware)
+		tasks.RegisterRoutes(r, tasksHandler, authMiddleware)
 	})
 
 	return &Application{

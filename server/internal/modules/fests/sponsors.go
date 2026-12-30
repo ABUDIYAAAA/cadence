@@ -214,17 +214,33 @@ func (r *Repository) DeleteSponsor(ctx context.Context, fest *Fest, sponsorID st
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var name, title string
+	var (
+		name    string
+		title   string
+		logoKey *string
+	)
 	err = tx.QueryRow(ctx, `
 		DELETE FROM fest_sponsors
 		WHERE id = $1 AND fest_id = $2
-		RETURNING name, title
-	`, sponsorID, fest.ID).Scan(&name, &title)
+		RETURNING name, title, logo_key
+	`, sponsorID, fest.ID).Scan(&name, &title, &logoKey)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrSponsorNotFound
 		}
 		return fmt.Errorf("delete fest sponsor: %w", err)
+	}
+
+	if r.outboxWriter != nil && logoKey != nil && *logoKey != "" {
+		jobID := uuid.NewString()
+		if err := r.outboxWriter.EnqueueTx(ctx, tx, jobID, media.QueueName, "media.delete_objects", media.FestLogoJob{
+			JobID:      jobID,
+			Kind:       media.KindDeleteObjects,
+			FestID:     fest.ID,
+			DeleteKeys: []string{*logoKey},
+		}); err != nil {
+			return fmt.Errorf("enqueue sponsor logo cleanup: %w", err)
+		}
 	}
 
 	if r.auditor != nil {
@@ -259,7 +275,7 @@ func (r *Repository) EnqueueSponsorLogoJob(ctx context.Context, fest *Fest, sp *
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := tx.Exec(ctx, `UPDATE fest_sponsors SET logo_status = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $1`, sp.ID, LogoStatusProcessing); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE fest_sponsors SET logo_status = $2, logo_job_id = $3, updated_at = CURRENT_TIMESTAMP WHERE id = $1`, sp.ID, LogoStatusProcessing, job.JobID); err != nil {
 		return fmt.Errorf("mark sponsor logo processing: %w", err)
 	}
 	if err := r.outboxWriter.EnqueueTx(ctx, tx, job.JobID, media.QueueName, "media.sponsor_logo", job); err != nil {
@@ -296,24 +312,24 @@ func (r *Repository) SponsorLogoUpdater() media.ImageUpdater {
 	return sponsorLogoUpdater{repo: r}
 }
 
-func (u sponsorLogoUpdater) MarkImageReady(ctx context.Context, sponsorID, logoURL, logoKey string) error {
-	_, err := u.repo.db.Exec(ctx, `
+func (u sponsorLogoUpdater) MarkImageReady(ctx context.Context, sponsorID, jobID, logoURL, logoKey string) (bool, error) {
+	tag, err := u.repo.db.Exec(ctx, `
 		UPDATE fest_sponsors
 		SET logo_url = $2, logo_key = $3, logo_status = $4, updated_at = CURRENT_TIMESTAMP
-		WHERE id = $1
-	`, sponsorID, logoURL, logoKey, LogoStatusReady)
+		WHERE id = $1 AND (logo_job_id = $5 OR logo_job_id IS NULL)
+	`, sponsorID, logoURL, logoKey, LogoStatusReady, jobID)
 	if err != nil {
-		return fmt.Errorf("mark sponsor logo ready: %w", err)
+		return false, fmt.Errorf("mark sponsor logo ready: %w", err)
 	}
-	return nil
+	return tag.RowsAffected() > 0, nil
 }
 
-func (u sponsorLogoUpdater) MarkImageFailed(ctx context.Context, sponsorID string) error {
+func (u sponsorLogoUpdater) MarkImageFailed(ctx context.Context, sponsorID, jobID string) error {
 	_, err := u.repo.db.Exec(ctx, `
 		UPDATE fest_sponsors
 		SET logo_status = $2, updated_at = CURRENT_TIMESTAMP
-		WHERE id = $1
-	`, sponsorID, LogoStatusFailed)
+		WHERE id = $1 AND (logo_job_id = $3 OR logo_job_id IS NULL)
+	`, sponsorID, LogoStatusFailed, jobID)
 	if err != nil {
 		return fmt.Errorf("mark sponsor logo failed: %w", err)
 	}

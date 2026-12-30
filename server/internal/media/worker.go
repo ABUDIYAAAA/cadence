@@ -18,46 +18,49 @@ const (
 	DLQName    = "cadence_media_jobs.dlq"
 	WorkerName = "media"
 
-	KindFestLogo    = "fest_logo"
-	KindSponsorLogo = "sponsor_logo"
-	KindEventBanner = "event_banner"
+	KindFestLogo      = "fest_logo"
+	KindSponsorLogo   = "sponsor_logo"
+	KindEventBanner   = "event_banner"
+	KindDeleteObjects = "delete_objects"
 
 	immutableCacheControl = "public, max-age=31536000, immutable"
 )
 
 // FestLogoJob is the outbox/RabbitMQ payload for asynchronous WebP image conversion
-// (fest logos, sponsor logos, and event banners). Empty Kind defaults to KindFestLogo.
+// (fest logos, sponsor logos, event banners) and R2 object cleanup on entity delete.
 type FestLogoJob struct {
-	JobID           string `json:"job_id"`
-	Kind            string `json:"kind,omitempty"`
-	FestID          string `json:"fest_id"`
-	EntityID        string `json:"entity_id,omitempty"`
-	RawKey          string `json:"raw_key"`
-	PreviousLogoKey string `json:"previous_logo_key,omitempty"`
+	JobID           string   `json:"job_id"`
+	Kind            string   `json:"kind,omitempty"`
+	FestID          string   `json:"fest_id,omitempty"`
+	EntityID        string   `json:"entity_id,omitempty"`
+	RawKey          string   `json:"raw_key,omitempty"`
+	PreviousLogoKey string   `json:"previous_logo_key,omitempty"`
+	DeleteKeys      []string `json:"delete_keys,omitempty"`
 }
 
 // ImageUpdater persists the final public URL/key or failure status for a processed image entity.
+// MarkImageReady returns applied=false if a newer upload superseded jobID.
 type ImageUpdater interface {
-	MarkImageReady(ctx context.Context, entityID, publicURL, key string) error
-	MarkImageFailed(ctx context.Context, entityID string) error
+	MarkImageReady(ctx context.Context, entityID, jobID, publicURL, key string) (applied bool, err error)
+	MarkImageFailed(ctx context.Context, entityID, jobID string) error
 }
 
 // FestLogoUpdater persists the final logo URL/key or failure status on the fest row.
 type FestLogoUpdater interface {
-	MarkLogoReady(ctx context.Context, festID, logoURL, logoKey string) error
-	MarkLogoFailed(ctx context.Context, festID string) error
+	MarkLogoReady(ctx context.Context, festID, jobID, logoURL, logoKey string) (bool, error)
+	MarkLogoFailed(ctx context.Context, festID, jobID string) error
 }
 
 type festLogoAdapter struct {
 	u FestLogoUpdater
 }
 
-func (a festLogoAdapter) MarkImageReady(ctx context.Context, entityID, publicURL, key string) error {
-	return a.u.MarkLogoReady(ctx, entityID, publicURL, key)
+func (a festLogoAdapter) MarkImageReady(ctx context.Context, entityID, jobID, publicURL, key string) (bool, error) {
+	return a.u.MarkLogoReady(ctx, entityID, jobID, publicURL, key)
 }
 
-func (a festLogoAdapter) MarkImageFailed(ctx context.Context, entityID string) error {
-	return a.u.MarkLogoFailed(ctx, entityID)
+func (a festLogoAdapter) MarkImageFailed(ctx context.Context, entityID, jobID string) error {
+	return a.u.MarkLogoFailed(ctx, entityID, jobID)
 }
 
 // AdaptFestLogoUpdater wraps a FestLogoUpdater as a generic ImageUpdater.
@@ -78,8 +81,8 @@ func NewWorker(
 	}, concurrency, logger)
 }
 
-// NewMultiWorker returns a QueueWorker that handles fest logos, sponsor logos, and event banners
-// on the shared media queue, converting raw staged images to WebP in pure Go.
+// NewMultiWorker returns a QueueWorker that handles fest logos, sponsor logos, event banners,
+// and R2 object cleanup jobs on the shared media queue.
 func NewMultiWorker(
 	broker amqpqueue.Broker,
 	store storage.ObjectStore,
@@ -101,6 +104,20 @@ func NewMultiWorker(
 		if kind == "" {
 			kind = KindFestLogo
 		}
+
+		// Handle asynchronous R2 object cleanup on entity delete.
+		if kind == KindDeleteObjects {
+			for _, key := range job.DeleteKeys {
+				if key == "" {
+					continue
+				}
+				if err := store.Delete(ctx, key); err != nil {
+					log.Warn("failed to delete orphaned R2 object", slog.String("key", key), slog.Any("error", err))
+				}
+			}
+			return nil
+		}
+
 		entityID := job.EntityID
 		if entityID == "" {
 			entityID = job.FestID
@@ -140,7 +157,7 @@ func NewMultiWorker(
 		_ = reader.Close()
 		if convErr != nil {
 			if errors.Is(convErr, ErrUnsupportedImage) {
-				_ = updater.MarkImageFailed(ctx, entityID)
+				_ = updater.MarkImageFailed(ctx, entityID, job.JobID)
 				_ = store.Delete(ctx, job.RawKey)
 				return amqpqueue.Permanent(convErr)
 			}
@@ -152,14 +169,29 @@ func NewMultiWorker(
 		}
 
 		publicURL := store.PublicURL(finalKey)
-		if err := updater.MarkImageReady(ctx, entityID, publicURL, finalKey); err != nil {
+		applied, err := updater.MarkImageReady(ctx, entityID, job.JobID, publicURL, finalKey)
+		if err != nil {
 			return fmt.Errorf("mark %s ready: %w", kind, err)
 		}
 
-		// Best-effort cleanup of raw staged file and superseded object.
+		// Best-effort cleanup of raw staged file.
 		if err := store.Delete(ctx, job.RawKey); err != nil {
 			log.Warn("failed to delete staged raw image", slog.String("key", job.RawKey), slog.Any("error", err))
 		}
+
+		if !applied {
+			// A newer upload superseded this job — delete our stale output instead of leaving an orphan!
+			if err := store.Delete(ctx, finalKey); err != nil {
+				log.Warn("failed to delete superseded webp output", slog.String("key", finalKey), slog.Any("error", err))
+			}
+			log.Info("discarded superseded media job",
+				slog.String("kind", kind),
+				slog.String("entity_id", entityID),
+				slog.String("job_id", job.JobID),
+			)
+			return nil
+		}
+
 		if job.PreviousLogoKey != "" && job.PreviousLogoKey != finalKey {
 			if err := store.Delete(ctx, job.PreviousLogoKey); err != nil {
 				log.Warn("failed to delete previous image", slog.String("key", job.PreviousLogoKey), slog.Any("error", err))

@@ -195,13 +195,10 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	// v3 Auth module (Kael for identity, Cadence-owned JWT + refresh tokens, minimal users: id, email, name)
 	authRepo := auth.NewRepository(dbPool)
 	authService := auth.NewService(authRepo, kaelClient, cfg).
+		WithLogger(appLogger).
 		WithAuditor(auditRecorder).
-		WithOnUserAuthenticated(func(ctx context.Context, userID, email string) error {
-			if err := festsService.ClaimPendingMemberships(ctx, userID, email); err != nil {
-				return err
-			}
-			return eventsService.ClaimPendingAllowlist(ctx, userID, email)
-		})
+		AddOnUserAuthenticated("claim_fest_memberships", festsService.ClaimPendingMemberships).
+		AddOnUserAuthenticated("claim_event_allowlist", eventsService.ClaimPendingAllowlist)
 	authHandler := auth.NewHandler(authService, cookieManager, cfg)
 	authMiddleware := auth.AuthMiddleware(cfg, cookieManager)
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -19,21 +20,36 @@ var (
 	ErrInvalidWorkspace    = errors.New("current_workspace must be at most 255 characters")
 )
 
+type authHook struct {
+	name string
+	fn   func(ctx context.Context, userID, email string) error
+}
+
 // Service uses Kael strictly as the identity provider and issues/rotates Cadence-owned JWT & refresh tokens.
 type Service struct {
-	repo                *Repository
-	kael                *KaelClient
-	cfg                 *config.Config
-	auditor             pkgAudit.Recorder
-	onUserAuthenticated func(ctx context.Context, userID, email string) error
+	repo        *Repository
+	kael        *KaelClient
+	cfg         *config.Config
+	auditor     pkgAudit.Recorder
+	logger      *slog.Logger
+	onAuthHooks []authHook
 }
 
 func NewService(repo *Repository, kael *KaelClient, cfg *config.Config) *Service {
 	return &Service{
-		repo: repo,
-		kael: kael,
-		cfg:  cfg,
+		repo:   repo,
+		kael:   kael,
+		cfg:    cfg,
+		logger: slog.Default(),
 	}
+}
+
+// WithLogger attaches a structured logger to the auth service.
+func (s *Service) WithLogger(logger *slog.Logger) *Service {
+	if logger != nil {
+		s.logger = logger
+	}
+	return s
 }
 
 // WithAuditor attaches a strongly-typed audit recorder to the auth service.
@@ -43,9 +59,29 @@ func (s *Service) WithAuditor(auditor pkgAudit.Recorder) *Service {
 }
 
 // WithOnUserAuthenticated registers a post-login hook (e.g. claiming pending email invites).
+// Multiple calls append independent hooks that run without short-circuiting each other.
 func (s *Service) WithOnUserAuthenticated(fn func(ctx context.Context, userID, email string) error) *Service {
-	s.onUserAuthenticated = fn
+	return s.AddOnUserAuthenticated("on_user_authenticated", fn)
+}
+
+// AddOnUserAuthenticated registers a named post-login hook; failures are logged and do not block other hooks.
+func (s *Service) AddOnUserAuthenticated(name string, fn func(ctx context.Context, userID, email string) error) *Service {
+	if fn != nil {
+		s.onAuthHooks = append(s.onAuthHooks, authHook{name: name, fn: fn})
+	}
 	return s
+}
+
+func (s *Service) recordAudit(ctx context.Context, ev pkgAudit.Event) {
+	if s.auditor == nil {
+		return
+	}
+	if err := s.auditor.Record(ctx, ev); err != nil {
+		s.logger.Warn("failed to record auth audit event",
+			slog.String("action", string(ev.Action)),
+			slog.Any("error", err),
+		)
+	}
 }
 
 // GetAuthURL builds the Kael authorization URL with PKCE S256, state, and nonce.
@@ -84,8 +120,14 @@ func (s *Service) HandleCallback(ctx context.Context, code, codeVerifier, expect
 		return nil, nil, err
 	}
 
-	if s.onUserAuthenticated != nil {
-		_ = s.onUserAuthenticated(ctx, user.ID, user.Email)
+	for _, hook := range s.onAuthHooks {
+		if err := hook.fn(ctx, user.ID, user.Email); err != nil {
+			s.logger.Warn("post-login hook failed",
+				slog.String("hook", hook.name),
+				slog.String("user_id", user.ID),
+				slog.Any("error", err),
+			)
+		}
 	}
 
 	accessToken, err := s.generateAccessToken(user, deviceID)
@@ -113,7 +155,7 @@ func (s *Service) HandleCallback(ctx context.Context, code, codeVerifier, expect
 		)
 		if err == nil {
 			ev.Actor = pkgAudit.Actor{ID: &user.ID, Email: user.Email}
-			_ = s.auditor.Record(ctx, ev)
+			s.recordAudit(ctx, ev)
 		}
 	}
 
@@ -153,7 +195,7 @@ func (s *Service) Refresh(ctx context.Context, rawRefreshToken, deviceID string)
 					"Refresh token reuse or device mismatch revoked session family",
 					pkgAudit.SessionRevokedMetadata{Reason: err.Error()},
 				); evErr == nil {
-					_ = s.auditor.Record(ctx, ev)
+					s.recordAudit(ctx, ev)
 				}
 			}
 			return nil, ErrInvalidRefreshToken
@@ -183,14 +225,12 @@ func (s *Service) Logout(ctx context.Context, rawRefreshToken string) error {
 	if err := s.repo.RevokeRefreshTokenByHash(ctx, utils.HashToken(rawRefreshToken)); err != nil {
 		return err
 	}
-	if s.auditor != nil {
-		_ = s.auditor.Record(ctx, pkgAudit.NewSimpleEvent(
-			pkgAudit.ActionAuthLogout,
-			pkgAudit.TargetSession,
-			"",
-			"User logged out",
-		))
-	}
+	s.recordAudit(ctx, pkgAudit.NewSimpleEvent(
+		pkgAudit.ActionAuthLogout,
+		pkgAudit.TargetSession,
+		"",
+		"User logged out",
+	))
 	return nil
 }
 
@@ -213,7 +253,7 @@ func (s *Service) RevokeSession(ctx context.Context, userID, sessionID string) (
 			"Revoked user session",
 			pkgAudit.SessionRevokedMetadata{SessionID: sessionID},
 		); evErr == nil {
-			_ = s.auditor.Record(ctx, ev)
+			s.recordAudit(ctx, ev)
 		}
 	}
 	return devID, nil
@@ -233,7 +273,7 @@ func (s *Service) RevokeOtherSessions(ctx context.Context, userID, keepDeviceID 
 			"Revoked other user sessions",
 			pkgAudit.SessionRevokedMetadata{RevokedCount: n, IncludeCurrent: false},
 		); evErr == nil {
-			_ = s.auditor.Record(ctx, ev)
+			s.recordAudit(ctx, ev)
 		}
 	}
 	return n, nil
@@ -253,7 +293,7 @@ func (s *Service) RevokeAllSessions(ctx context.Context, userID string) (int64, 
 			"Revoked all user sessions",
 			pkgAudit.SessionRevokedMetadata{RevokedCount: n, IncludeCurrent: true},
 		); evErr == nil {
-			_ = s.auditor.Record(ctx, ev)
+			s.recordAudit(ctx, ev)
 		}
 	}
 	return n, nil
@@ -301,7 +341,7 @@ func (s *Service) UpdatePreferences(ctx context.Context, userID string, req Upda
 			"Updated user preferences",
 			pkgAudit.PreferencesUpdatedMetadata{Theme: theme, CurrentWorkspace: workspace},
 		); evErr == nil {
-			_ = s.auditor.Record(ctx, ev)
+			s.recordAudit(ctx, ev)
 		}
 	}
 	return prefs, nil

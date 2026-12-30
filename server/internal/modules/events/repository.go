@@ -11,6 +11,7 @@ import (
 	"devclubxnst.com/cadence/internal/modules/fests"
 	"devclubxnst.com/cadence/internal/outbox"
 	pkgAudit "devclubxnst.com/cadence/pkg/audit"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -627,12 +628,25 @@ func (r *Repository) DeleteEvent(ctx context.Context, fest *fests.Fest, ev *Even
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	tag, err := tx.Exec(ctx, `DELETE FROM events WHERE id = $1 AND fest_id = $2`, ev.ID, fest.ID)
+	var bannerKey *string
+	err = tx.QueryRow(ctx, `DELETE FROM events WHERE id = $1 AND fest_id = $2 RETURNING banner_key`, ev.ID, fest.ID).Scan(&bannerKey)
 	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrEventNotFound
+		}
 		return fmt.Errorf("delete event: %w", err)
 	}
-	if tag.RowsAffected() == 0 {
-		return ErrEventNotFound
+
+	if r.outboxWriter != nil && bannerKey != nil && *bannerKey != "" {
+		jobID := uuid.NewString()
+		if err := r.outboxWriter.EnqueueTx(ctx, tx, jobID, media.QueueName, "media.delete_objects", media.FestLogoJob{
+			JobID:      jobID,
+			Kind:       media.KindDeleteObjects,
+			FestID:     fest.ID,
+			DeleteKeys: []string{*bannerKey},
+		}); err != nil {
+			return fmt.Errorf("enqueue event banner cleanup: %w", err)
+		}
 	}
 
 	if r.auditor != nil {
@@ -667,7 +681,7 @@ func (r *Repository) EnqueueBannerJob(ctx context.Context, fest *fests.Fest, ev 
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := tx.Exec(ctx, `UPDATE events SET banner_status = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $1`, ev.ID, BannerStatusProcessing); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE events SET banner_status = $2, banner_job_id = $3, updated_at = CURRENT_TIMESTAMP WHERE id = $1`, ev.ID, BannerStatusProcessing, job.JobID); err != nil {
 		return fmt.Errorf("mark event banner processing: %w", err)
 	}
 	if err := r.outboxWriter.EnqueueTx(ctx, tx, job.JobID, media.QueueName, "media.event_banner", job); err != nil {
@@ -704,24 +718,24 @@ func (r *Repository) BannerUpdater() media.ImageUpdater {
 	return eventBannerUpdater{repo: r}
 }
 
-func (u eventBannerUpdater) MarkImageReady(ctx context.Context, eventID, bannerURL, bannerKey string) error {
-	_, err := u.repo.db.Exec(ctx, `
+func (u eventBannerUpdater) MarkImageReady(ctx context.Context, eventID, jobID, bannerURL, bannerKey string) (bool, error) {
+	tag, err := u.repo.db.Exec(ctx, `
 		UPDATE events
 		SET banner_url = $2, banner_key = $3, banner_status = $4, updated_at = CURRENT_TIMESTAMP
-		WHERE id = $1
-	`, eventID, bannerURL, bannerKey, BannerStatusReady)
+		WHERE id = $1 AND (banner_job_id = $5 OR banner_job_id IS NULL)
+	`, eventID, bannerURL, bannerKey, BannerStatusReady, jobID)
 	if err != nil {
-		return fmt.Errorf("mark event banner ready: %w", err)
+		return false, fmt.Errorf("mark event banner ready: %w", err)
 	}
-	return nil
+	return tag.RowsAffected() > 0, nil
 }
 
-func (u eventBannerUpdater) MarkImageFailed(ctx context.Context, eventID string) error {
+func (u eventBannerUpdater) MarkImageFailed(ctx context.Context, eventID, jobID string) error {
 	_, err := u.repo.db.Exec(ctx, `
 		UPDATE events
 		SET banner_status = $2, updated_at = CURRENT_TIMESTAMP
-		WHERE id = $1
-	`, eventID, BannerStatusFailed)
+		WHERE id = $1 AND (banner_job_id = $3 OR banner_job_id IS NULL)
+	`, eventID, BannerStatusFailed, jobID)
 	if err != nil {
 		return fmt.Errorf("mark event banner failed: %w", err)
 	}

@@ -434,7 +434,8 @@ func getPreferencesTx(ctx context.Context, tx pgx.Tx, festID string, fallbackUpd
 	return &p, nil
 }
 
-// DeleteFest deletes a fest and records a strongly-typed audit event in one transaction.
+// DeleteFest deletes a fest, enqueues R2 cleanup for all fest/sponsor/event media keys,
+// and records a strongly-typed audit event in one transaction.
 func (r *Repository) DeleteFest(ctx context.Context, fest *Fest) error {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
@@ -442,12 +443,41 @@ func (r *Repository) DeleteFest(ctx context.Context, fest *Fest) error {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// Collect all R2 media keys belonging to this fest before cascading delete.
+	var deleteKeys []string
+	if fest.LogoKey != nil && *fest.LogoKey != "" {
+		deleteKeys = append(deleteKeys, *fest.LogoKey)
+	}
+	if rows, err := tx.Query(ctx, `
+		SELECT logo_key FROM fest_sponsors WHERE fest_id = $1 AND logo_key IS NOT NULL
+		UNION ALL
+		SELECT banner_key FROM events WHERE fest_id = $1 AND banner_key IS NOT NULL
+	`, fest.ID); err == nil {
+		for rows.Next() {
+			var k string
+			if err := rows.Scan(&k); err == nil && k != "" {
+				deleteKeys = append(deleteKeys, k)
+			}
+		}
+		rows.Close()
+	}
+
 	tag, err := tx.Exec(ctx, `DELETE FROM fests WHERE id = $1`, fest.ID)
 	if err != nil {
 		return fmt.Errorf("delete fest: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrFestNotFound
+	}
+
+	if r.outboxWriter != nil && len(deleteKeys) > 0 {
+		jobID := fest.ID // deterministic per deleted fest
+		_ = r.outboxWriter.EnqueueTx(ctx, tx, jobID, media.QueueName, "media.delete_objects", media.FestLogoJob{
+			JobID:      jobID,
+			Kind:       media.KindDeleteObjects,
+			FestID:     fest.ID,
+			DeleteKeys: dedupeStrings(deleteKeys),
+		})
 	}
 
 	if r.auditor != nil {
@@ -484,7 +514,7 @@ func (r *Repository) EnqueueLogoJob(ctx context.Context, fest *Fest, job media.F
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := tx.Exec(ctx, `UPDATE fests SET logo_status = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $1`, fest.ID, LogoStatusProcessing); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE fests SET logo_status = $2, logo_job_id = $3, updated_at = CURRENT_TIMESTAMP WHERE id = $1`, fest.ID, LogoStatusProcessing, job.JobID); err != nil {
 		return fmt.Errorf("mark fest logo processing: %w", err)
 	}
 	if err := r.outboxWriter.EnqueueTx(ctx, tx, job.JobID, media.QueueName, "media.fest_logo", job); err != nil {
@@ -512,28 +542,28 @@ func (r *Repository) EnqueueLogoJob(ctx context.Context, fest *Fest, job media.F
 	return nil
 }
 
-// MarkLogoReady implements media.FestLogoUpdater.
-func (r *Repository) MarkLogoReady(ctx context.Context, festID, logoURL, logoKey string) error {
+// MarkLogoReady implements media.FestLogoUpdater with a job_id guard against out-of-order overwrites.
+func (r *Repository) MarkLogoReady(ctx context.Context, festID, jobID, logoURL, logoKey string) (bool, error) {
 	const q = `
 		UPDATE fests
 		SET logo_url = $2, logo_key = $3, logo_status = $4, updated_at = CURRENT_TIMESTAMP
-		WHERE id = $1
+		WHERE id = $1 AND (logo_job_id = $5 OR logo_job_id IS NULL)
 	`
-	_, err := r.db.Exec(ctx, q, festID, logoURL, logoKey, LogoStatusReady)
+	tag, err := r.db.Exec(ctx, q, festID, logoURL, logoKey, LogoStatusReady, jobID)
 	if err != nil {
-		return fmt.Errorf("mark fest logo ready: %w", err)
+		return false, fmt.Errorf("mark fest logo ready: %w", err)
 	}
-	return nil
+	return tag.RowsAffected() > 0, nil
 }
 
-// MarkLogoFailed implements media.FestLogoUpdater.
-func (r *Repository) MarkLogoFailed(ctx context.Context, festID string) error {
+// MarkLogoFailed implements media.FestLogoUpdater with a job_id guard.
+func (r *Repository) MarkLogoFailed(ctx context.Context, festID, jobID string) error {
 	const q = `
 		UPDATE fests
 		SET logo_status = $2, updated_at = CURRENT_TIMESTAMP
-		WHERE id = $1
+		WHERE id = $1 AND (logo_job_id = $3 OR logo_job_id IS NULL)
 	`
-	_, err := r.db.Exec(ctx, q, festID, LogoStatusFailed)
+	_, err := r.db.Exec(ctx, q, festID, LogoStatusFailed, jobID)
 	if err != nil {
 		return fmt.Errorf("mark fest logo failed: %w", err)
 	}

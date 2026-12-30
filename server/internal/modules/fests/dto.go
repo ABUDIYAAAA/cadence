@@ -18,7 +18,41 @@ type UpdateFestRequest struct {
 
 type AddMemberRequest struct {
 	Email    string   `json:"email"`
+	Name     *string  `json:"name,omitempty"`
+	RoleIDs  []string `json:"role_ids,omitempty"`
 	GroupIDs []string `json:"group_ids,omitempty"`
+}
+
+type UpdateMemberRolesRequest struct {
+	RoleIDs  []string `json:"role_ids,omitempty"`
+	GroupIDs []string `json:"group_ids,omitempty"`
+}
+
+type BulkAddMemberItem struct {
+	Email    string   `json:"email"`
+	Name     string   `json:"name,omitempty"`
+	RoleIDs  []string `json:"role_ids,omitempty"`
+	GroupIDs []string `json:"group_ids,omitempty"`
+}
+
+type BulkAddMembersRequest struct {
+	Members []BulkAddMemberItem `json:"members"`
+}
+
+type BulkAddMemberError struct {
+	Index  int    `json:"index"`
+	Email  string `json:"email"`
+	Reason string `json:"reason"`
+}
+
+type BulkAddMembersResponse struct {
+	Added   []MemberResponse     `json:"added"`
+	Skipped []string             `json:"skipped"`
+	Errors  []BulkAddMemberError `json:"errors"`
+}
+
+type TransferOwnershipRequest struct {
+	MemberID string `json:"member_id"`
 }
 
 type CheckSlugResponse struct {

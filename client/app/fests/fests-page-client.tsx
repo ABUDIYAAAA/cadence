@@ -170,6 +170,7 @@ export default function FestsPageClient() {
   const [createOpen, setCreateOpen] = useState(false);
   const [selectingSlug, setSelectingSlug] = useState<string | null>(null);
   const [deletingFest, setDeletingFest] = useState<MyFestResponse | null>(null);
+  const [deleteConfirmName, setDeleteConfirmName] = useState("");
 
   const filteredFests = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -203,7 +204,7 @@ export default function FestsPageClient() {
   };
 
   const handleConfirmDelete = async () => {
-    if (!deletingFest) return;
+    if (!deletingFest || deleteConfirmName.trim() !== deletingFest.name) return;
     try {
       await deleteFestMutation.mutateAsync(deletingFest.slug);
       if (currentWorkspace === deletingFest.slug) {
@@ -211,6 +212,7 @@ export default function FestsPageClient() {
       }
       toast.info(`Fest "${deletingFest.name}" deleted.`, "Fest deleted");
       setDeletingFest(null);
+      setDeleteConfirmName("");
     } catch (err) {
       toast.error(apiErrorMessage(err, "Failed to delete fest."), "Error");
     }
@@ -460,7 +462,10 @@ export default function FestsPageClient() {
                               aria-label={`Delete ${item.name}`}
                               title="Delete fest"
                               className="flex h-8 w-8 items-center justify-center rounded-[8px] text-[var(--ink-tertiary)] hover:text-[var(--color-coral)] hover:bg-[var(--color-coral-dim)] transition-colors cursor-pointer"
-                              onClick={() => setDeletingFest(item)}
+                              onClick={() => {
+                                setDeleteConfirmName("");
+                                setDeletingFest(item);
+                              }}
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                             </button>
@@ -486,7 +491,11 @@ export default function FestsPageClient() {
       {/* Delete Fest Confirmation Dialog */}
       <Dialog
         open={Boolean(deletingFest)}
-        onClose={() => setDeletingFest(null)}
+        onClose={() => {
+          if (deleteFestMutation.isPending) return;
+          setDeletingFest(null);
+          setDeleteConfirmName("");
+        }}
         title="Delete Fest?"
         description={
           deletingFest
@@ -498,7 +507,10 @@ export default function FestsPageClient() {
             <Button
               variant="outline"
               size="sm"
-              onClick={() => setDeletingFest(null)}
+              onClick={() => {
+                setDeletingFest(null);
+                setDeleteConfirmName("");
+              }}
               disabled={deleteFestMutation.isPending}
             >
               Cancel
@@ -507,6 +519,10 @@ export default function FestsPageClient() {
               variant="destructive"
               size="sm"
               onClick={handleConfirmDelete}
+              disabled={
+                !deletingFest ||
+                deleteConfirmName.trim() !== deletingFest.name
+              }
               isLoading={deleteFestMutation.isPending}
             >
               Delete Fest
@@ -514,9 +530,22 @@ export default function FestsPageClient() {
           </div>
         }
       >
-        <p className="text-xs text-[var(--ink-secondary)]">
-          This action is permanent and cannot be undone.
-        </p>
+        <div className="space-y-3">
+          <p className="text-xs text-[var(--ink-secondary)]">
+            This action is permanent and cannot be undone. Type{" "}
+            <span className="font-semibold text-[var(--ink-primary)] select-all">
+              {deletingFest?.name}
+            </span>{" "}
+            to confirm.
+          </p>
+          <Input
+            placeholder={deletingFest?.name ?? "Fest name"}
+            value={deleteConfirmName}
+            onChange={(e) => setDeleteConfirmName(e.target.value)}
+            disabled={deleteFestMutation.isPending}
+            autoComplete="off"
+          />
+        </div>
       </Dialog>
     </div>
   );

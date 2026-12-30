@@ -43,12 +43,15 @@ const (
 	ActionAuthSessionsRevoked Action = "auth.sessions_revoked"
 
 	// Fest actions
-	ActionFestCreate       Action = "fest.create"
-	ActionFestUpdate       Action = "fest.update"
-	ActionFestDelete       Action = "fest.delete"
-	ActionFestLogoQueued   Action = "fest.logo_queued"
-	ActionFestMemberAdded  Action = "fest.member_added"
-	ActionFestMemberRemove Action = "fest.member_removed"
+	ActionFestCreate         Action = "fest.create"
+	ActionFestUpdate         Action = "fest.update"
+	ActionFestDelete         Action = "fest.delete"
+	ActionFestLogoQueued     Action = "fest.logo_queued"
+	ActionFestMemberAdded    Action = "fest.member_added"
+	ActionFestMemberUpdated  Action = "fest.member_updated"
+	ActionFestMemberRemove   Action = "fest.member_removed"
+	ActionFestMembersBulkAdd Action = "fest.members_bulk_added"
+	ActionFestOwnerTransfer  Action = "fest.ownership_transferred"
 
 	// System actions (no human actor)
 	ActionSystemBackupFailed    Action = "system.backup_failed"

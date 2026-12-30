@@ -263,11 +263,104 @@ func (h *Handler) HandleRemoveMember(w http.ResponseWriter, r *http.Request) {
 	utils.JSON(w, http.StatusOK, map[string]string{"message": "member removed"})
 }
 
+func (h *Handler) HandleUpdateMemberRoles(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.GetUserClaims(r.Context())
+	if !ok || claims == nil || claims.UserID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	memberID := chi.URLParam(r, "memberId")
+	if _, err := uuid.Parse(memberID); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid member id")
+		return
+	}
+
+	var req UpdateMemberRolesRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+
+	member, err := h.service.UpdateMemberRoles(r.Context(), chi.URLParam(r, "slug"), memberID, claims.UserID, req)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, toMemberResponse(*member))
+}
+
+func (h *Handler) HandleBulkAddMembers(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.GetUserClaims(r.Context())
+	if !ok || claims == nil || claims.UserID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	var req BulkAddMembersRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+
+	res, err := h.service.BulkAddMembers(r.Context(), chi.URLParam(r, "slug"), claims.UserID, req)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+
+	added := make([]MemberResponse, 0, len(res.Added))
+	for _, m := range res.Added {
+		added = append(added, toMemberResponse(m))
+	}
+	skipped := res.Skipped
+	if skipped == nil {
+		skipped = []string{}
+	}
+	errs := res.Errors
+	if errs == nil {
+		errs = []BulkAddMemberError{}
+	}
+	utils.JSON(w, http.StatusOK, BulkAddMembersResponse{
+		Added:   added,
+		Skipped: skipped,
+		Errors:  errs,
+	})
+}
+
+func (h *Handler) HandleTransferOwnership(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.GetUserClaims(r.Context())
+	if !ok || claims == nil || claims.UserID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	var req TransferOwnershipRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	if _, err := uuid.Parse(req.MemberID); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid member_id")
+		return
+	}
+
+	fest, err := h.service.TransferOwnership(r.Context(), chi.URLParam(r, "slug"), claims.UserID, req.MemberID)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, toFestResponse(*fest))
+}
+
 func writeServiceError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, ErrFestNotFound), errors.Is(err, ErrMemberNotFound):
 		utils.ErrorJSON(w, http.StatusNotFound, err.Error())
-	case errors.Is(err, ErrForbidden):
+	case errors.Is(err, ErrForbidden),
+		errors.Is(err, ErrCannotModifyOwner),
+		errors.Is(err, ErrOwnerGroupProtected),
+		errors.Is(err, ErrOnlyOwnerCanTransfer):
 		utils.ErrorJSON(w, http.StatusForbidden, err.Error())
 	case errors.Is(err, ErrSlugTaken), errors.Is(err, ErrMemberAlreadyExists), errors.Is(err, ErrMaxActiveFests), errors.Is(err, ErrCannotRemoveOwner):
 		utils.ErrorJSON(w, http.StatusConflict, err.Error())
@@ -281,7 +374,11 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		errors.Is(err, ErrInvalidDates),
 		errors.Is(err, ErrInvalidEmail),
 		errors.Is(err, ErrInvalidGroup),
-		errors.Is(err, ErrInvalidImageType):
+		errors.Is(err, ErrInvalidImageType),
+		errors.Is(err, ErrTransferTargetPending),
+		errors.Is(err, ErrTransferToSelf),
+		errors.Is(err, ErrBatchTooLarge),
+		errors.Is(err, ErrEmptyRoles):
 		utils.ErrorJSON(w, http.StatusBadRequest, err.Error())
 	default:
 		utils.ErrorJSON(w, http.StatusInternalServerError, "internal server error")

@@ -200,8 +200,8 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 			if g.Name == SystemGroupOwner && len(g.Permissions) < 6 {
 				t.Fatalf("expected owner group to have all 6 permissions, got %v", g.Permissions)
 			}
-			if g.Name == SystemGroupOrganiser && len(g.Permissions) != 0 {
-				t.Fatalf("expected organiser group to have 0 permissions for now, got %v", g.Permissions)
+			if g.Name == SystemGroupOrganiser && len(g.Permissions) != 2 {
+				t.Fatalf("expected organiser group to have 2 permissions (fest.read, fest.members.manage), got %v", g.Permissions)
 			}
 		}
 
@@ -469,8 +469,220 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 		authOwner(req)
 		rec := httptest.NewRecorder()
 		r.ServeHTTP(rec, req)
+		// Non-image upload rejected with 400.
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("expected 400 for non-image upload, got %d", rec.Code)
+		}
+	})
+
+	// 7. Full user management: organiser CRUD, owner guardrails, instant revocation, bulk add, and ownership transfer.
+	t.Run("organiser management, owner guardrails, instant revocation, bulk add, and ownership transfer", func(t *testing.T) {
+		// Create a dedicated fest for user-management tests.
+		cfReq := httptest.NewRequest(http.MethodPost, "/api/v3/fests", bytes.NewReader([]byte(`{"name":"UserMgmt Fest"}`)))
+		authOwner(cfReq)
+		cfRec := httptest.NewRecorder()
+		r.ServeHTTP(cfRec, cfReq)
+		if cfRec.Code != http.StatusCreated {
+			t.Fatalf("create fest status=%d body=%s", cfRec.Code, cfRec.Body.String())
+		}
+		var mf FestResponse
+		_ = json.Unmarshal(cfRec.Body.Bytes(), &mf)
+
+		// Fetch groups to get ownerGroupID and organiserGroupID.
+		gReq := httptest.NewRequest(http.MethodGet, "/api/v3/fests/"+mf.Slug+"/groups", nil)
+		authOwner(gReq)
+		gRec := httptest.NewRecorder()
+		r.ServeHTTP(gRec, gReq)
+		var gResp GroupsResponse
+		_ = json.Unmarshal(gRec.Body.Bytes(), &gResp)
+		var ownerGroupID, organiserGroupID string
+		for _, g := range gResp.Groups {
+			if g.Name == SystemGroupOwner {
+				ownerGroupID = g.ID
+			}
+			if g.Name == SystemGroupOrganiser {
+				organiserGroupID = g.ID
+			}
+		}
+
+		// Seed two bound users: organiser1 and helper1.
+		_, authOrg1 := seedUser("org1@example.com", "Organiser One")
+		_, authHelper1 := seedUser("helper1@example.com", "Helper One")
+
+		// Owner adds org1 (defaults to organiser group).
+		addOrgReq := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+mf.Slug+"/members", bytes.NewReader([]byte(`{"email":"org1@example.com"}`)))
+		authOwner(addOrgReq)
+		addOrgRec := httptest.NewRecorder()
+		r.ServeHTTP(addOrgRec, addOrgReq)
+		if addOrgRec.Code != http.StatusCreated {
+			t.Fatalf("add org1 status=%d body=%s", addOrgRec.Code, addOrgRec.Body.String())
+		}
+		var org1Member MemberResponse
+		_ = json.Unmarshal(addOrgRec.Body.Bytes(), &org1Member)
+
+		// Organiser adds helper1 (allowed via fest.members.manage).
+		addHReq := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+mf.Slug+"/members", bytes.NewReader([]byte(`{"email":"helper1@example.com"}`)))
+		authOrg1(addHReq)
+		addHRec := httptest.NewRecorder()
+		r.ServeHTTP(addHRec, addHReq)
+		if addHRec.Code != http.StatusCreated {
+			t.Fatalf("organiser add helper1 status=%d body=%s", addHRec.Code, addHRec.Body.String())
+		}
+		var helper1Member MemberResponse
+		_ = json.Unmarshal(addHRec.Body.Bytes(), &helper1Member)
+
+		// Organiser cannot assign the owner group to helper1 (403).
+		escReq := httptest.NewRequest(http.MethodPatch, "/api/v3/fests/"+mf.Slug+"/members/"+helper1Member.ID,
+			bytes.NewReader([]byte(`{"role_ids":["`+ownerGroupID+`"]}`)))
+		authOrg1(escReq)
+		escRec := httptest.NewRecorder()
+		r.ServeHTTP(escRec, escReq)
+		if escRec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 when assigning owner group, got %d body=%s", escRec.Code, escRec.Body.String())
+		}
+
+		// Organiser can update helper1's roles to organiserGroupID (200).
+		okRoleReq := httptest.NewRequest(http.MethodPatch, "/api/v3/fests/"+mf.Slug+"/members/"+helper1Member.ID,
+			bytes.NewReader([]byte(`{"role_ids":["`+organiserGroupID+`"]}`)))
+		authOrg1(okRoleReq)
+		okRoleRec := httptest.NewRecorder()
+		r.ServeHTTP(okRoleRec, okRoleReq)
+		if okRoleRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 updating helper1 roles, got %d body=%s", okRoleRec.Code, okRoleRec.Body.String())
+		}
+
+		// Find owner's member ID; organiser cannot remove or modify owner.
+		lmReq := httptest.NewRequest(http.MethodGet, "/api/v3/fests/"+mf.Slug+"/members", nil)
+		authOrg1(lmReq)
+		lmRec := httptest.NewRecorder()
+		r.ServeHTTP(lmRec, lmReq)
+		var lmResp MembersResponse
+		_ = json.Unmarshal(lmRec.Body.Bytes(), &lmResp)
+		var ownerMemberID string
+		for _, m := range lmResp.Members {
+			if m.Email == "owner@example.com" {
+				ownerMemberID = m.ID
+			}
+		}
+		delOwnReq := httptest.NewRequest(http.MethodDelete, "/api/v3/fests/"+mf.Slug+"/members/"+ownerMemberID, nil)
+		authOrg1(delOwnReq)
+		delOwnRec := httptest.NewRecorder()
+		r.ServeHTTP(delOwnRec, delOwnReq)
+		if delOwnRec.Code != http.StatusConflict {
+			t.Fatalf("expected 409 when organiser tries to remove owner, got %d", delOwnRec.Code)
+		}
+
+		// Instant revocation: helper1 can read fest before removal, immediately gets 403 after removal.
+		hGet1 := httptest.NewRequest(http.MethodGet, "/api/v3/fests/"+mf.Slug, nil)
+		authHelper1(hGet1)
+		hGet1Rec := httptest.NewRecorder()
+		r.ServeHTTP(hGet1Rec, hGet1)
+		if hGet1Rec.Code != http.StatusOK {
+			t.Fatalf("expected helper1 200 before removal, got %d", hGet1Rec.Code)
+		}
+
+		rmHReq := httptest.NewRequest(http.MethodDelete, "/api/v3/fests/"+mf.Slug+"/members/"+helper1Member.ID, nil)
+		authOrg1(rmHReq)
+		rmHRec := httptest.NewRecorder()
+		r.ServeHTTP(rmHRec, rmHReq)
+		if rmHRec.Code != http.StatusOK {
+			t.Fatalf("organiser remove helper1 status=%d body=%s", rmHRec.Code, rmHRec.Body.String())
+		}
+
+		hGet2 := httptest.NewRequest(http.MethodGet, "/api/v3/fests/"+mf.Slug, nil)
+		authHelper1(hGet2)
+		hGet2Rec := httptest.NewRecorder()
+		r.ServeHTTP(hGet2Rec, hGet2)
+		if hGet2Rec.Code != http.StatusForbidden {
+			t.Fatalf("expected instant revocation 403 for removed member, got %d", hGet2Rec.Code)
+		}
+
+		// Bulk add: 1 bound user, 1 lazy pending user with name, 1 duplicate, 1 invalid email.
+		seedUser("bulk-bound@example.com", "Bulk Bound")
+		bulkPayload := `{
+			"members": [
+				{"email":"bulk-bound@example.com","name":"Ignored For Bound","role_ids":["` + organiserGroupID + `"]},
+				{"email":"bulk-pending@example.com","name":"Pending Person","role_ids":["` + organiserGroupID + `"]},
+				{"email":"org1@example.com","name":"Duplicate"},
+				{"email":"not-an-email","name":"Invalid"}
+			]
+		}`
+		bulkReq := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+mf.Slug+"/members/bulk", bytes.NewReader([]byte(bulkPayload)))
+		authOrg1(bulkReq)
+		bulkRec := httptest.NewRecorder()
+		r.ServeHTTP(bulkRec, bulkReq)
+		if bulkRec.Code != http.StatusOK {
+			t.Fatalf("bulk add status=%d body=%s", bulkRec.Code, bulkRec.Body.String())
+		}
+		var bulkResp BulkAddMembersResponse
+		_ = json.Unmarshal(bulkRec.Body.Bytes(), &bulkResp)
+		if len(bulkResp.Added) != 2 || len(bulkResp.Skipped) != 1 || len(bulkResp.Errors) != 1 {
+			t.Fatalf("unexpected bulk result: added=%d skipped=%d errors=%d (%+v)", len(bulkResp.Added), len(bulkResp.Skipped), len(bulkResp.Errors), bulkResp)
+		}
+		var pendingMemberID string
+		for _, m := range bulkResp.Added {
+			if m.Email == "bulk-pending@example.com" {
+				pendingMemberID = m.ID
+				if !m.Pending || m.Name == nil || *m.Name != "Pending Person" {
+					t.Fatalf("expected pending invite with invited_name='Pending Person', got %+v", m)
+				}
+			}
+		}
+
+		// Ownership transfer: non-owner rejected (403), pending invite rejected (400).
+		tNonOwner := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+mf.Slug+"/transfer-ownership",
+			bytes.NewReader([]byte(`{"member_id":"`+org1Member.ID+`"}`)))
+		authOrg1(tNonOwner)
+		tNonOwnerRec := httptest.NewRecorder()
+		r.ServeHTTP(tNonOwnerRec, tNonOwner)
+		if tNonOwnerRec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for non-owner transfer, got %d", tNonOwnerRec.Code)
+		}
+
+		tPend := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+mf.Slug+"/transfer-ownership",
+			bytes.NewReader([]byte(`{"member_id":"`+pendingMemberID+`"}`)))
+		authOwner(tPend)
+		tPendRec := httptest.NewRecorder()
+		r.ServeHTTP(tPendRec, tPend)
+		if tPendRec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for transfer to pending invite, got %d body=%s", tPendRec.Code, tPendRec.Body.String())
+		}
+
+		// Valid ownership transfer to bound member org1.
+		tOK := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+mf.Slug+"/transfer-ownership",
+			bytes.NewReader([]byte(`{"member_id":"`+org1Member.ID+`"}`)))
+		authOwner(tOK)
+		tOKRec := httptest.NewRecorder()
+		r.ServeHTTP(tOKRec, tOK)
+		if tOKRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for ownership transfer, got %d body=%s", tOKRec.Code, tOKRec.Body.String())
+		}
+
+		// Previous owner is now demoted to organiser: gets 403 on DELETE fest, still 200 on GET members.
+		prevDel := httptest.NewRequest(http.MethodDelete, "/api/v3/fests/"+mf.Slug, nil)
+		authOwner(prevDel)
+		prevDelRec := httptest.NewRecorder()
+		r.ServeHTTP(prevDelRec, prevDel)
+		if prevDelRec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for demoted previous owner DELETE fest, got %d", prevDelRec.Code)
+		}
+
+		// New owner (org1) can PATCH the fest (200).
+		newOwnPatch := httptest.NewRequest(http.MethodPatch, "/api/v3/fests/"+mf.Slug, bytes.NewReader([]byte(`{"name":"Transferred Fest"}`)))
+		authOrg1(newOwnPatch)
+		newOwnPatchRec := httptest.NewRecorder()
+		r.ServeHTTP(newOwnPatchRec, newOwnPatch)
+		if newOwnPatchRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for new owner PATCH fest, got %d body=%s", newOwnPatchRec.Code, newOwnPatchRec.Body.String())
+		}
+
+		// Verify audit events landed in outbox_events.
+		var umAuditCount int
+		if err := env.pgPool.QueryRow(ctx, `
+			SELECT COUNT(*) FROM outbox_events
+			WHERE event_type IN ('fest.members_bulk_added', 'fest.ownership_transferred', 'fest.member_updated')
+		`).Scan(&umAuditCount); err != nil || umAuditCount < 3 {
+			t.Fatalf("expected >=3 user-management audit rows, got %d err=%v", umAuditCount, err)
 		}
 	})
 }

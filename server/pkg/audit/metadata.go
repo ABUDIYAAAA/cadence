@@ -76,6 +76,30 @@ type FestMemberMetadata struct {
 func (FestMemberMetadata) auditMetadata()       {}
 func (FestMemberMetadata) MetadataKind() string { return "fest_member" }
 
+// FestBulkMembersMetadata captures summary counts for a bulk member import.
+type FestBulkMembersMetadata struct {
+	FestID       string `json:"fest_id"`
+	Slug         string `json:"slug"`
+	AddedCount   int    `json:"added_count"`
+	SkippedCount int    `json:"skipped_count"`
+	ErrorCount   int    `json:"error_count"`
+}
+
+func (FestBulkMembersMetadata) auditMetadata()       {}
+func (FestBulkMembersMetadata) MetadataKind() string { return "fest_bulk_members" }
+
+// FestOwnershipTransferMetadata captures structured details for fest ownership transfers.
+type FestOwnershipTransferMetadata struct {
+	FestID     string `json:"fest_id"`
+	Slug       string `json:"slug"`
+	FromUserID string `json:"from_user_id"`
+	ToUserID   string `json:"to_user_id"`
+	ToEmail    string `json:"to_email"`
+}
+
+func (FestOwnershipTransferMetadata) auditMetadata()       {}
+func (FestOwnershipTransferMetadata) MetadataKind() string { return "fest_ownership_transfer" }
+
 // NewEvent constructs a strongly-typed Event with compile-time checked Metadata.
 func NewEvent[M Metadata](action Action, targetType TargetType, targetID string, description string, meta M) (Event, error) {
 	raw, err := json.Marshal(meta)
@@ -151,10 +175,22 @@ func DecodeMetadata(event Event) (Metadata, error) {
 			return nil, fmt.Errorf("decode FestMetadata: %w", err)
 		}
 		return m, nil
-	case ActionFestMemberAdded, ActionFestMemberRemove:
+	case ActionFestMemberAdded, ActionFestMemberUpdated, ActionFestMemberRemove:
 		var m FestMemberMetadata
 		if err := json.Unmarshal(event.Metadata, &m); err != nil {
 			return nil, fmt.Errorf("decode FestMemberMetadata: %w", err)
+		}
+		return m, nil
+	case ActionFestMembersBulkAdd:
+		var m FestBulkMembersMetadata
+		if err := json.Unmarshal(event.Metadata, &m); err != nil {
+			return nil, fmt.Errorf("decode FestBulkMembersMetadata: %w", err)
+		}
+		return m, nil
+	case ActionFestOwnerTransfer:
+		var m FestOwnershipTransferMetadata
+		if err := json.Unmarshal(event.Metadata, &m); err != nil {
+			return nil, fmt.Errorf("decode FestOwnershipTransferMetadata: %w", err)
 		}
 		return m, nil
 	default:

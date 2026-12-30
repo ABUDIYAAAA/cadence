@@ -14,6 +14,8 @@ import (
 	"github.com/google/uuid"
 )
 
+const MaxBulkAddMembers = 500
+
 var (
 	ErrForbidden          = errors.New("insufficient permissions for this fest")
 	ErrInvalidFestName    = errors.New("fest name must be between 2 and 200 characters")
@@ -22,6 +24,8 @@ var (
 	ErrMediaNotConfigured = errors.New("media storage is not configured")
 	ErrInvalidImageType   = errors.New("logo must be a JPEG, PNG, or WebP image")
 	ErrImageTooLarge      = errors.New("logo exceeds maximum size of 10 MB")
+	ErrBatchTooLarge      = errors.New("bulk add supports at most 500 members per request")
+	ErrEmptyRoles         = errors.New("at least one role_id is required")
 )
 
 type Service struct {
@@ -277,7 +281,92 @@ func (s *Service) AddMember(ctx context.Context, slug, userID string, req AddMem
 	if err != nil || parsed.Address == "" {
 		return nil, ErrInvalidEmail
 	}
-	return s.repo.AddMemberByEmail(ctx, fest, parsed.Address, req.GroupIDs)
+	var invitedName *string
+	if req.Name != nil {
+		if trimmed := strings.TrimSpace(*req.Name); trimmed != "" {
+			if len(trimmed) > 255 {
+				trimmed = trimmed[:255]
+			}
+			invitedName = &trimmed
+		}
+	}
+	roleIDs := req.RoleIDs
+	if len(roleIDs) == 0 {
+		roleIDs = req.GroupIDs
+	}
+	return s.repo.AddMemberByEmail(ctx, fest, parsed.Address, invitedName, roleIDs)
+}
+
+// UpdateMemberRoles replaces a non-owner member's assigned role/group IDs.
+func (s *Service) UpdateMemberRoles(ctx context.Context, slug, memberID, userID string, req UpdateMemberRolesRequest) (*Member, error) {
+	fest, _, err := s.authorize(ctx, slug, userID, PermFestMembersManage)
+	if err != nil {
+		return nil, err
+	}
+	roleIDs := req.RoleIDs
+	if len(roleIDs) == 0 {
+		roleIDs = req.GroupIDs
+	}
+	if len(roleIDs) == 0 {
+		return nil, ErrEmptyRoles
+	}
+	return s.repo.UpdateMemberGroups(ctx, fest, memberID, roleIDs)
+}
+
+// BulkAddMembers validates and bulk-adds members (emails, names, role_ids) with per-row results.
+func (s *Service) BulkAddMembers(ctx context.Context, slug, userID string, req BulkAddMembersRequest) (*BulkAddResult, error) {
+	fest, _, err := s.authorize(ctx, slug, userID, PermFestMembersManage)
+	if err != nil {
+		return nil, err
+	}
+	if len(req.Members) > MaxBulkAddMembers {
+		return nil, ErrBatchTooLarge
+	}
+
+	validRows := make([]BulkAddRow, 0, len(req.Members))
+	var preErrors []BulkAddMemberError
+	for i, item := range req.Members {
+		parsed, err := mail.ParseAddress(strings.TrimSpace(item.Email))
+		if err != nil || parsed.Address == "" {
+			preErrors = append(preErrors, BulkAddMemberError{
+				Index:  i,
+				Email:  item.Email,
+				Reason: ErrInvalidEmail.Error(),
+			})
+			continue
+		}
+		var invitedName *string
+		if trimmed := strings.TrimSpace(item.Name); trimmed != "" {
+			if len(trimmed) > 255 {
+				trimmed = trimmed[:255]
+			}
+			invitedName = &trimmed
+		}
+		roleIDs := item.RoleIDs
+		if len(roleIDs) == 0 {
+			roleIDs = item.GroupIDs
+		}
+		validRows = append(validRows, BulkAddRow{
+			Index:       i,
+			Email:       strings.ToLower(strings.TrimSpace(parsed.Address)),
+			InvitedName: invitedName,
+			GroupIDs:    roleIDs,
+		})
+	}
+
+	return s.repo.BulkAddMembers(ctx, fest, validRows, preErrors)
+}
+
+// TransferOwnership transfers fest ownership from the current owner to a bound fest member.
+func (s *Service) TransferOwnership(ctx context.Context, slug, currentOwnerID, targetMemberID string) (*Fest, error) {
+	fest, err := s.repo.GetFestBySlug(ctx, NormalizeSlug(slug))
+	if err != nil {
+		return nil, err
+	}
+	if fest.OwnerID != currentOwnerID {
+		return nil, ErrOnlyOwnerCanTransfer
+	}
+	return s.repo.TransferOwnership(ctx, fest.ID, currentOwnerID, targetMemberID)
 }
 
 // RemoveMember removes a non-owner member from a fest.

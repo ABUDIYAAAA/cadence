@@ -23,8 +23,9 @@ const (
 	DefaultGlobalLimit   int64 = 500
 	DefaultUnauthLimit   int64 = 1000
 	DefaultUserLimit     int64 = 500
-	DefaultDeviceLimit   int64 = 500
-	DefaultCampusIPLimit int64 = 30000
+	DefaultDeviceLimit     int64 = 500
+	DefaultCampusIPLimit   int64 = 30000
+	DefaultAuthRouteLimit  int64 = 20
 )
 
 // DeviceIDMiddleware ensures every incoming client possesses a cryptographically signed device_id cookie.
@@ -85,6 +86,7 @@ func RateLimitMiddleware(
 			ctx := r.Context()
 			var key string
 			limiterType := "device"
+			usedIPPrimary := false
 
 			globalLimit := DefaultGlobalLimit
 			if cfg != nil && cfg.GlobalRateLimit > 0 {
@@ -98,6 +100,28 @@ func RateLimitMiddleware(
 			campusLimit := DefaultCampusIPLimit
 			if cfg != nil && cfg.CampusIPRateLimit > 0 {
 				campusLimit = cfg.CampusIPRateLimit
+			}
+
+			// 0. Per-route guard on Kael-backed login/callback endpoints so one abusive device
+			// cannot burn the shared 600 req/min Kael /oidc/token quota behind a college NAT.
+			if r.URL.Path == "/api/v3/auth/login" || r.URL.Path == "/api/v3/auth/callback" {
+				var routeKey string
+				if IsDeviceIDVerified(ctx) {
+					routeKey = fmt.Sprintf("ratelimit:route:auth:%s", GetDeviceID(ctx))
+				} else if ip := extractRemoteIP(r.RemoteAddr); ip != "" {
+					routeKey = fmt.Sprintf("ratelimit:route:auth_ip:%s", ip)
+				}
+				if routeKey != "" {
+					routeLimit := DefaultAuthRouteLimit
+					if !IsDeviceIDVerified(ctx) {
+						routeLimit = campusLimit
+					}
+					routeRes, routeErr := limiter.Allow(ctx, routeKey, routeLimit, 1*time.Minute)
+					if routeErr == nil && !routeRes.Allowed {
+						writeRateLimitExceeded(w, routeLimit, routeRes, "too many authentication attempts; please retry shortly")
+						return
+					}
+				}
 			}
 
 			// 1. Verify access token before assigning a per-user bucket (signed access_token cookie or Bearer header)
@@ -145,11 +169,12 @@ func RateLimitMiddleware(
 					if clientIP == "" {
 						clientIP = "unknown"
 					}
-					key = fmt.Sprintf("ratelimit:unauth_ip:%s", clientIP)
+					key = fmt.Sprintf("ratelimit:ip:%s", clientIP)
 					// Everyone's first request (before their _did cookie exists) lands here, and a whole
-					// campus shares one IP, so this bucket is the campus ceiling rather than a per-device cap.
+					// campus shares one IP, so this bucket is the shared campus ceiling (and avoids a second Redis hit).
 					limit = campusLimit
 					limiterType = "device"
+					usedIPPrimary = true
 				}
 			}
 
@@ -166,9 +191,9 @@ func RateLimitMiddleware(
 				}
 			}
 
-			// 5. Unauthenticated Campus IP Ceiling safety net (prevents volumetric unauthenticated socket floods
-			// that drop _did cookies from overwhelming the server, without affecting authenticated users).
-			if limiterType == "device" {
+			// 5. Unauthenticated Campus IP Ceiling safety net (only when primary key wasn't already IP-based,
+			// avoiding a redundant second Redis hit per cookieless request).
+			if limiterType == "device" && !usedIPPrimary {
 				clientIP := extractRemoteIP(r.RemoteAddr)
 				if clientIP != "" {
 					ipKey := fmt.Sprintf("ratelimit:ip:%s", clientIP)

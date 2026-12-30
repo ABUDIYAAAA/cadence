@@ -112,26 +112,26 @@ func (h *Handler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 
 	if errParam := r.URL.Query().Get("error"); errParam != "" {
 		logger.FromContext(r.Context()).Warn("kael oidc returned error", slog.String("error", errParam))
-		h.respondOrRedirect(w, r, redirectPath, false, errParam, http.StatusBadRequest, "authentication failed: "+errParam, nil)
+		h.respondOrRedirect(w, r, redirectPath, false, errParam, "", http.StatusBadRequest, "authentication failed: "+errParam, nil)
 		return
 	}
 
 	stateParam := r.URL.Query().Get("state")
 	codeParam := r.URL.Query().Get("code")
 	if stateParam == "" || codeParam == "" {
-		h.respondOrRedirect(w, r, redirectPath, false, "missing_state_or_code", http.StatusBadRequest, "missing state or code parameter", nil)
+		h.respondOrRedirect(w, r, redirectPath, false, "missing_state_or_code", "", http.StatusBadRequest, "missing state or code parameter", nil)
 		return
 	}
 
 	if !hasCookiePayload || cookiePayload.State == "" ||
 		subtle.ConstantTimeCompare([]byte(cookiePayload.State), []byte(stateParam)) != 1 {
-		h.respondOrRedirect(w, r, redirectPath, false, "invalid_oauth_state", http.StatusBadRequest, "invalid or expired authentication state", nil)
+		h.respondOrRedirect(w, r, redirectPath, false, "invalid_oauth_state", "", http.StatusBadRequest, "invalid or expired authentication state", nil)
 		return
 	}
 
 	deviceID := ratelimit.GetDeviceID(r.Context())
 	if !ratelimit.IsDeviceIDVerified(r.Context()) || deviceID == "" || deviceID == "anonymous" {
-		h.respondOrRedirect(w, r, redirectPath, false, "invalid_device", http.StatusUnauthorized, "valid device cookie required", nil)
+		h.respondOrRedirect(w, r, redirectPath, false, "invalid_device", "", http.StatusUnauthorized, "valid device cookie required", nil)
 		return
 	}
 
@@ -149,6 +149,7 @@ func (h *Handler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		errCode := "auth_failed"
 		msg := "authentication failed"
 
+		retryAfter := ""
 		switch {
 		case errors.Is(err, ErrInvalidIDToken), errors.Is(err, ErrNonceMismatch), errors.Is(err, ErrKaelEmailUnverified):
 			status = http.StatusUnauthorized
@@ -157,15 +158,23 @@ func (h *Handler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, ErrKaelRateLimited):
 			status = http.StatusTooManyRequests
 			errCode = "rate_limited"
-			msg = "authentication rate limited; please retry"
+			msg = "authentication rate limited by identity provider; please retry"
+			retryAfter = extractRetryAfter(err, "5")
+			w.Header().Set("Retry-After", retryAfter)
 		case errors.Is(err, ErrKaelUnavailable):
 			status = http.StatusServiceUnavailable
 			errCode = "auth_unavailable"
-			msg = "authentication service temporarily unavailable"
+			msg = "identity provider temporarily unavailable; please retry"
+			retryAfter = extractRetryAfter(err, "5")
+			w.Header().Set("Retry-After", retryAfter)
 		}
 
-		logger.FromContext(r.Context()).Warn("kael callback failed", slog.Any("error", err))
-		h.respondOrRedirect(w, r, redirectPath, false, errCode, status, msg, nil)
+		logger.FromContext(r.Context()).Warn("kael callback failed",
+			slog.String("error_code", errCode),
+			slog.String("retry_after", retryAfter),
+			slog.Any("error", err),
+		)
+		h.respondOrRedirect(w, r, redirectPath, false, errCode, retryAfter, status, msg, nil)
 		return
 	}
 
@@ -175,7 +184,7 @@ func (h *Handler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		User:    toUserResponse(user),
 		Message: "authenticated",
 	}
-	h.respondOrRedirect(w, r, redirectPath, true, "", http.StatusOK, "", &resp)
+	h.respondOrRedirect(w, r, redirectPath, true, "", "", http.StatusOK, "", &resp)
 }
 
 // HandleRefresh rotates the device-bound Cadence refresh token cookie and issues fresh token cookies.
@@ -400,6 +409,7 @@ func (h *Handler) respondOrRedirect(
 	redirectPath string,
 	success bool,
 	errCode string,
+	retryAfter string,
 	status int,
 	errMsg string,
 	payload *AuthResponse,
@@ -407,6 +417,14 @@ func (h *Handler) respondOrRedirect(
 	if strings.Contains(r.Header.Get("Accept"), "application/json") || r.URL.Query().Get("format") == "json" {
 		if success && payload != nil {
 			utils.JSON(w, status, payload)
+			return
+		}
+		if retryAfter != "" {
+			utils.JSON(w, status, map[string]string{
+				"error":       errMsg,
+				"code":        errCode,
+				"retry_after": retryAfter,
+			})
 			return
 		}
 		utils.ErrorJSON(w, status, errMsg)
@@ -429,7 +447,18 @@ func (h *Handler) respondOrRedirect(
 		q.Set("redirect", redirectPath)
 	} else {
 		q.Set("error", errCode)
+		if retryAfter != "" {
+			q.Set("retry_after", retryAfter)
+		}
 	}
 	u.RawQuery = q.Encode()
 	http.Redirect(w, r, u.String(), http.StatusTemporaryRedirect)
+}
+
+func extractRetryAfter(err error, fallback string) string {
+	var ke *KaelError
+	if errors.As(err, &ke) && strings.TrimSpace(ke.RetryAfter) != "" {
+		return strings.TrimSpace(ke.RetryAfter)
+	}
+	return fallback
 }

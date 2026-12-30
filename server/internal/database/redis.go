@@ -8,10 +8,11 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// RedisPoolOptions configures Redis connection pool sizing.
+// RedisPoolOptions configures Redis connection pool sizing and startup behavior.
 type RedisPoolOptions struct {
-	PoolSize     int
-	MinIdleConns int
+	PoolSize        int
+	MinIdleConns    int
+	SkipInitialPing bool
 }
 
 // NewRedisClient initializes and returns a Redis client with default sizing (25 pool / 5 min idle).
@@ -41,12 +42,14 @@ func NewRedisClientWithOptions(ctx context.Context, connString string, poolOpts 
 
 	client := redis.NewClient(opts)
 
-	pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
+	if !poolOpts.SkipInitialPing {
+		pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
 
-	if err := client.Ping(pingCtx).Err(); err != nil {
-		_ = client.Close()
-		return nil, fmt.Errorf("failed to ping redis: %w", err)
+		if err := client.Ping(pingCtx).Err(); err != nil {
+			_ = client.Close()
+			return nil, fmt.Errorf("failed to ping redis: %w", err)
+		}
 	}
 
 	return client, nil

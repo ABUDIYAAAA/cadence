@@ -36,6 +36,7 @@ import (
 type Application struct {
 	Config        *config.Config
 	DB            *pgxpool.Pool
+	DBState       *DBState
 	Redis         *redis.Client
 	Mailer        *mailer.Mailer
 	MailQueue     *mailer.Queue
@@ -43,6 +44,18 @@ type Application struct {
 	Logger        *slog.Logger
 	Router        *chi.Mux
 	CookieManager *utils.CookieManager
+	degradedStart bool
+}
+
+// IsDegraded reports whether the application started in degraded mode or the database is currently unavailable.
+func (a *Application) IsDegraded() bool {
+	if a == nil {
+		return true
+	}
+	if a.DBState != nil && !a.DBState.IsReady() {
+		return true
+	}
+	return a.degradedStart
 }
 
 // NewApplication boots config, database, redis, rabbitmq mail queue, structured logger, and v3 module routes.
@@ -55,19 +68,40 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	appLogger := logger.NewLogger(cfg.IsProduction())
 
 	dbPool, err := database.NewPoolWithOptions(ctx, cfg.DatabaseURL, database.PoolOptions{
-		MaxConns: cfg.PGMaxConns,
-		MinConns: cfg.PGMinConns,
+		MaxConns:        cfg.PGMaxConns,
+		MinConns:        cfg.PGMinConns,
+		SkipInitialPing: true,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("connect db pool: %w", err)
 	}
 
+	dbState := NewDBState(true)
+	pgPingCtx, pgPingCancel := context.WithTimeout(ctx, 2*time.Second)
+	pgPingErr := dbPool.Ping(pgPingCtx)
+	pgPingCancel()
+	if pgPingErr != nil {
+		dbState = NewDBState(false)
+		appLogger.Warn("PostgreSQL unreachable at startup; running in degraded mode until database is available", slog.Any("error", pgPingErr))
+		dbState.StartRecoveryMonitor(ctx, dbPool, appLogger, 2*time.Second)
+	}
+
 	redisClient, err := database.NewRedisClientWithOptions(ctx, cfg.RedisURL, database.RedisPoolOptions{
-		PoolSize:     cfg.RedisPoolSize,
-		MinIdleConns: cfg.RedisMinIdleConns,
+		PoolSize:        cfg.RedisPoolSize,
+		MinIdleConns:    cfg.RedisMinIdleConns,
+		SkipInitialPing: true,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("connect redis client: %w", err)
+	}
+
+	degradedStart := pgPingErr != nil
+	redisPingCtx, redisPingCancel := context.WithTimeout(ctx, 2*time.Second)
+	redisPingErr := redisClient.Ping(redisPingCtx).Err()
+	redisPingCancel()
+	if redisPingErr != nil {
+		degradedStart = true
+		appLogger.Warn("Redis unreachable at startup; running in degraded mode until Redis is available", slog.Any("error", redisPingErr))
 	}
 
 	limiter := ratelimit.NewLimiter(redisClient)
@@ -253,17 +287,21 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	}
 
 	router.Route("/api/v3", func(r chi.Router) {
-		r.Get("/health", HealthHandler(cfg, dbPool, redisClient, mailQueue))
-		media.RegisterRoutes(r, mediaStore)
-		auth.RegisterRoutes(r, authHandler, authMiddleware)
-		fests.RegisterRoutes(r, festsHandler, authMiddleware)
-		events.RegisterRoutes(r, eventsHandler, authMiddleware)
-		tasks.RegisterRoutes(r, tasksHandler, authMiddleware)
+		r.Get("/health", healthHandlerWithState(cfg, dbPool, redisClient, mailQueue, dbState, appLogger))
+		r.Group(func(r chi.Router) {
+			r.Use(RequireDBMiddleware(dbState))
+			media.RegisterRoutes(r, mediaStore)
+			auth.RegisterRoutes(r, authHandler, authMiddleware)
+			fests.RegisterRoutes(r, festsHandler, authMiddleware)
+			events.RegisterRoutes(r, eventsHandler, authMiddleware)
+			tasks.RegisterRoutes(r, tasksHandler, authMiddleware)
+		})
 	})
 
 	return &Application{
 		Config:        cfg,
 		DB:            dbPool,
+		DBState:       dbState,
 		Redis:         redisClient,
 		Mailer:        mailClient,
 		MailQueue:     mailQueue,
@@ -271,6 +309,7 @@ func NewApplication(ctx context.Context) (*Application, error) {
 		Logger:        appLogger,
 		Router:        router,
 		CookieManager: cookieManager,
+		degradedStart: degradedStart,
 	}, nil
 }
 

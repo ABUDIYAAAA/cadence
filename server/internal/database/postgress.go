@@ -8,10 +8,11 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// PoolOptions configures PostgreSQL connection pool sizing.
+// PoolOptions configures PostgreSQL connection pool sizing and startup behavior.
 type PoolOptions struct {
-	MaxConns int32
-	MinConns int32
+	MaxConns        int32
+	MinConns        int32
+	SkipInitialPing bool
 }
 
 // NewPool initializes and returns a pgx connection pool with default sizing (25 max / 5 min).
@@ -45,12 +46,14 @@ func NewPoolWithOptions(ctx context.Context, connString string, opts PoolOptions
 		return nil, fmt.Errorf("failed to create pool: %w", err)
 	}
 
-	pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
+	if !opts.SkipInitialPing {
+		pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
 
-	if err := pool.Ping(pingCtx); err != nil {
-		pool.Close()
-		return nil, fmt.Errorf("failed to ping postgres: %w", err)
+		if err := pool.Ping(pingCtx); err != nil {
+			pool.Close()
+			return nil, fmt.Errorf("failed to ping postgres: %w", err)
+		}
 	}
 
 	return pool, nil

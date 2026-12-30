@@ -21,8 +21,12 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to initialize application: %v", err)
 	}
-	defer app.DB.Close()
-	defer app.Redis.Close()
+	if app.DB != nil {
+		defer app.DB.Close()
+	}
+	if app.Redis != nil {
+		defer app.Redis.Close()
+	}
 	if app.MailQueue != nil {
 		defer app.MailQueue.Close()
 	}
@@ -39,7 +43,11 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("Server listening on port %s (env: %s)", app.Config.Port, app.Config.Env)
+		status := "ok"
+		if app.IsDegraded() {
+			status = "degraded"
+		}
+		log.Printf("Server listening on port %s (env: %s, status: %s)", app.Config.Port, app.Config.Env, status)
 		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("Server listen failed: %v", err)
 		}

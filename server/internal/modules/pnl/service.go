@@ -217,3 +217,37 @@ func (s *Service) SyncFromTask(
 ) error {
 	return s.repo.UpsertTaskEntry(ctx, festID, taskID, entryType, title, budgetAmount, actualAmount, proofURL, note, actorID)
 }
+
+// CreateFromBudgetItem merges an approved task budget item directly into the central P&L sheet.
+func (s *Service) CreateFromBudgetItem(
+	ctx context.Context,
+	festID, taskID, entryType, title string,
+	amount float64,
+	reason string,
+	proofURL *string,
+	actorID string,
+) (string, error) {
+	amt := amount
+	var createdBy *string
+	if actorID != "" {
+		createdBy = &actorID
+	}
+	entry, err := s.repo.Create(ctx, Entry{
+		FestID:              festID,
+		TaskID:              &taskID,
+		EntryType:           entryType,
+		Title:               title,
+		Category:            "task_budget",
+		Description:         strings.TrimSpace(reason),
+		BudgetAmount:        &amt,
+		ActualAmount:        amount,
+		ProofURL:            proofURL,
+		IncurredAt:          time.Now().UTC(),
+		ReimbursementStatus: ReimbursementNotApplicable,
+		CreatedBy:           createdBy,
+	})
+	if err != nil {
+		return "", err
+	}
+	return entry.ID, nil
+}

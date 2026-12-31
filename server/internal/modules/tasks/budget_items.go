@@ -1,0 +1,604 @@
+package tasks
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"devclubxnst.com/cadence/internal/modules/auth"
+	"devclubxnst.com/cadence/internal/modules/fests"
+	"devclubxnst.com/cadence/pkg/utils"
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+)
+
+const (
+	BudgetStatusPendingApproval = "pending_approval"
+	BudgetStatusNeedsRevision   = "needs_revision"
+	BudgetStatusApproved        = "approved"
+	BudgetStatusRejected        = "rejected"
+)
+
+var (
+	ErrBudgetItemNotFound     = errors.New("budget item not found")
+	ErrInvalidBudgetEntryType = errors.New("entry_type must be expense or income")
+	ErrInvalidBudgetAmount    = errors.New("amount must be >= 0")
+	ErrInvalidBudgetTitle     = errors.New("budget item title must be between 2 and 200 characters")
+	ErrBudgetAlreadyApproved  = errors.New("approved budget items cannot be edited or deleted")
+	ErrBudgetNotReviewable    = errors.New("budget item is not awaiting approval or revision")
+)
+
+type BudgetItem struct {
+	ID            string     `json:"id"`
+	FestID        string     `json:"fest_id"`
+	TaskID        string     `json:"task_id"`
+	TaskTitle     string     `json:"task_title,omitempty"`
+	Title         string     `json:"title"`
+	EntryType     string     `json:"entry_type"`
+	Amount        float64    `json:"amount"`
+	Reason        string     `json:"reason"`
+	ProofURL      *string    `json:"proof_url,omitempty"`
+	Status        string     `json:"status"`
+	ReviewComment *string    `json:"review_comment,omitempty"`
+	CreatedBy     *string    `json:"created_by,omitempty"`
+	ReviewedBy    *string    `json:"reviewed_by,omitempty"`
+	ReviewedAt    *time.Time `json:"reviewed_at,omitempty"`
+	PnLEntryID    *string    `json:"pnl_entry_id,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
+}
+
+type CreateBudgetItemRequest struct {
+	Title     string  `json:"title"`
+	EntryType string  `json:"entry_type,omitempty"` // "expense" (default) | "income"
+	Amount    float64 `json:"amount"`
+	Reason    string  `json:"reason"`
+	ProofURL  *string `json:"proof_url,omitempty"`
+}
+
+type UpdateBudgetItemRequest struct {
+	Title     *string  `json:"title,omitempty"`
+	EntryType *string  `json:"entry_type,omitempty"`
+	Amount    *float64 `json:"amount,omitempty"`
+	Reason    *string  `json:"reason,omitempty"`
+	ProofURL  *string  `json:"proof_url,omitempty"`
+}
+
+type ReviewBudgetItemRequest struct {
+	Comment string `json:"comment"`
+}
+
+// --- Repository ---
+
+func (r *Repository) ListTaskBudgetItems(ctx context.Context, taskID string) ([]BudgetItem, error) {
+	rows, err := r.db.Query(ctx, `
+		SELECT b.id::text, b.fest_id::text, b.task_id::text, t.title, b.title, b.entry_type,
+		       b.amount::float8, b.reason, b.proof_url, b.status, b.review_comment,
+		       b.created_by::text, b.reviewed_by::text, b.reviewed_at, b.pnl_entry_id::text,
+		       b.created_at, b.updated_at
+		FROM task_budget_items b
+		JOIN fest_tasks t ON t.id = b.task_id
+		WHERE b.task_id = $1::uuid
+		ORDER BY b.created_at DESC
+	`, taskID)
+	if err != nil {
+		return nil, fmt.Errorf("list task budget items: %w", err)
+	}
+	defer rows.Close()
+	return scanBudgetItems(rows)
+}
+
+func (r *Repository) ListPendingBudgetItems(ctx context.Context, festID string) ([]BudgetItem, error) {
+	rows, err := r.db.Query(ctx, `
+		SELECT b.id::text, b.fest_id::text, b.task_id::text, t.title, b.title, b.entry_type,
+		       b.amount::float8, b.reason, b.proof_url, b.status, b.review_comment,
+		       b.created_by::text, b.reviewed_by::text, b.reviewed_at, b.pnl_entry_id::text,
+		       b.created_at, b.updated_at
+		FROM task_budget_items b
+		JOIN fest_tasks t ON t.id = b.task_id
+		WHERE b.fest_id = $1::uuid AND b.status = 'pending_approval'
+		ORDER BY b.created_at ASC
+	`, festID)
+	if err != nil {
+		return nil, fmt.Errorf("list pending budget items: %w", err)
+	}
+	defer rows.Close()
+	return scanBudgetItems(rows)
+}
+
+func (r *Repository) GetBudgetItemByID(ctx context.Context, taskID, itemID string) (*BudgetItem, error) {
+	var b BudgetItem
+	err := r.db.QueryRow(ctx, `
+		SELECT b.id::text, b.fest_id::text, b.task_id::text, t.title, b.title, b.entry_type,
+		       b.amount::float8, b.reason, b.proof_url, b.status, b.review_comment,
+		       b.created_by::text, b.reviewed_by::text, b.reviewed_at, b.pnl_entry_id::text,
+		       b.created_at, b.updated_at
+		FROM task_budget_items b
+		JOIN fest_tasks t ON t.id = b.task_id
+		WHERE b.task_id = $1::uuid AND b.id = $2::uuid
+	`, taskID, itemID).Scan(
+		&b.ID, &b.FestID, &b.TaskID, &b.TaskTitle, &b.Title, &b.EntryType,
+		&b.Amount, &b.Reason, &b.ProofURL, &b.Status, &b.ReviewComment,
+		&b.CreatedBy, &b.ReviewedBy, &b.ReviewedAt, &b.PnLEntryID,
+		&b.CreatedAt, &b.UpdatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrBudgetItemNotFound
+		}
+		return nil, fmt.Errorf("get budget item: %w", err)
+	}
+	return &b, nil
+}
+
+func (r *Repository) CreateBudgetItem(ctx context.Context, b BudgetItem) (*BudgetItem, error) {
+	var id string
+	err := r.db.QueryRow(ctx, `
+		INSERT INTO task_budget_items (
+			fest_id, task_id, title, entry_type, amount, reason, proof_url,
+			status, created_by, reviewed_by, reviewed_at, pnl_entry_id
+		)
+		VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+		RETURNING id::text
+	`, b.FestID, b.TaskID, b.Title, b.EntryType, b.Amount, b.Reason, b.ProofURL,
+		b.Status, b.CreatedBy, b.ReviewedBy, b.ReviewedAt, b.PnLEntryID,
+	).Scan(&id)
+	if err != nil {
+		return nil, fmt.Errorf("create budget item: %w", err)
+	}
+	return r.GetBudgetItemByID(ctx, b.TaskID, id)
+}
+
+func (r *Repository) UpdateBudgetItem(ctx context.Context, b BudgetItem) (*BudgetItem, error) {
+	tag, err := r.db.Exec(ctx, `
+		UPDATE task_budget_items
+		SET title = $3, entry_type = $4, amount = $5, reason = $6, proof_url = $7,
+		    status = $8, review_comment = $9, reviewed_by = $10, reviewed_at = $11,
+		    pnl_entry_id = $12, updated_at = CURRENT_TIMESTAMP
+		WHERE task_id = $1::uuid AND id = $2::uuid
+	`, b.TaskID, b.ID, b.Title, b.EntryType, b.Amount, b.Reason, b.ProofURL,
+		b.Status, b.ReviewComment, b.ReviewedBy, b.ReviewedAt, b.PnLEntryID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("update budget item: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return nil, ErrBudgetItemNotFound
+	}
+	return r.GetBudgetItemByID(ctx, b.TaskID, b.ID)
+}
+
+func (r *Repository) DeleteBudgetItem(ctx context.Context, taskID, itemID string) error {
+	tag, err := r.db.Exec(ctx, `DELETE FROM task_budget_items WHERE task_id = $1::uuid AND id = $2::uuid AND status <> 'approved'`, taskID, itemID)
+	if err != nil {
+		return fmt.Errorf("delete budget item: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrBudgetItemNotFound
+	}
+	return nil
+}
+
+func scanBudgetItems(rows pgx.Rows) ([]BudgetItem, error) {
+	out := make([]BudgetItem, 0)
+	for rows.Next() {
+		var b BudgetItem
+		if err := rows.Scan(
+			&b.ID, &b.FestID, &b.TaskID, &b.TaskTitle, &b.Title, &b.EntryType,
+			&b.Amount, &b.Reason, &b.ProofURL, &b.Status, &b.ReviewComment,
+			&b.CreatedBy, &b.ReviewedBy, &b.ReviewedAt, &b.PnLEntryID,
+			&b.CreatedAt, &b.UpdatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan budget item: %w", err)
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+// --- Service ---
+
+func validateBudgetEntryType(raw string) (string, error) {
+	et := strings.ToLower(strings.TrimSpace(raw))
+	if et == "" {
+		return BudgetTypeExpense, nil
+	}
+	if et != BudgetTypeExpense && et != BudgetTypeIncome {
+		return "", ErrInvalidBudgetEntryType
+	}
+	return et, nil
+}
+
+func (s *Service) ListTaskBudgetItems(ctx context.Context, festSlug, taskID, userID string) ([]BudgetItem, error) {
+	fest, access, err := s.festsSvc.GetFestWithAccess(ctx, festSlug, userID)
+	if err != nil {
+		return nil, err
+	}
+	if access == nil {
+		return nil, ErrForbidden
+	}
+	if _, err := s.repo.GetTaskByID(ctx, fest.ID, taskID); err != nil {
+		return nil, err
+	}
+	return s.repo.ListTaskBudgetItems(ctx, taskID)
+}
+
+func (s *Service) ListPendingBudgetItems(ctx context.Context, festSlug, userID string) ([]BudgetItem, error) {
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestPnLUpdate)
+	if err != nil {
+		return nil, err
+	}
+	return s.repo.ListPendingBudgetItems(ctx, fest.ID)
+}
+
+func (s *Service) CreateBudgetItem(ctx context.Context, festSlug, taskID, userID string, req CreateBudgetItemRequest) (*BudgetItem, error) {
+	fest, access, err := s.festsSvc.GetFestWithAccess(ctx, festSlug, userID)
+	if err != nil {
+		return nil, err
+	}
+	if access == nil {
+		return nil, ErrForbidden
+	}
+	if _, err := s.repo.GetTaskByID(ctx, fest.ID, taskID); err != nil {
+		return nil, err
+	}
+	title := strings.TrimSpace(req.Title)
+	if len(title) < 2 || len(title) > 200 {
+		return nil, ErrInvalidBudgetTitle
+	}
+	entryType, err := validateBudgetEntryType(req.EntryType)
+	if err != nil {
+		return nil, err
+	}
+	if req.Amount < 0 {
+		return nil, ErrInvalidBudgetAmount
+	}
+
+	b := BudgetItem{
+		FestID:    fest.ID,
+		TaskID:    taskID,
+		Title:     title,
+		EntryType: entryType,
+		Amount:    req.Amount,
+		Reason:    strings.TrimSpace(req.Reason),
+		ProofURL:  req.ProofURL,
+		Status:    BudgetStatusPendingApproval,
+		CreatedBy: &userID,
+	}
+
+	// Users holding fest.pnl.create (owner by default) approve & merge into P&L immediately.
+	if access.HasPermission(fests.PermFestPnLCreate) {
+		now := time.Now().UTC()
+		b.Status = BudgetStatusApproved
+		b.ReviewedBy = &userID
+		b.ReviewedAt = &now
+		if s.budgetPnLMerger != nil {
+			pnlID, mErr := s.budgetPnLMerger(ctx, fest.ID, taskID, entryType, title, req.Amount, b.Reason, b.ProofURL, userID)
+			if mErr != nil {
+				return nil, fmt.Errorf("merge budget item into P&L: %w", mErr)
+			}
+			b.PnLEntryID = &pnlID
+		}
+	}
+	return s.repo.CreateBudgetItem(ctx, b)
+}
+
+func (s *Service) UpdateBudgetItem(ctx context.Context, festSlug, taskID, itemID, userID string, req UpdateBudgetItemRequest) (*BudgetItem, error) {
+	fest, access, err := s.festsSvc.GetFestWithAccess(ctx, festSlug, userID)
+	if err != nil {
+		return nil, err
+	}
+	if access == nil {
+		return nil, ErrForbidden
+	}
+	existing, err := s.repo.GetBudgetItemByID(ctx, taskID, itemID)
+	if err != nil {
+		return nil, err
+	}
+	if existing.FestID != fest.ID {
+		return nil, ErrBudgetItemNotFound
+	}
+	if existing.Status == BudgetStatusApproved {
+		return nil, ErrBudgetAlreadyApproved
+	}
+
+	if req.Title != nil {
+		t := strings.TrimSpace(*req.Title)
+		if len(t) < 2 || len(t) > 200 {
+			return nil, ErrInvalidBudgetTitle
+		}
+		existing.Title = t
+	}
+	if req.EntryType != nil {
+		et, err := validateBudgetEntryType(*req.EntryType)
+		if err != nil {
+			return nil, err
+		}
+		existing.EntryType = et
+	}
+	if req.Amount != nil {
+		if *req.Amount < 0 {
+			return nil, ErrInvalidBudgetAmount
+		}
+		existing.Amount = *req.Amount
+	}
+	if req.Reason != nil {
+		existing.Reason = strings.TrimSpace(*req.Reason)
+	}
+	if req.ProofURL != nil {
+		existing.ProofURL = req.ProofURL
+	}
+
+	// Editing a needs_revision/rejected item automatically resubmits it for approval.
+	existing.Status = BudgetStatusPendingApproval
+	return s.repo.UpdateBudgetItem(ctx, *existing)
+}
+
+func (s *Service) DeleteBudgetItem(ctx context.Context, festSlug, taskID, itemID, userID string) error {
+	fest, access, err := s.festsSvc.GetFestWithAccess(ctx, festSlug, userID)
+	if err != nil {
+		return err
+	}
+	if access == nil {
+		return ErrForbidden
+	}
+	existing, err := s.repo.GetBudgetItemByID(ctx, taskID, itemID)
+	if err != nil {
+		return err
+	}
+	if existing.FestID != fest.ID {
+		return ErrBudgetItemNotFound
+	}
+	if existing.Status == BudgetStatusApproved {
+		return ErrBudgetAlreadyApproved
+	}
+	return s.repo.DeleteBudgetItem(ctx, taskID, itemID)
+}
+
+func (s *Service) ApproveBudgetItem(ctx context.Context, festSlug, taskID, itemID, reviewerID string) (*BudgetItem, error) {
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, reviewerID, fests.PermFestPnLUpdate)
+	if err != nil {
+		return nil, err
+	}
+	existing, err := s.repo.GetBudgetItemByID(ctx, taskID, itemID)
+	if err != nil {
+		return nil, err
+	}
+	if existing.FestID != fest.ID {
+		return nil, ErrBudgetItemNotFound
+	}
+	if existing.Status == BudgetStatusApproved {
+		return existing, nil
+	}
+
+	now := time.Now().UTC()
+	existing.Status = BudgetStatusApproved
+	existing.ReviewedBy = &reviewerID
+	existing.ReviewedAt = &now
+	existing.ReviewComment = nil
+
+	// Automatically merge approved budget item into the central P&L sheet.
+	if existing.PnLEntryID == nil && s.budgetPnLMerger != nil {
+		pnlID, mErr := s.budgetPnLMerger(ctx, fest.ID, taskID, existing.EntryType, existing.Title, existing.Amount, existing.Reason, existing.ProofURL, reviewerID)
+		if mErr != nil {
+			return nil, fmt.Errorf("merge budget item into P&L: %w", mErr)
+		}
+		existing.PnLEntryID = &pnlID
+	}
+	return s.repo.UpdateBudgetItem(ctx, *existing)
+}
+
+func (s *Service) ReviewBudgetItem(ctx context.Context, festSlug, taskID, itemID, reviewerID, status, comment string) (*BudgetItem, error) {
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, reviewerID, fests.PermFestPnLUpdate)
+	if err != nil {
+		return nil, err
+	}
+	existing, err := s.repo.GetBudgetItemByID(ctx, taskID, itemID)
+	if err != nil {
+		return nil, err
+	}
+	if existing.FestID != fest.ID {
+		return nil, ErrBudgetItemNotFound
+	}
+	if existing.Status == BudgetStatusApproved {
+		return nil, ErrBudgetAlreadyApproved
+	}
+	now := time.Now().UTC()
+	existing.Status = status
+	existing.ReviewedBy = &reviewerID
+	existing.ReviewedAt = &now
+	trimmed := strings.TrimSpace(comment)
+	if trimmed != "" {
+		existing.ReviewComment = &trimmed
+	}
+	return s.repo.UpdateBudgetItem(ctx, *existing)
+}
+
+// --- Handlers ---
+
+func (h *Handler) HandleListPendingBudgetItems(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.GetUserID(r.Context())
+	if !ok || userID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	items, err := h.service.ListPendingBudgetItems(r.Context(), chi.URLParam(r, "slug"), userID)
+	if err != nil {
+		writeBudgetErr(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, map[string]any{"budget_items": items})
+}
+
+func (h *Handler) HandleListTaskBudgetItems(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.GetUserID(r.Context())
+	if !ok || userID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	taskID := chi.URLParam(r, "taskId")
+	if _, err := uuid.Parse(taskID); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid task id")
+		return
+	}
+	items, err := h.service.ListTaskBudgetItems(r.Context(), chi.URLParam(r, "slug"), taskID, userID)
+	if err != nil {
+		writeBudgetErr(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, map[string]any{"budget_items": items})
+}
+
+func (h *Handler) HandleCreateBudgetItem(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.GetUserID(r.Context())
+	if !ok || userID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	taskID := chi.URLParam(r, "taskId")
+	if _, err := uuid.Parse(taskID); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid task id")
+		return
+	}
+	var req CreateBudgetItemRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	created, err := h.service.CreateBudgetItem(r.Context(), chi.URLParam(r, "slug"), taskID, userID, req)
+	if err != nil {
+		writeBudgetErr(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusCreated, created)
+}
+
+func (h *Handler) HandleUpdateBudgetItem(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.GetUserID(r.Context())
+	if !ok || userID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	taskID := chi.URLParam(r, "taskId")
+	itemID := chi.URLParam(r, "itemId")
+	if _, err := uuid.Parse(taskID); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid task id")
+		return
+	}
+	if _, err := uuid.Parse(itemID); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid budget item id")
+		return
+	}
+	var req UpdateBudgetItemRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	updated, err := h.service.UpdateBudgetItem(r.Context(), chi.URLParam(r, "slug"), taskID, itemID, userID, req)
+	if err != nil {
+		writeBudgetErr(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, updated)
+}
+
+func (h *Handler) HandleDeleteBudgetItem(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.GetUserID(r.Context())
+	if !ok || userID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	taskID := chi.URLParam(r, "taskId")
+	itemID := chi.URLParam(r, "itemId")
+	if _, err := uuid.Parse(taskID); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid task id")
+		return
+	}
+	if _, err := uuid.Parse(itemID); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid budget item id")
+		return
+	}
+	if err := h.service.DeleteBudgetItem(r.Context(), chi.URLParam(r, "slug"), taskID, itemID, userID); err != nil {
+		writeBudgetErr(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func (h *Handler) HandleApproveBudgetItem(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.GetUserID(r.Context())
+	if !ok || userID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	taskID := chi.URLParam(r, "taskId")
+	itemID := chi.URLParam(r, "itemId")
+	if _, err := uuid.Parse(taskID); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid task id")
+		return
+	}
+	if _, err := uuid.Parse(itemID); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid budget item id")
+		return
+	}
+	updated, err := h.service.ApproveBudgetItem(r.Context(), chi.URLParam(r, "slug"), taskID, itemID, userID)
+	if err != nil {
+		writeBudgetErr(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, updated)
+}
+
+func (h *Handler) HandleReviewBudgetItem(w http.ResponseWriter, r *http.Request) {
+	h.handleBudgetFeedback(w, r, BudgetStatusNeedsRevision)
+}
+
+func (h *Handler) HandleRejectBudgetItem(w http.ResponseWriter, r *http.Request) {
+	h.handleBudgetFeedback(w, r, BudgetStatusRejected)
+}
+
+func (h *Handler) handleBudgetFeedback(w http.ResponseWriter, r *http.Request, targetStatus string) {
+	userID, ok := auth.GetUserID(r.Context())
+	if !ok || userID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	taskID := chi.URLParam(r, "taskId")
+	itemID := chi.URLParam(r, "itemId")
+	if _, err := uuid.Parse(taskID); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid task id")
+		return
+	}
+	if _, err := uuid.Parse(itemID); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid budget item id")
+		return
+	}
+	var req ReviewBudgetItemRequest
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	updated, err := h.service.ReviewBudgetItem(r.Context(), chi.URLParam(r, "slug"), taskID, itemID, userID, targetStatus, req.Comment)
+	if err != nil {
+		writeBudgetErr(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, updated)
+}
+
+func writeBudgetErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, fests.ErrFestNotFound), errors.Is(err, ErrTaskNotFound), errors.Is(err, ErrBudgetItemNotFound):
+		utils.ErrorJSON(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, fests.ErrForbidden), errors.Is(err, ErrForbidden):
+		utils.ErrorJSON(w, http.StatusForbidden, err.Error())
+	case errors.Is(err, ErrBudgetAlreadyApproved), errors.Is(err, ErrBudgetNotReviewable):
+		utils.ErrorJSON(w, http.StatusConflict, err.Error())
+	case errors.Is(err, ErrInvalidBudgetEntryType), errors.Is(err, ErrInvalidBudgetAmount), errors.Is(err, ErrInvalidBudgetTitle):
+		utils.ErrorJSON(w, http.StatusBadRequest, err.Error())
+	default:
+		utils.ErrorJSON(w, http.StatusInternalServerError, "internal server error")
+	}
+}

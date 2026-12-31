@@ -32,6 +32,9 @@ type CommentMentionNotifier func(ctx context.Context, fest *fests.Fest, taskID, 
 // TaskFinanceSyncFunc is invoked whenever a task's budget or actual amount changes to keep the central P&L sheet in sync.
 type TaskFinanceSyncFunc func(ctx context.Context, fest *fests.Fest, task *Task, actorID string, proofURL *string, note string)
 
+// BudgetPnLMergerFunc merges an approved task budget item into the central P&L sheet and returns the created pnl_entry_id.
+type BudgetPnLMergerFunc func(ctx context.Context, festID, taskID, entryType, title string, amount float64, reason string, proofURL *string, actorID string) (string, error)
+
 type Service struct {
 	repo                   *Repository
 	festsSvc               *fests.Service
@@ -39,6 +42,7 @@ type Service struct {
 	taskAssignedNotifier   TaskAssignedNotifier
 	commentMentionNotifier CommentMentionNotifier
 	taskFinanceSync        TaskFinanceSyncFunc
+	budgetPnLMerger        BudgetPnLMergerFunc
 }
 
 func NewService(repo *Repository, festsSvc *fests.Service) *Service {
@@ -58,6 +62,12 @@ func (s *Service) WithEventOrganiserChecker(fn EventOrganiserChecker) *Service {
 // WithTaskAssignedNotifier injects a callback invoked when users are assigned to a task.
 func (s *Service) WithTaskAssignedNotifier(fn TaskAssignedNotifier) *Service {
 	s.taskAssignedNotifier = fn
+	return s
+}
+
+// WithBudgetPnLMerger wires the callback that merges approved task budget items into pnl_entries.
+func (s *Service) WithBudgetPnLMerger(fn BudgetPnLMergerFunc) *Service {
+	s.budgetPnLMerger = fn
 	return s
 }
 

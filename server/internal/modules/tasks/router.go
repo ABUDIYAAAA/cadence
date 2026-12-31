@@ -6,8 +6,10 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
-// RegisterRoutes mounts fest-wide task, subtask, and comment endpoints under /fests/{slug}/tasks.
+// RegisterRoutes mounts fest-wide task, subtask, comment, and budget-item endpoints under /fests/{slug}.
 func RegisterRoutes(r chi.Router, h *Handler, authMiddleware func(http.Handler) http.Handler) {
+	r.With(authMiddleware).Get("/fests/{slug}/budget-items/pending", h.HandleListPendingBudgetItems)
+
 	r.Route("/fests/{slug}/tasks", func(r chi.Router) {
 		r.Use(authMiddleware)
 
@@ -33,6 +35,16 @@ func RegisterRoutes(r chi.Router, h *Handler, authMiddleware func(http.Handler) 
 				r.Get("/", h.HandleListComments)
 				r.Post("/", h.HandleAddComment)
 				r.Delete("/{commentId}", h.HandleDeleteComment)
+			})
+
+			r.Route("/budget-items", func(r chi.Router) {
+				r.Get("/", h.HandleListTaskBudgetItems)
+				r.Post("/", h.HandleCreateBudgetItem)
+				r.Patch("/{itemId}", h.HandleUpdateBudgetItem)
+				r.Delete("/{itemId}", h.HandleDeleteBudgetItem)
+				r.Post("/{itemId}/approve", h.HandleApproveBudgetItem)
+				r.Post("/{itemId}/review", h.HandleReviewBudgetItem)
+				r.Post("/{itemId}/reject", h.HandleRejectBudgetItem)
 			})
 		})
 	})

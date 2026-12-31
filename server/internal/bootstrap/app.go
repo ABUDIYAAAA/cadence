@@ -476,6 +476,17 @@ func NewApplication(ctx context.Context) (*Application, error) {
 		}
 	})
 
+	tasksService.WithBudgetPnLMerger(func(
+		mergeCtx context.Context,
+		festID, taskID, entryType, title string,
+		amount float64,
+		reason string,
+		proofURL *string,
+		actorID string,
+	) (string, error) {
+		return pnlService.CreateFromBudgetItem(mergeCtx, festID, taskID, entryType, title, amount, reason, proofURL, actorID)
+	})
+
 	tasksService.WithCommentMentionNotifier(func(
 		notifyCtx context.Context,
 		fest *fests.Fest,

@@ -24,6 +24,7 @@ import (
 	"devclubxnst.com/cadence/internal/modules/auth"
 	"devclubxnst.com/cadence/internal/modules/events"
 	"devclubxnst.com/cadence/internal/modules/fests"
+	"devclubxnst.com/cadence/internal/modules/notifications"
 	"devclubxnst.com/cadence/internal/modules/tasks"
 	"devclubxnst.com/cadence/internal/outbox"
 	"devclubxnst.com/cadence/internal/ratelimit"
@@ -364,12 +365,42 @@ func NewApplication(ctx context.Context) (*Application, error) {
 		appLogger,
 	)
 
+	// Notifications module (persists in Postgres + pushes live over WebSockets)
+	notifRepo := notifications.NewRepository(dbPool)
+	notifService := notifications.NewService(notifRepo, wsHub, appLogger)
+	notifHandler := notifications.NewHandler(notifService)
+	notifService.StartDeadlineReminderWorker(ctx, 15*time.Minute)
+
+	tasksService.WithTaskAssignedNotifier(func(
+		notifyCtx context.Context,
+		fest *fests.Fest,
+		task *tasks.Task,
+		assigneeUserIDs []string,
+		assignedBy string,
+	) {
+		meta := notifications.TaskAssignedMetadata{
+			TaskID:     task.ID,
+			TaskTitle:  task.Title,
+			FestSlug:   fest.Slug,
+			FestName:   fest.Name,
+			Priority:   task.Priority,
+			Deadline:   task.Deadline,
+			AssignedBy: assignedBy,
+		}
+		for _, targetUserID := range assigneeUserIDs {
+			if _, err := notifService.SendTaskAssigned(notifyCtx, targetUserID, fest.ID, meta); err != nil {
+				appLogger.Warn("failed to send task assigned notification", slog.String("user_id", targetUserID), slog.Any("error", err))
+			}
+		}
+	})
+
 	router.Route("/api/v3", func(r chi.Router) {
 		r.Get("/health", healthHandlerWithState(cfg, dbPool, redisClient, mailQueue, dbState, appLogger))
 		r.Group(func(r chi.Router) {
 			r.Use(RequireDBMiddleware(dbState))
 			r.With(authMiddleware).Post("/ws/ticket", wsHandler.HandleIssueTicket)
 			r.Get("/ws", wsHandler.HandleConnect)
+			notifications.RegisterRoutes(r, notifHandler, authMiddleware)
 			media.RegisterRoutes(r, mediaStore)
 			auth.RegisterRoutes(r, authHandler, authMiddleware)
 			fests.RegisterRoutes(r, festsHandler, authMiddleware)

@@ -23,10 +23,14 @@ var (
 // (e.g. linkedType="event" with linkedID=eventID, or linkedType="timeline_item" with linkedID=timelineItemID).
 type EventOrganiserChecker func(ctx context.Context, festID, linkedType, linkedID, userID string) (bool, error)
 
+// TaskAssignedNotifier is invoked when users are assigned to a task.
+type TaskAssignedNotifier func(ctx context.Context, fest *fests.Fest, task *Task, assigneeUserIDs []string, assignedBy string)
+
 type Service struct {
 	repo                  *Repository
 	festsSvc              *fests.Service
 	eventOrganiserChecker EventOrganiserChecker
+	taskAssignedNotifier  TaskAssignedNotifier
 }
 
 func NewService(repo *Repository, festsSvc *fests.Service) *Service {
@@ -40,6 +44,12 @@ func NewService(repo *Repository, festsSvc *fests.Service) *Service {
 // to tasks linked to their event or any of its timeline items without fest-wide task perms.
 func (s *Service) WithEventOrganiserChecker(fn EventOrganiserChecker) *Service {
 	s.eventOrganiserChecker = fn
+	return s
+}
+
+// WithTaskAssignedNotifier injects a callback invoked when users are assigned to a task.
+func (s *Service) WithTaskAssignedNotifier(fn TaskAssignedNotifier) *Service {
+	s.taskAssignedNotifier = fn
 	return s
 }
 
@@ -109,7 +119,22 @@ func (s *Service) CreateTask(ctx context.Context, festSlug, userID string, req C
 		LinkedID:    linkedID,
 		CreatedBy:   userID,
 	}
-	return s.repo.CreateTask(ctx, fest, t, req.AssigneeMemberIDs, req.Subtasks)
+	created, err := s.repo.CreateTask(ctx, fest, t, req.AssigneeMemberIDs, req.Subtasks)
+	if err != nil {
+		return nil, err
+	}
+	if s.taskAssignedNotifier != nil && len(created.Assignees) > 0 {
+		ids := make([]string, 0, len(created.Assignees))
+		for _, a := range created.Assignees {
+			if a.UserID != nil && *a.UserID != "" {
+				ids = append(ids, *a.UserID)
+			}
+		}
+		if len(ids) > 0 {
+			s.taskAssignedNotifier(ctx, fest, created, ids, userID)
+		}
+	}
+	return created, nil
 }
 
 func (s *Service) ListTasks(ctx context.Context, festSlug, userID string, filter ListFilter, mineOnly bool) ([]Task, int, int, error) {
@@ -228,7 +253,31 @@ func (s *Service) UpdateTask(ctx context.Context, festSlug, taskID, userID strin
 		updated.LinkedID = lid
 	}
 
-	return s.repo.UpdateTask(ctx, fest, updated, userID, req.HasAssignees, req.AssigneeMemberIDs)
+	prevUsers := make(map[string]struct{}, len(existing.Assignees))
+	for _, a := range existing.Assignees {
+		if a.UserID != nil && *a.UserID != "" {
+			prevUsers[*a.UserID] = struct{}{}
+		}
+	}
+
+	res, err := s.repo.UpdateTask(ctx, fest, updated, userID, req.HasAssignees, req.AssigneeMemberIDs)
+	if err != nil {
+		return nil, err
+	}
+	if req.HasAssignees && s.taskAssignedNotifier != nil && len(res.Assignees) > 0 {
+		added := make([]string, 0, len(res.Assignees))
+		for _, a := range res.Assignees {
+			if a.UserID != nil && *a.UserID != "" {
+				if _, existed := prevUsers[*a.UserID]; !existed {
+					added = append(added, *a.UserID)
+				}
+			}
+		}
+		if len(added) > 0 {
+			s.taskAssignedNotifier(ctx, fest, res, added, userID)
+		}
+	}
+	return res, nil
 }
 
 // ToggleTask allows fest.tasks.update, Event Organisers of the linked event, or task assignees to check/uncheck it.

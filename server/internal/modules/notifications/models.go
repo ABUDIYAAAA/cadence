@@ -1,0 +1,76 @@
+package notifications
+
+import (
+	"encoding/json"
+	"errors"
+	"time"
+)
+
+// NotificationType enumerates all strongly-typed notification events in Cadence.
+type NotificationType string
+
+const (
+	TypeTaskAssigned         NotificationType = "task.assigned"
+	TypeTaskDeadlineReminder NotificationType = "task.deadline_reminder"
+)
+
+var (
+	ErrNotificationNotFound = errors.New("notification not found")
+)
+
+// TaskAssignedMetadata is the strongly-typed payload for TypeTaskAssigned.
+type TaskAssignedMetadata struct {
+	TaskID     string     `json:"task_id"`
+	TaskTitle  string     `json:"task_title"`
+	FestSlug   string     `json:"fest_slug"`
+	FestName   string     `json:"fest_name,omitempty"`
+	Priority   string     `json:"priority,omitempty"`
+	Deadline   *time.Time `json:"deadline,omitempty"`
+	AssignedBy string     `json:"assigned_by,omitempty"`
+}
+
+// TaskDeadlineReminderMetadata is the strongly-typed payload for TypeTaskDeadlineReminder.
+type TaskDeadlineReminderMetadata struct {
+	TaskID    string    `json:"task_id"`
+	TaskTitle string    `json:"task_title"`
+	FestSlug  string    `json:"fest_slug"`
+	FestName  string    `json:"fest_name,omitempty"`
+	Deadline  time.Time `json:"deadline"`
+}
+
+type Notification struct {
+	ID        string           `json:"id"`
+	UserID    string           `json:"user_id"`
+	FestID    *string          `json:"fest_id,omitempty"`
+	Type      NotificationType `json:"type"`
+	Title     string           `json:"title"`
+	Body      string           `json:"body"`
+	Metadata  json.RawMessage  `json:"metadata"`
+	ReadAt    *time.Time       `json:"read_at,omitempty"`
+	CreatedAt time.Time        `json:"created_at"`
+}
+
+type Preferences struct {
+	UserID                      string    `json:"-"`
+	TaskAssignedEnabled         bool      `json:"task_assigned_enabled"`
+	TaskDeadlineReminderEnabled bool      `json:"task_deadline_reminder_enabled"`
+	UpdatedAt                   time.Time `json:"updated_at"`
+}
+
+type UpdatePreferencesRequest struct {
+	TaskAssignedEnabled         *bool `json:"task_assigned_enabled,omitempty"`
+	TaskDeadlineReminderEnabled *bool `json:"task_deadline_reminder_enabled,omitempty"`
+}
+
+type NotificationsListResponse struct {
+	Notifications []Notification `json:"notifications"`
+	UnreadCount   int            `json:"unread_count"`
+	Limit         int            `json:"limit"`
+	Offset        int            `json:"offset"`
+}
+
+// RealtimeNotificationEvent is wrapped inside realtime.Envelope{Type: "event"} for user:<id>.
+type RealtimeNotificationEvent struct {
+	Event        string       `json:"event"`
+	Notification Notification `json:"notification"`
+}

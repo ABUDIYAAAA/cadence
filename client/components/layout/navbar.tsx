@@ -25,6 +25,7 @@ import type { PresencePayload } from "@/types/realtime";
 import { useMyFests } from "@/hooks/fests/use-fests";
 import { getPostAuthRoute, getWorkspaceRoute } from "@/lib/oauth-callback";
 import { Button } from "@/components/ui/button";
+import { LiveNotificationBell } from "@/components/notifications/live-notification-bell";
 
 const emptySubscribe = () => () => {};
 
@@ -280,8 +281,9 @@ export function Navbar() {
           )}
         </div>
 
-        {/* Right Section: Theme Switcher & User Avatar */}
+        {/* Right Section: Notifications, Theme Switcher & User Avatar */}
         <div className="flex items-center gap-1.5 shrink-0">
+          <LiveNotificationBell />
           <button
             type="button"
             onClick={() => void toggleTheme()}

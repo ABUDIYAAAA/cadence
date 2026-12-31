@@ -1,0 +1,209 @@
+package notifications
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"devclubxnst.com/cadence/internal/realtime"
+)
+
+// Publisher is the minimal realtime seam used to push live notifications to a user's topic.
+type Publisher interface {
+	Publish(ctx context.Context, topic string, env realtime.Envelope) error
+}
+
+type Service struct {
+	repo      *Repository
+	publisher Publisher
+	logger    *slog.Logger
+}
+
+func NewService(repo *Repository, publisher Publisher, logger *slog.Logger) *Service {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Service{
+		repo:      repo,
+		publisher: publisher,
+		logger:    logger.With(slog.String("component", "notifications")),
+	}
+}
+
+// Send persists a typed notification in Postgres and pushes it live over WebSockets to user:<userID>.
+func (s *Service) Send(
+	ctx context.Context,
+	userID string,
+	festID *string,
+	notifType NotificationType,
+	title, body string,
+	meta any,
+) (*Notification, error) {
+	if userID == "" {
+		return nil, nil
+	}
+
+	var rawMeta json.RawMessage
+	if meta != nil {
+		b, err := json.Marshal(meta)
+		if err != nil {
+			return nil, fmt.Errorf("marshal notification metadata: %w", err)
+		}
+		rawMeta = b
+	}
+
+	n, err := s.repo.Create(ctx, userID, festID, notifType, title, body, rawMeta)
+	if err != nil {
+		return nil, err
+	}
+
+	if s.publisher != nil {
+		env, envErr := realtime.NewEnvelope(
+			realtime.MsgEvent,
+			realtime.UserTopic(userID),
+			RealtimeNotificationEvent{
+				Event:        "notification.created",
+				Notification: *n,
+			},
+		)
+		if envErr == nil {
+			_ = s.publisher.Publish(ctx, realtime.UserTopic(userID), env)
+		}
+	}
+	return n, nil
+}
+
+// SendTaskAssigned sends a strongly-typed "You have been assigned this task" notification
+// if the user has task_assigned_enabled set to true.
+func (s *Service) SendTaskAssigned(
+	ctx context.Context,
+	userID, festID string,
+	meta TaskAssignedMetadata,
+) (*Notification, error) {
+	if userID == "" {
+		return nil, nil
+	}
+	prefs, err := s.repo.GetPreferences(ctx, userID)
+	if err == nil && !prefs.TaskAssignedEnabled {
+		return nil, nil
+	}
+
+	var fID *string
+	if festID != "" {
+		fID = &festID
+	}
+	title := "New task assigned"
+	body := fmt.Sprintf("You have been assigned \"%s\"", meta.TaskTitle)
+	if meta.FestName != "" {
+		body = fmt.Sprintf("You have been assigned \"%s\" in %s", meta.TaskTitle, meta.FestName)
+	}
+	return s.Send(ctx, userID, fID, TypeTaskAssigned, title, body, meta)
+}
+
+// SendTaskDeadlineReminder sends a strongly-typed 24-hour deadline reminder notification.
+func (s *Service) SendTaskDeadlineReminder(
+	ctx context.Context,
+	userID, festID string,
+	meta TaskDeadlineReminderMetadata,
+) (*Notification, error) {
+	if userID == "" {
+		return nil, nil
+	}
+	var fID *string
+	if festID != "" {
+		fID = &festID
+	}
+	title := "Task due within 24 hours"
+	body := fmt.Sprintf("\"%s\" is due on %s", meta.TaskTitle, meta.Deadline.UTC().Format("Jan 2, 15:04 UTC"))
+	return s.Send(ctx, userID, fID, TypeTaskDeadlineReminder, title, body, meta)
+}
+
+func (s *Service) List(ctx context.Context, userID string, unreadOnly bool, limit, offset int) (*NotificationsListResponse, error) {
+	items, unread, err := s.repo.ListByUser(ctx, userID, unreadOnly, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	if limit <= 0 || limit > 100 {
+		limit = 30
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	return &NotificationsListResponse{
+		Notifications: items,
+		UnreadCount:   unread,
+		Limit:         limit,
+		Offset:        offset,
+	}, nil
+}
+
+func (s *Service) MarkRead(ctx context.Context, userID, notificationID string) error {
+	return s.repo.MarkRead(ctx, userID, notificationID)
+}
+
+func (s *Service) MarkAllRead(ctx context.Context, userID string) error {
+	return s.repo.MarkAllRead(ctx, userID)
+}
+
+func (s *Service) GetPreferences(ctx context.Context, userID string) (*Preferences, error) {
+	return s.repo.GetPreferences(ctx, userID)
+}
+
+func (s *Service) UpdatePreferences(ctx context.Context, userID string, req UpdatePreferencesRequest) (*Preferences, error) {
+	return s.repo.UpsertPreferences(ctx, userID, req)
+}
+
+// RunDeadlineRemindersOnce finds tasks due within 24h and sends idempotent reminders.
+func (s *Service) RunDeadlineRemindersOnce(ctx context.Context) error {
+	due, err := s.repo.ClaimDueTaskDeadlineReminders(ctx)
+	if err != nil {
+		return err
+	}
+	for _, item := range due {
+		_, sendErr := s.SendTaskDeadlineReminder(ctx, item.UserID, item.FestID, TaskDeadlineReminderMetadata{
+			TaskID:    item.TaskID,
+			TaskTitle: item.TaskTitle,
+			FestSlug:  item.FestSlug,
+			FestName:  item.FestName,
+			Deadline:  item.Deadline,
+		})
+		if sendErr != nil {
+			s.logger.Warn("failed to send deadline reminder", slog.String("task_id", item.TaskID), slog.Any("error", sendErr))
+		}
+	}
+	return nil
+}
+
+// StartDeadlineReminderWorker polls periodically for tasks due within 24 hours.
+func (s *Service) StartDeadlineReminderWorker(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = 15 * time.Minute
+	}
+	go func() {
+		// Short initial delay so startup stays snappy and DB can settle.
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(15 * time.Second):
+		}
+
+		if err := s.RunDeadlineRemindersOnce(ctx); err != nil && ctx.Err() == nil {
+			s.logger.Debug("deadline reminder tick skipped", slog.Any("error", err))
+		}
+
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if err := s.RunDeadlineRemindersOnce(ctx); err != nil && ctx.Err() == nil {
+					s.logger.Warn("deadline reminder tick failed", slog.Any("error", err))
+				}
+			}
+		}
+	}()
+}

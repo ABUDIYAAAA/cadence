@@ -213,3 +213,22 @@ func TestExtractMappedIdentity_AndExternalID(t *testing.T) {
 		t.Fatalf("expected nil user/team for anonymous externalID, got uid=%v tid=%v", uid, tid)
 	}
 }
+
+func TestResolveImportRole_OverridePrecedence(t *testing.T) {
+	overrides := map[string]string{
+		"resp-1": "role-volunteer",
+		"resp-2": "   ",
+	}
+	if got := resolveImportRole("resp-1", "role-participant", overrides); got != "role-volunteer" {
+		t.Fatalf("got %q, want role-volunteer", got)
+	}
+	if got := resolveImportRole("resp-2", "role-participant", overrides); got != "role-participant" {
+		t.Fatalf("expected blank override to fall back to default, got %q", got)
+	}
+	if got := resolveImportRole("resp-3", "role-participant", overrides); got != "role-participant" {
+		t.Fatalf("got %q, want role-participant", got)
+	}
+	if got := resolveImportRole("resp-3", "", nil); got != "" {
+		t.Fatalf("got %q, want empty", got)
+	}
+}

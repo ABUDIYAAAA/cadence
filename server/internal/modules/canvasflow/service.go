@@ -620,6 +620,125 @@ func (s *Service) RetryResponseSync(ctx context.Context, festSlug, formID, respo
 	return s.repo.GetResponseByID(ctx, fest.ID, formID, responseID)
 }
 
+// ImportResponsesAsMembers selectively imports chosen (or shortlisted) CanvasFlow responses
+// into fest_members via festsService.BulkAddMembers, supporting a default role dropdown plus
+// inline per-response role overrides.
+func (s *Service) ImportResponsesAsMembers(ctx context.Context, festSlug, formID, userID string, req ImportResponsesAsMembersRequest) (*ImportResponsesAsMembersResponse, error) {
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestFormsManage)
+	if err != nil {
+		return nil, err
+	}
+	form, err := s.repo.GetFormByID(ctx, fest.ID, formID)
+	if err != nil {
+		return nil, err
+	}
+
+	recs, err := s.repo.ListResponsesForImport(ctx, fest.ID, form.ID, req.ResponseIDs, req.OnlyShortlisted)
+	if err != nil {
+		return nil, err
+	}
+	res := &ImportResponsesAsMembersResponse{TotalSelected: len(recs)}
+	if len(recs) == 0 {
+		return res, nil
+	}
+
+	emailField := strings.TrimSpace(req.EmailFieldID)
+	if emailField == "" {
+		emailField = form.FieldMappings.EmailFieldID
+	}
+	nameField := strings.TrimSpace(req.NameFieldID)
+	if nameField == "" {
+		nameField = form.FieldMappings.NameFieldID
+	}
+	defaultRoleID := strings.TrimSpace(req.DefaultRoleID)
+	if defaultRoleID == "" {
+		defaultRoleID = strings.TrimSpace(form.FieldMappings.RoleID)
+	}
+
+	mappings := FieldMappings{
+		EmailFieldID: emailField,
+		NameFieldID:  nameField,
+	}
+
+	items := make([]fests.BulkAddMemberItem, 0, len(recs))
+	recByEmail := make(map[string]string, len(recs))
+	for _, rec := range recs {
+		var answers []RemoteAnswer
+		_ = json.Unmarshal(rec.AnswersJSON, &answers)
+		email, name := ExtractMappedIdentity(answers, mappings)
+		if email == "" {
+			msg := "mapped email field is empty or missing"
+			_ = s.repo.UpdateResponseSyncStatus(ctx, rec.ID, SyncStatusFailed, &msg, nil)
+			res.Failed++
+			res.Errors = append(res.Errors, ImportResponsesError{ResponseID: rec.ID, Reason: msg})
+			continue
+		}
+		if name == "" {
+			name = strings.Split(email, "@")[0]
+		}
+		roleID := resolveImportRole(rec.ID, defaultRoleID, req.RoleOverrides)
+		item := fests.BulkAddMemberItem{
+			Email: email,
+			Name:  name,
+		}
+		if roleID != "" {
+			r := roleID
+			item.RoleID = &r
+		}
+		items = append(items, item)
+		recByEmail[email] = rec.ID
+	}
+
+	if len(items) == 0 {
+		return res, nil
+	}
+
+	bulkRes, err := s.festsSvc.BulkAddMembers(ctx, festSlug, userID, fests.BulkAddMembersRequest{Members: items})
+	if err != nil {
+		return nil, err
+	}
+
+	for _, m := range bulkRes.Added {
+		email := strings.ToLower(strings.TrimSpace(m.Email))
+		if rid, ok := recByEmail[email]; ok {
+			_ = s.repo.UpdateResponseSyncStatus(ctx, rid, SyncStatusSynced, nil, m.UserID)
+		}
+		res.Added++
+	}
+	for _, skippedEmail := range bulkRes.Skipped {
+		email := strings.ToLower(strings.TrimSpace(skippedEmail))
+		if rid, ok := recByEmail[email]; ok {
+			_ = s.repo.UpdateResponseSyncStatus(ctx, rid, SyncStatusSynced, nil, nil)
+		}
+		res.Skipped++
+	}
+	for _, bErr := range bulkRes.Errors {
+		email := strings.ToLower(strings.TrimSpace(bErr.Email))
+		rid := recByEmail[email]
+		if rid != "" {
+			reason := bErr.Reason
+			_ = s.repo.UpdateResponseSyncStatus(ctx, rid, SyncStatusFailed, &reason, nil)
+		}
+		res.Failed++
+		res.Errors = append(res.Errors, ImportResponsesError{
+			ResponseID: rid,
+			Email:      bErr.Email,
+			Reason:     bErr.Reason,
+		})
+	}
+	return res, nil
+}
+
+// resolveImportRole gives inline per-response override priority over the batch default role.
+func resolveImportRole(responseID, defaultRoleID string, overrides map[string]string) string {
+	if overrides != nil {
+		if ov := strings.TrimSpace(overrides[responseID]); ov != "" {
+			return ov
+		}
+	}
+	return strings.TrimSpace(defaultRoleID)
+}
+
 // ConfirmSubmission is the instant no-webhook sync path: the browser supplies only the
 // remote_response_id returned by CanvasFlow after submit, and Cadence fetches the real,
 // verified response directly from CanvasFlow's API before persisting and running auto-sync.

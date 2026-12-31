@@ -157,6 +157,29 @@ type UpdateResponseShortlistRequest struct {
 	ShortlistNote   string `json:"shortlist_note,omitempty"`
 }
 
+type ImportResponsesAsMembersRequest struct {
+	ResponseIDs     []string          `json:"response_ids,omitempty"`
+	OnlyShortlisted bool              `json:"only_shortlisted,omitempty"`
+	EmailFieldID    string            `json:"email_field_id,omitempty"` // falls back to form.field_mappings.email_field_id
+	NameFieldID     string            `json:"name_field_id,omitempty"`  // falls back to form.field_mappings.name_field_id
+	DefaultRoleID   string            `json:"default_role_id,omitempty"`
+	RoleOverrides   map[string]string `json:"role_overrides,omitempty"` // response_id -> role_id
+}
+
+type ImportResponsesError struct {
+	ResponseID string `json:"response_id,omitempty"`
+	Email      string `json:"email,omitempty"`
+	Reason     string `json:"reason"`
+}
+
+type ImportResponsesAsMembersResponse struct {
+	TotalSelected int                    `json:"total_selected"`
+	Added         int                    `json:"added"`
+	Skipped       int                    `json:"skipped"`
+	Failed        int                    `json:"failed"`
+	Errors        []ImportResponsesError `json:"errors,omitempty"`
+}
+
 type FillLinkResponse struct {
 	URL       string    `json:"url"`
 	APIURL    string    `json:"api_url"`

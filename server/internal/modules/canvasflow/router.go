@@ -42,6 +42,7 @@ func RegisterRoutes(
 			r.Post("/{formId}/sync-responses", h.HandleSyncFormResponses)
 
 			r.Get("/{formId}/responses", h.HandleListResponses)
+			r.Post("/{formId}/responses/import-members", h.HandleImportResponsesAsMembers)
 			r.Patch("/{formId}/responses/{responseId}", h.HandleUpdateResponseShortlist)
 			r.Post("/{formId}/responses/{responseId}/retry-sync", h.HandleRetryResponseSync)
 		})

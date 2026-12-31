@@ -409,6 +409,42 @@ func (h *Handler) HandleSyncFormResponses(w http.ResponseWriter, r *http.Request
 	utils.JSON(w, http.StatusOK, map[string]any{"synced_count": count})
 }
 
+// HandleImportResponsesAsMembers bulk-imports selected (or shortlisted) CanvasFlow responses
+// into fest_members using a default role and optional per-response role overrides.
+func (h *Handler) HandleImportResponsesAsMembers(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.GetUserID(r.Context())
+	if !ok || userID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	formID := chi.URLParam(r, "formId")
+	if _, err := uuid.Parse(formID); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid form id")
+		return
+	}
+	var req ImportResponsesAsMembersRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	if len(req.ResponseIDs) == 0 && !req.OnlyShortlisted {
+		utils.ErrorJSON(w, http.StatusBadRequest, "provide response_ids or set only_shortlisted=true")
+		return
+	}
+	for _, id := range req.ResponseIDs {
+		if _, err := uuid.Parse(id); err != nil {
+			utils.ErrorJSON(w, http.StatusBadRequest, "invalid response_id in list")
+			return
+		}
+	}
+	res, err := h.service.ImportResponsesAsMembers(r.Context(), chi.URLParam(r, "slug"), formID, userID, req)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, res)
+}
+
 // --- Webhook Receiver (Raw Body HMAC-SHA256 + One-Time Challenge) ---
 
 func (h *Handler) HandleWebhook(w http.ResponseWriter, r *http.Request) {

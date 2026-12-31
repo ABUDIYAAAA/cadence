@@ -522,3 +522,51 @@ func (r *Repository) UpdateResponseShortlist(ctx context.Context, festID, formID
 	}
 	return &rec, nil
 }
+
+func (r *Repository) ListResponsesForImport(ctx context.Context, festID, formID string, responseIDs []string, onlyShortlisted bool) ([]ResponseRecord, error) {
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if len(responseIDs) > 0 {
+		rows, err = r.db.Query(ctx, `
+			SELECT id, form_id, fest_id, remote_response_id, external_id, user_id, team_id,
+			       answers_json, files_json, shortlist_status, shortlist_note,
+			       sync_status, sync_error, submitted_at, created_at, updated_at
+			FROM canvasflow_responses
+			WHERE fest_id = $1::uuid AND form_id = $2::uuid
+			  AND id = ANY($3::uuid[])
+			ORDER BY submitted_at ASC
+		`, festID, formID, responseIDs)
+	} else if onlyShortlisted {
+		rows, err = r.db.Query(ctx, `
+			SELECT id, form_id, fest_id, remote_response_id, external_id, user_id, team_id,
+			       answers_json, files_json, shortlist_status, shortlist_note,
+			       sync_status, sync_error, submitted_at, created_at, updated_at
+			FROM canvasflow_responses
+			WHERE fest_id = $1::uuid AND form_id = $2::uuid
+			  AND shortlist_status = 'shortlisted'
+			ORDER BY submitted_at ASC
+		`, festID, formID)
+	} else {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("list canvasflow responses for import: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]ResponseRecord, 0)
+	for rows.Next() {
+		var rec ResponseRecord
+		if err := rows.Scan(
+			&rec.ID, &rec.FormID, &rec.FestID, &rec.RemoteResponseID, &rec.ExternalID, &rec.UserID, &rec.TeamID,
+			&rec.AnswersJSON, &rec.FilesJSON, &rec.ShortlistStatus, &rec.ShortlistNote,
+			&rec.SyncStatus, &rec.SyncError, &rec.SubmittedAt, &rec.CreatedAt, &rec.UpdatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan canvasflow response for import: %w", err)
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}

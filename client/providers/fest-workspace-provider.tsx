@@ -30,6 +30,10 @@ interface FestWorkspaceContextType {
   canCreateRoles: boolean;
   canUpdateRoles: boolean;
   canDeleteRoles: boolean;
+  canReadEvents: boolean;
+  canCreateEvents: boolean;
+  canUpdateEvents: boolean;
+  canDeleteEvents: boolean;
   canReadAuditLogs: boolean;
 }
 
@@ -102,6 +106,10 @@ export function FestWorkspaceProvider({
   const canCreateRoles = hasPermission("fest.roles.create");
   const canUpdateRoles = hasPermission("fest.roles.update");
   const canDeleteRoles = hasPermission("fest.roles.delete");
+  const canReadEvents = hasPermission("fest.events.read");
+  const canCreateEvents = hasPermission("fest.events.create");
+  const canUpdateEvents = hasPermission("fest.events.update");
+  const canDeleteEvents = hasPermission("fest.events.delete");
   const canReadAuditLogs = hasPermission("fest.audit.read");
 
   const value = useMemo<FestWorkspaceContextType>(
@@ -123,6 +131,10 @@ export function FestWorkspaceProvider({
       canCreateRoles,
       canUpdateRoles,
       canDeleteRoles,
+      canReadEvents,
+      canCreateEvents,
+      canUpdateEvents,
+      canDeleteEvents,
       canReadAuditLogs,
     }),
     [
@@ -144,6 +156,10 @@ export function FestWorkspaceProvider({
       canCreateRoles,
       canUpdateRoles,
       canDeleteRoles,
+      canReadEvents,
+      canCreateEvents,
+      canUpdateEvents,
+      canDeleteEvents,
       canReadAuditLogs,
     ]
   );

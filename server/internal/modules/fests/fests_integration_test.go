@@ -295,7 +295,7 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 	t.Run("lazy email invite binds on login and enforces organiser vs owner permissions", func(t *testing.T) {
 		const inviteEmail = "lazy-org@example.com"
 		addReq := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+created.Slug+"/members",
-			bytes.NewReader([]byte(`{"email":"`+inviteEmail+`"}`)))
+			bytes.NewReader([]byte(`{"email":"`+inviteEmail+`","name":"Lazy Organiser"}`)))
 		authOwner(addReq)
 		addRec := httptest.NewRecorder()
 		r.ServeHTTP(addRec, addReq)
@@ -518,7 +518,7 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 		_, authHelper1 := seedUser("helper1@example.com", "Helper One")
 
 		// Owner adds org1 (defaults to organiser group).
-		addOrgReq := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+mf.Slug+"/members", bytes.NewReader([]byte(`{"email":"org1@example.com"}`)))
+		addOrgReq := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+mf.Slug+"/members", bytes.NewReader([]byte(`{"email":"org1@example.com","name":"Org One"}`)))
 		authOwner(addOrgReq)
 		addOrgRec := httptest.NewRecorder()
 		r.ServeHTTP(addOrgRec, addOrgReq)
@@ -529,7 +529,7 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 		_ = json.Unmarshal(addOrgRec.Body.Bytes(), &org1Member)
 
 		// Organiser adds helper1 (allowed via fest.members.manage).
-		addHReq := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+mf.Slug+"/members", bytes.NewReader([]byte(`{"email":"helper1@example.com"}`)))
+		addHReq := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+mf.Slug+"/members", bytes.NewReader([]byte(`{"email":"helper1@example.com","name":"Helper One"}`)))
 		authOrg1(addHReq)
 		addHRec := httptest.NewRecorder()
 		r.ServeHTTP(addHRec, addHReq)
@@ -782,7 +782,7 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 		_, authPart := seedUser("part@example.com", "Participant User")
 
 		addVol := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+rf.Slug+"/members",
-			bytes.NewReader([]byte(`{"email":"vol@example.com","role_ids":["`+roleIDs[SystemGroupVolunteer]+`"]}`)))
+			bytes.NewReader([]byte(`{"email":"vol@example.com","name":"Volunteer User","role_ids":["`+roleIDs[SystemGroupVolunteer]+`"]}`)))
 		authOwner(addVol)
 		addVolRec := httptest.NewRecorder()
 		r.ServeHTTP(addVolRec, addVol)
@@ -791,7 +791,7 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 		}
 
 		addPart := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+rf.Slug+"/members",
-			bytes.NewReader([]byte(`{"email":"part@example.com","role_ids":["`+roleIDs[SystemGroupParticipant]+`"]}`)))
+			bytes.NewReader([]byte(`{"email":"part@example.com","name":"Participant User","role_ids":["`+roleIDs[SystemGroupParticipant]+`"]}`)))
 		authOwner(addPart)
 		addPartRec := httptest.NewRecorder()
 		r.ServeHTTP(addPartRec, addPart)
@@ -811,7 +811,7 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 		}
 
 		volAdd := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+rf.Slug+"/members",
-			bytes.NewReader([]byte(`{"email":"someone@example.com"}`)))
+			bytes.NewReader([]byte(`{"email":"someone@example.com","name":"Someone"}`)))
 		authVol(volAdd)
 		volAddRec := httptest.NewRecorder()
 		r.ServeHTTP(volAddRec, volAdd)
@@ -926,7 +926,7 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 		// has fest.read + fest.update -> can PATCH fest (200), CANNOT list or add members (403).
 		_, authFin := seedUser("fin@example.com", "Finance Member")
 		addFin := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+rf.Slug+"/members",
-			bytes.NewReader([]byte(`{"email":"fin@example.com","role_ids":["`+customRole.ID+`"]}`)))
+			bytes.NewReader([]byte(`{"email":"fin@example.com","name":"Finance Member","role_ids":["`+customRole.ID+`"]}`)))
 		authOwner(addFin)
 		addFinRec := httptest.NewRecorder()
 		r.ServeHTTP(addFinRec, addFin)
@@ -1007,7 +1007,7 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 
 		_, authJr := seedUser("jr-admin@example.com", "Junior Admin")
 		addJr := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+rf.Slug+"/members",
-			bytes.NewReader([]byte(`{"email":"jr-admin@example.com","role_id":"`+jrRole.ID+`"}`)))
+			bytes.NewReader([]byte(`{"email":"jr-admin@example.com","name":"Junior Admin","role_id":"`+jrRole.ID+`"}`)))
 		authOwner(addJr)
 		r.ServeHTTP(httptest.NewRecorder(), addJr)
 
@@ -1075,7 +1075,7 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 		_, authAuditor := seedUser("auditor@example.com", "Fest Auditor")
 
 		addOrg := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+festA.Slug+"/members",
-			bytes.NewReader([]byte(`{"email":"audit-org@example.com"}`)))
+			bytes.NewReader([]byte(`{"email":"audit-org@example.com","name":"Audit Org"}`)))
 		authOwner(addOrg)
 		addOrgRec := httptest.NewRecorder()
 		r.ServeHTTP(addOrgRec, addOrg)
@@ -1095,7 +1095,7 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 		_ = json.Unmarshal(createAudRoleRec.Body.Bytes(), &audRole)
 
 		addAud := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+festA.Slug+"/members",
-			bytes.NewReader([]byte(`{"email":"auditor@example.com","role_ids":["`+audRole.ID+`"]}`)))
+			bytes.NewReader([]byte(`{"email":"auditor@example.com","name":"Fest Auditor","role_ids":["`+audRole.ID+`"]}`)))
 		authOwner(addAud)
 		addAudRec := httptest.NewRecorder()
 		r.ServeHTTP(addAudRec, addAud)
@@ -1227,7 +1227,7 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 
 		_, authP := seedUser("pref-part@example.com", "Pref Participant")
 		addP := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+pf.Slug+"/members",
-			bytes.NewReader([]byte(`{"email":"pref-part@example.com","role_id":"`+partRoleID+`"}`)))
+			bytes.NewReader([]byte(`{"email":"pref-part@example.com","name":"Pref Participant","role_id":"`+partRoleID+`"}`)))
 		authOwner(addP)
 		addPRec := httptest.NewRecorder()
 		r.ServeHTTP(addPRec, addP)

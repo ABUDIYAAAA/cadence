@@ -15,7 +15,7 @@ export default function FestsLayoutClient({
 
   useEffect(() => {
     if (!isLoading && !isAuthenticated) {
-      router.replace("/login");
+      router.replace("/login?redirect=%2Ffests");
     }
   }, [isLoading, isAuthenticated, router]);
 

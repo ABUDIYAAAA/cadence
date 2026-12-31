@@ -1,6 +1,12 @@
 "use client";
 
-import React, { useState, useRef, useEffect, useMemo } from "react";
+import React, {
+  useState,
+  useRef,
+  useEffect,
+  useMemo,
+  useSyncExternalStore,
+} from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
@@ -17,6 +23,8 @@ import { useToast } from "@/providers/toast-provider";
 import { useMyFests } from "@/hooks/fests/use-fests";
 import { getPostAuthRoute, getWorkspaceRoute } from "@/lib/oauth-callback";
 import { Button } from "@/components/ui/button";
+
+const emptySubscribe = () => () => {};
 
 function getWorkspaceSlugFromPathname(pathname: string): string | null {
   const match = pathname.match(/^\/fests\/([^/]+)(?:\/|$)/);
@@ -59,6 +67,11 @@ export function Navbar() {
   const [isLoggingOut, setIsLoggingOut] = useState(false);
   const [dropdownOpen, setDropdownOpen] = useState(false);
   const [switcherOpen, setSwitcherOpen] = useState(false);
+  const isMounted = useSyncExternalStore(
+    emptySubscribe,
+    () => true,
+    () => false
+  );
   const dropdownRef = useRef<HTMLDivElement>(null);
   const switcherRef = useRef<HTMLDivElement>(null);
 
@@ -141,9 +154,9 @@ export function Navbar() {
 
   return (
     <header className="app-header font-sans transition-colors duration-200">
-      <div className="mx-auto flex h-14 max-w-7xl items-center justify-between gap-2 px-4 sm:px-6">
+      <div className="mx-auto flex h-12 max-w-7xl items-center justify-between gap-2 px-4 sm:px-5">
         {/* Left: Mobile Sidebar Trigger, Brand & Fest Switcher */}
-        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+        <div className="flex items-center gap-2 min-w-0">
           {hasSidebar && (
             <button
               type="button"
@@ -151,7 +164,7 @@ export function Navbar() {
                 window.dispatchEvent(new CustomEvent("cadence:toggle-sidebar"))
               }
               aria-label="Toggle navigation menu"
-              className="md:hidden flex items-center justify-center h-8 w-8 shrink-0 rounded-[6px] bg-[var(--card-solid-subtle)] border border-[var(--card-line)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] active:scale-95 transition-transform cursor-pointer"
+              className="md:hidden flex items-center justify-center h-7 w-7 shrink-0 rounded-[6px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--card-solid-subtle)] active:scale-95 transition-colors cursor-pointer"
             >
               <Menu className="h-4 w-4" />
             </button>
@@ -159,13 +172,10 @@ export function Navbar() {
 
           <Link
             href={homeHref}
-            className="flex items-center gap-2 text-decoration-none group select-none shrink-0"
+            className="flex items-center text-decoration-none select-none shrink-0"
           >
-            <span className="text-base font-bold tracking-tight text-[var(--ink-primary)]">
+            <span className="text-sm font-semibold tracking-tight text-[var(--ink-primary)]">
               Cadence
-              <span className="hidden lg:inline ml-1.5 text-xs font-medium tracking-normal text-[var(--ink-tertiary)]">
-                by DevClub
-              </span>
             </span>
           </Link>
 
@@ -239,12 +249,12 @@ export function Navbar() {
         </div>
 
         {/* Right Section: Theme Switcher & User Avatar */}
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
             onClick={() => void toggleTheme()}
             aria-label="Toggle light/dark theme"
-            className="circle-icon-btn !w-8 !h-8 text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+            className="flex h-7 w-7 items-center justify-center rounded-[6px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--card-solid-subtle)] active:scale-95 transition-colors cursor-pointer"
           >
             {resolvedTheme === "dark" ? (
               <Sun className="h-3.5 w-3.5" />
@@ -261,7 +271,7 @@ export function Navbar() {
                   onClick={() => setDropdownOpen((prev) => !prev)}
                   aria-label="User menu"
                   aria-expanded={dropdownOpen}
-                  className="flex items-center justify-center h-8 w-8 rounded-[8px] overflow-hidden bg-[var(--card-solid-subtle)] border border-[var(--card-line)] text-[var(--ink-primary)] font-semibold text-xs shadow-xs hover:border-[var(--color-blue)] transition-[border-color,transform] active:scale-95 cursor-pointer select-none"
+                  className="flex items-center justify-center h-7 w-7 rounded-[6px] overflow-hidden bg-[var(--card-solid-subtle)] border border-[var(--card-line)] text-[var(--ink-primary)] font-semibold text-[11px] hover:border-[var(--ink-tertiary)] transition-[border-color,transform] active:scale-95 cursor-pointer select-none"
                 >
                   {initials}
                 </button>
@@ -318,13 +328,16 @@ export function Navbar() {
                 )}
               </div>
             )
-          ) : (
+          ) : isMounted &&
+            pathname !== "/login" &&
+            pathname !== "/auth/login" &&
+            pathname !== "/auth/callback" ? (
             <Link href="/login">
               <Button variant="primary" size="sm" className="text-xs h-8">
                 Sign in
               </Button>
             </Link>
-          )}
+          ) : null}
         </div>
       </div>
     </header>

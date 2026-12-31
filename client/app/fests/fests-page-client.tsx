@@ -26,63 +26,52 @@ import { Dialog } from "@/components/ui/dialog";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
+import { Spinner } from "@/components/ui/spinner";
 import { CreateFestModal } from "@/components/fests/create-fest-modal";
 
-function FestsTableSkeleton() {
+type StatusFilter = "all" | FestStatus;
+
+const STATUS_ORDER: Record<FestStatus, number> = {
+  active: 0,
+  draft: 1,
+  archived: 2,
+};
+
+function getFestInitials(name: string): string {
+  const words = name.trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return "F";
+  if (words.length === 1) return words[0].slice(0, 2).toUpperCase();
+  return `${words[0][0]}${words[1][0]}`.toUpperCase();
+}
+
+function FestsGridSkeleton() {
   return (
-    <div className="w-full overflow-x-auto font-sans">
-      <Table>
-        <TableHeader>
-          <TableRow>
-            <TableHead>Fest</TableHead>
-            <TableHead className="hidden sm:table-cell">Slug</TableHead>
-            <TableHead>Status</TableHead>
-            <TableHead>Role</TableHead>
-            <TableHead className="hidden lg:table-cell">Dates</TableHead>
-            <TableHead className="text-right">Actions</TableHead>
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {Array.from({ length: 4 }).map((_, i) => (
-            <TableRow key={i}>
-              <TableCell>
-                <div className="flex items-center gap-3">
-                  <Skeleton className="h-9 w-9 shrink-0 rounded-[8px]" />
-                  <div className="space-y-1.5">
-                    <Skeleton className="h-3.5 w-36" />
-                    <Skeleton className="h-3 w-28" />
-                  </div>
-                </div>
-              </TableCell>
-              <TableCell className="hidden sm:table-cell">
-                <Skeleton className="h-3.5 w-28" />
-              </TableCell>
-              <TableCell>
-                <Skeleton className="h-5 w-16 rounded-full" />
-              </TableCell>
-              <TableCell>
-                <Skeleton className="h-5 w-20 rounded-full" />
-              </TableCell>
-              <TableCell className="hidden lg:table-cell">
-                <Skeleton className="h-3.5 w-24" />
-              </TableCell>
-              <TableCell className="text-right">
-                <div className="inline-flex items-center gap-1.5">
-                  <Skeleton className="h-8 w-16 rounded-[8px]" />
-                </div>
-              </TableCell>
-            </TableRow>
-          ))}
-        </TableBody>
-      </Table>
+    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+      {Array.from({ length: 6 }).map((_, i) => (
+        <div
+          key={i}
+          className="rounded-[14px] border border-[var(--card-line)] bg-[var(--card-solid)] p-4 space-y-4"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <Skeleton className="h-10 w-10 shrink-0 rounded-[10px]" />
+              <div className="space-y-1.5 min-w-0">
+                <Skeleton className="h-4 w-32" />
+                <Skeleton className="h-3 w-20" />
+              </div>
+            </div>
+            <Skeleton className="h-7 w-7 rounded-[6px]" />
+          </div>
+          <div className="flex items-center gap-2">
+            <Skeleton className="h-5 w-16 rounded-full" />
+            <Skeleton className="h-5 w-16 rounded-full" />
+          </div>
+          <div className="pt-3 border-t border-[var(--card-line)] flex items-center justify-between">
+            <Skeleton className="h-3.5 w-28" />
+            <Skeleton className="h-3.5 w-12" />
+          </div>
+        </div>
+      ))}
     </div>
   );
 }
@@ -143,7 +132,7 @@ function formatDateRange(start: string | null, end: string | null): string {
   if (start && end) return `${fmt(start)} – ${fmt(end)}`;
   if (start) return `From ${fmt(start)}`;
   if (end) return `Until ${fmt(end)}`;
-  return "—";
+  return "No dates set";
 }
 
 export default function FestsPageClient() {
@@ -168,22 +157,61 @@ export default function FestsPageClient() {
   const deleteFestMutation = useDeleteFest();
 
   const [searchQuery, setSearchQuery] = useState("");
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [createOpen, setCreateOpen] = useState(false);
   const [selectingSlug, setSelectingSlug] = useState<string | null>(null);
   const [deletingFest, setDeletingFest] = useState<MyFestResponse | null>(null);
   const [deleteConfirmName, setDeleteConfirmName] = useState("");
 
+  const statusCounts = useMemo(() => {
+    const counts: Record<StatusFilter, number> = {
+      all: fests.length,
+      active: 0,
+      draft: 0,
+      archived: 0,
+    };
+    for (const item of fests) {
+      if (item.status in counts) {
+        counts[item.status] += 1;
+      }
+    }
+    return counts;
+  }, [fests]);
+
+  const showStatusFilters =
+    fests.length > 1 &&
+    [statusCounts.active, statusCounts.draft, statusCounts.archived].filter(
+      (c) => c > 0
+    ).length > 1;
+
   const filteredFests = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return fests;
-    return fests.filter(
-      (item) =>
+    const list = fests.filter((item) => {
+      if (statusFilter !== "all" && item.status !== statusFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
         item.name.toLowerCase().includes(q) ||
         item.slug.toLowerCase().includes(q)
-    );
-  }, [fests, searchQuery]);
+      );
+    });
+
+    return [...list].sort((a, b) => {
+      const aCurrent = a.slug === currentWorkspace ? 0 : 1;
+      const bCurrent = b.slug === currentWorkspace ? 0 : 1;
+      if (aCurrent !== bCurrent) return aCurrent - bCurrent;
+
+      const aOrder = STATUS_ORDER[a.status] ?? 9;
+      const bOrder = STATUS_ORDER[b.status] ?? 9;
+      if (aOrder !== bOrder) return aOrder - bOrder;
+
+      return a.name.localeCompare(b.name);
+    });
+  }, [fests, searchQuery, statusFilter, currentWorkspace]);
 
   const handleOpenFest = async (slug: string) => {
+    if (selectingSlug) return;
     setSelectingSlug(slug);
     try {
       await setCurrentWorkspace(slug);
@@ -214,10 +242,19 @@ export default function FestsPageClient() {
     }
   };
 
+  const filterOptions: Array<{ key: StatusFilter; label: string }> = [
+    { key: "all", label: "All" },
+    { key: "active", label: "Active" },
+    { key: "draft", label: "Draft" },
+    { key: "archived", label: "Archived" },
+  ];
+
+  const hasActiveFilters = Boolean(searchQuery.trim()) || statusFilter !== "all";
+
   return (
     <div className="space-y-6 font-sans">
       {/* Header */}
-      <header className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+      <header className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-[var(--ink-primary)]">
             My Fests
@@ -228,19 +265,19 @@ export default function FestsPageClient() {
         </div>
 
         {/* Action Toolbar */}
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           <Button
-            variant="outline"
-            size="sm"
+            variant="ghost"
+            size="icon"
             onClick={() => refetch()}
             disabled={isFetching}
-            className="h-9 px-3 text-xs gap-1.5"
+            aria-label="Refresh fests"
             title="Refresh fests"
+            className="h-9 w-9"
           >
             <RefreshCw
-              className={`h-3.5 w-3.5 ${isFetching ? "animate-spin" : ""}`}
+              className={`h-4 w-4 ${isFetching ? "animate-spin" : ""}`}
             />
-            <span className="hidden sm:inline">Refresh</span>
           </Button>
 
           <Button
@@ -274,42 +311,63 @@ export default function FestsPageClient() {
         </Alert>
       )}
 
-      {/* Primary Surface: Search + Fests Table */}
-      <div className="bg-[var(--card-solid)] border border-[var(--card-line)] rounded-[16px] p-4 sm:p-5 space-y-4">
-        {fests.length > 0 && (
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="relative flex-1 max-w-md">
-              <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-[var(--ink-tertiary)]" />
-              <Input
-                placeholder="Search fests by name or slug..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                className="pl-9 pr-8 text-xs h-9"
-              />
-              {searchQuery && (
-                <button
-                  type="button"
-                  onClick={() => setSearchQuery("")}
-                  aria-label="Clear search"
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] cursor-pointer"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              )}
-            </div>
-
-            {searchQuery.trim() && (
-              <p className="text-xs text-[var(--ink-secondary)] tabular-nums">
-                Showing {filteredFests.length} of {fests.length}{" "}
-                {fests.length === 1 ? "fest" : "fests"}
-              </p>
+      {/* Search + Status Filters */}
+      {fests.length > 0 && (
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="relative flex-1 max-w-sm">
+            <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-[var(--ink-tertiary)]" />
+            <Input
+              placeholder="Search fests..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              className="pl-9 pr-8 text-xs h-9"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery("")}
+                aria-label="Clear search"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
             )}
           </div>
-        )}
 
-        {isLoading && fests.length === 0 ? (
-          <FestsTableSkeleton />
-        ) : fests.length === 0 ? (
+          {showStatusFilters && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {filterOptions
+                .filter((opt) => opt.key === "all" || statusCounts[opt.key] > 0)
+                .map((opt) => {
+                  const active = statusFilter === opt.key;
+                  return (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      onClick={() => setStatusFilter(opt.key)}
+                      className={`inline-flex items-center gap-1.5 h-8 px-2.5 rounded-[8px] text-xs font-medium border transition-colors cursor-pointer ${
+                        active
+                          ? "bg-[var(--card-solid)] text-[var(--ink-primary)] border-[var(--ink-primary)]/20 shadow-[var(--shadow-card)]"
+                          : "bg-transparent text-[var(--ink-secondary)] border-transparent hover:bg-[var(--card-solid-subtle)] hover:text-[var(--ink-primary)]"
+                      }`}
+                    >
+                      <span>{opt.label}</span>
+                      <span className="text-[11px] tabular-nums text-[var(--ink-tertiary)]">
+                        {statusCounts[opt.key]}
+                      </span>
+                    </button>
+                  );
+                })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Content */}
+      {isLoading && fests.length === 0 ? (
+        <FestsGridSkeleton />
+      ) : fests.length === 0 ? (
+        <div className="rounded-[16px] border border-[var(--card-line)] bg-[var(--card-solid)] p-8">
           <EmptyState
             title="No fests yet"
             description={
@@ -329,135 +387,158 @@ export default function FestsPageClient() {
               </Button>
             }
           />
-        ) : filteredFests.length === 0 ? (
+        </div>
+      ) : filteredFests.length === 0 ? (
+        <div className="rounded-[16px] border border-[var(--card-line)] bg-[var(--card-solid)] p-8">
           <EmptyState
             title="No matching fests"
-            description={`No fests matched "${searchQuery}".`}
+            description={
+              searchQuery.trim()
+                ? `No fests matched "${searchQuery}".`
+                : `No ${statusFilter} fests found.`
+            }
             action={
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => setSearchQuery("")}
-              >
-                Clear search
-              </Button>
+              hasActiveFilters ? (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    setSearchQuery("");
+                    setStatusFilter("all");
+                  }}
+                >
+                  Clear filters
+                </Button>
+              ) : undefined
             }
           />
-        ) : (
-          <div className="w-full overflow-x-auto">
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>Fest</TableHead>
-                  <TableHead className="hidden sm:table-cell">Slug</TableHead>
-                  <TableHead>Status</TableHead>
-                  <TableHead>Role</TableHead>
-                  <TableHead className="hidden lg:table-cell">Dates</TableHead>
-                  <TableHead className="text-right">Actions</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {filteredFests.map((item) => {
-                  const isSelected = currentWorkspace === item.slug;
-                  const canDelete =
-                    item.is_owner || item.permissions.includes("fest.delete");
-                  const logoSrc = resolveMediaUrl(item.logo_url);
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          {filteredFests.map((item) => {
+            const isCurrent = currentWorkspace === item.slug;
+            const isOpening = selectingSlug === item.slug;
+            const canDelete =
+              item.is_owner || item.permissions.includes("fest.delete");
+            const logoSrc = resolveMediaUrl(item.logo_url);
 
-                  const rowActions: ActionMenuItem[] = [
-                    {
-                      label:
-                        selectingSlug === item.slug
-                          ? "Opening..."
-                          : "Open workspace",
-                      icon: ArrowRight,
-                      disabled: selectingSlug === item.slug,
-                      onClick: () => void handleOpenFest(item.slug),
-                    },
-                  ];
-                  if (canDelete) {
-                    rowActions.push({
-                      label: "Delete fest",
-                      icon: Trash2,
-                      variant: "danger",
-                      onClick: () => {
-                        setDeleteConfirmName("");
-                        setDeletingFest(item);
-                      },
-                    });
+            const cardActions: ActionMenuItem[] = [
+              {
+                label: isOpening ? "Opening..." : "Open workspace",
+                icon: ArrowRight,
+                disabled: Boolean(selectingSlug),
+                onClick: () => void handleOpenFest(item.slug),
+              },
+            ];
+            if (canDelete) {
+              cardActions.push({
+                label: "Delete fest",
+                icon: Trash2,
+                variant: "danger",
+                onClick: () => {
+                  setDeleteConfirmName("");
+                  setDeletingFest(item);
+                },
+              });
+            }
+
+            return (
+              <div
+                key={item.id}
+                role="button"
+                tabIndex={0}
+                onClick={() => void handleOpenFest(item.slug)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    void handleOpenFest(item.slug);
                   }
+                }}
+                aria-busy={isOpening}
+                className={`group flex flex-col justify-between rounded-[14px] border bg-[var(--card-solid)] p-4 shadow-[var(--shadow-card)] transition-[border-color,background-color,box-shadow,transform] duration-150 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-blue)]/40 active:scale-[0.99] ${
+                  isCurrent
+                    ? "border-[var(--color-blue)]/40 bg-[var(--card-solid)]"
+                    : "border-[var(--card-line)] hover:border-[var(--ink-tertiary)]/50 hover:bg-[var(--card-solid-subtle)]/40"
+                } ${item.status === "archived" ? "opacity-80 hover:opacity-100" : ""}`}
+              >
+                <div className="space-y-3.5">
+                  {/* Top row: Logo/Monogram + Name + Action Menu */}
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-[10px] border border-[var(--card-line)] bg-[var(--card-solid-subtle)] text-xs font-bold tracking-tight text-[var(--ink-primary)]">
+                        {logoSrc ? (
+                          // eslint-disable-next-line @next/next/no-img-element
+                          <img
+                            src={logoSrc}
+                            alt={`${item.name} logo`}
+                            className="h-full w-full object-cover"
+                          />
+                        ) : (
+                          <span>{getFestInitials(item.name)}</span>
+                        )}
+                      </div>
+                      <div className="min-w-0">
+                        <h2 className="text-sm font-semibold tracking-tight text-[var(--ink-primary)] truncate group-hover:text-[var(--color-blue)] transition-colors">
+                          {item.name}
+                        </h2>
+                        <p className="text-[11px] font-mono text-[var(--ink-tertiary)] truncate">
+                          {item.slug}
+                        </p>
+                      </div>
+                    </div>
 
-                  return (
-                    <TableRow
-                      key={item.id}
-                      onClick={() => void handleOpenFest(item.slug)}
-                      className={`group cursor-pointer ${
-                        isSelected ? "bg-[var(--card-solid-subtle)]" : ""
-                      }`}
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      onKeyDown={(e) => e.stopPropagation()}
+                      className="shrink-0"
                     >
-                      {/* Fest Identity */}
-                      <TableCell>
-                        <div className="flex items-center gap-3 min-w-0">
-                          <div className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-[8px] border border-[var(--card-line)] bg-[var(--card-solid-subtle)]">
-                            {logoSrc ? (
-                              // eslint-disable-next-line @next/next/no-img-element
-                              <img
-                                src={logoSrc}
-                                alt={`${item.name} logo`}
-                                className="h-full w-full object-cover"
-                              />
-                            ) : (
-                              <Calendar className="h-4 w-4 text-[var(--ink-secondary)]" />
-                            )}
-                          </div>
-                          <div className="min-w-0">
-                            <span className="text-sm font-semibold text-[var(--ink-primary)] truncate group-hover:text-[var(--color-blue)] transition-colors block">
-                              {item.name}
-                            </span>
-                            <p className="text-xs text-[var(--ink-tertiary)] sm:hidden font-mono mt-0.5 truncate">
-                              {item.slug}
-                            </p>
-                          </div>
-                        </div>
-                      </TableCell>
+                      <ActionMenu
+                        items={cardActions}
+                        label={`Actions for ${item.name}`}
+                      />
+                    </div>
+                  </div>
 
-                      {/* Slug */}
-                      <TableCell className="hidden sm:table-cell font-mono text-xs text-[var(--ink-secondary)] whitespace-nowrap">
-                        {item.slug}
-                      </TableCell>
+                  {/* Badges */}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {renderStatusBadge(item.status)}
+                    {renderRoleBadge(item)}
+                    {isCurrent && (
+                      <Badge variant="subtle" size="sm">
+                        Current
+                      </Badge>
+                    )}
+                  </div>
+                </div>
 
-                      {/* Status */}
-                      <TableCell className="whitespace-nowrap">
-                        {renderStatusBadge(item.status)}
-                      </TableCell>
+                {/* Footer: Dates + Open Indicator */}
+                <div className="mt-4 pt-3 border-t border-[var(--card-line)] flex items-center justify-between gap-2 text-xs text-[var(--ink-secondary)]">
+                  <span className="inline-flex items-center gap-1.5 min-w-0 truncate tabular-nums">
+                    <Calendar className="h-3.5 w-3.5 shrink-0 text-[var(--ink-tertiary)]" />
+                    <span className="truncate">
+                      {formatDateRange(item.start_date, item.end_date)}
+                    </span>
+                  </span>
 
-                      {/* Role */}
-                      <TableCell className="whitespace-nowrap">
-                        {renderRoleBadge(item)}
-                      </TableCell>
-
-                      {/* Dates */}
-                      <TableCell className="hidden lg:table-cell text-xs tabular-nums text-[var(--ink-secondary)] whitespace-nowrap">
-                        {formatDateRange(item.start_date, item.end_date)}
-                      </TableCell>
-
-                      {/* Actions */}
-                      <TableCell
-                        className="text-right whitespace-nowrap"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <ActionMenu
-                          items={rowActions}
-                          label={`Actions for ${item.name}`}
-                        />
-                      </TableCell>
-                    </TableRow>
-                  );
-                })}
-              </TableBody>
-            </Table>
-          </div>
-        )}
-      </div>
+                  <span className="inline-flex items-center gap-1 shrink-0 font-medium text-[var(--ink-tertiary)] group-hover:text-[var(--ink-primary)] transition-colors">
+                    {isOpening ? (
+                      <>
+                        <Spinner size="sm" />
+                        <span>Opening</span>
+                      </>
+                    ) : (
+                      <>
+                        <span>Open</span>
+                        <ArrowRight className="h-3.5 w-3.5 transition-transform duration-150 group-hover:translate-x-0.5" />
+                      </>
+                    )}
+                  </span>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
 
       {/* Step-wise Create Fest Modal */}
       <CreateFestModal

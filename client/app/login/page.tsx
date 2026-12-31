@@ -57,23 +57,20 @@ function LoginContent() {
         <Card>
           <CardHeader className="pb-4">
             <CardTitle className="text-xl font-bold tracking-tight text-[var(--ink-primary)]">
-              Sign in
+              Log in to Cadence
             </CardTitle>
-            <CardDescription className="text-xs text-[var(--ink-secondary)] mt-1">
-              Sign in to access Cadence.
+            <CardDescription className="text-xs text-[var(--ink-secondary)]">
+              Campus fest operations, ticketing, and judging.
             </CardDescription>
-            <p className="text-xs text-[var(--ink-secondary)] mt-3 rounded-[10px] border border-[var(--card-line)] bg-[var(--card-solid-subtle)] p-2.5">
-              Sign in with your account to open your workspace or choose a fest.
-            </p>
           </CardHeader>
 
-          <CardContent className="space-y-4">
-            {errorMessage && (
-              <Alert variant="error" title="Sign in failed">
+          {errorMessage && (
+            <CardContent className="space-y-4">
+              <Alert variant="error" title="Sign-in failed">
                 {errorMessage}
               </Alert>
-            )}
-          </CardContent>
+            </CardContent>
+          )}
 
           <CardFooter className="flex flex-col gap-3 pt-1">
             <Button
@@ -83,8 +80,11 @@ function LoginContent() {
               isLoading={isRedirecting}
               onClick={handleSignIn}
             >
-              <span>Sign in</span>
+              <span>
+                {isRedirecting ? "Redirecting to SSO..." : "Continue with Kael SSO"}
+              </span>
             </Button>
+
           </CardFooter>
         </Card>
       </div>

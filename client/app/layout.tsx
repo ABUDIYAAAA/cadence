@@ -64,12 +64,12 @@ export default function RootLayout({
         <QueryProvider>
           <AuthProvider>
             <ToastProvider>
-              <Suspense fallback={<header className="app-header h-14" />}>
+              <Suspense fallback={<header className="app-header h-12" />}>
                 <Navbar />
               </Suspense>
               <Suspense
                 fallback={
-                  <main className="flex-1 min-h-[calc(100vh-3.5rem)]" />
+                  <main className="flex-1 min-h-[calc(100vh-3rem)]" />
                 }
               >
                 <AppShell>{children}</AppShell>

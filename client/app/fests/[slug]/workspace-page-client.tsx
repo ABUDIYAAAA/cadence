@@ -1,10 +1,10 @@
 "use client";
 
-import React from "react";
+import React, { useEffect } from "react";
 import Link from "next/link";
-import { ArrowLeft, FileText, Shield, Users } from "lucide-react";
+import { useRouter } from "next/navigation";
+import { ArrowLeft } from "lucide-react";
 import { useFestWorkspace } from "@/providers/fest-workspace-provider";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -13,71 +13,38 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import { SkeletonCard } from "@/components/ui/skeleton";
 
 export default function WorkspacePageClient() {
-  const {
-    slug,
-    fest,
-    isOwner,
-    isOrganiser,
-    groups,
-    canReadMembers,
-    canReadRoles,
-    canReadAuditLogs,
-  } = useFestWorkspace();
+  const router = useRouter();
+  const { slug, fest, isLoading, canReadMembers } = useFestWorkspace();
 
-  const roleLabel = isOwner
-    ? "Owner"
-    : isOrganiser
-      ? "Organiser"
-      : groups[0] || "Member";
+  useEffect(() => {
+    if (!isLoading && canReadMembers) {
+      router.replace(`/fests/${encodeURIComponent(slug)}/members`);
+    }
+  }, [isLoading, canReadMembers, slug, router]);
+
+  if (isLoading || canReadMembers) {
+    return (
+      <div className="mx-auto max-w-2xl py-6 font-sans">
+        <SkeletonCard />
+      </div>
+    );
+  }
 
   return (
-    <div className="mx-auto max-w-2xl py-6 font-sans">
+    <div className="mx-auto max-w-md py-10 font-sans">
       <Card>
         <CardHeader>
-          <div className="flex flex-wrap items-center gap-2">
-            <CardTitle className="text-lg font-bold tracking-tight text-[var(--ink-primary)]">
-              {fest?.name || slug}
-            </CardTitle>
-            <Badge
-              variant={isOwner ? "blue" : isOrganiser ? "emerald" : "subtle"}
-              size="sm"
-              className="capitalize"
-            >
-              {roleLabel}
-            </Badge>
-          </div>
+          <CardTitle className="text-base font-semibold tracking-tight text-[var(--ink-primary)]">
+            {fest?.name || slug}
+          </CardTitle>
           <CardDescription className="text-xs text-[var(--ink-secondary)]">
-            Workspace <span className="font-mono">{slug}</span> is connected.
-            More modules will be wired up here as backend endpoints land.
+            You don&apos;t have access to view members in this workspace.
           </CardDescription>
         </CardHeader>
-        <CardContent className="flex flex-wrap items-center gap-2">
-          {canReadMembers && (
-            <Link href={`/fests/${encodeURIComponent(slug)}/members`}>
-              <Button variant="primary" size="sm" className="gap-1.5 text-xs">
-                <Users className="h-3.5 w-3.5" />
-                <span>Members</span>
-              </Button>
-            </Link>
-          )}
-          {canReadRoles && (
-            <Link href={`/fests/${encodeURIComponent(slug)}/roles`}>
-              <Button variant="outline" size="sm" className="gap-1.5 text-xs">
-                <Shield className="h-3.5 w-3.5" />
-                <span>Roles</span>
-              </Button>
-            </Link>
-          )}
-          {canReadAuditLogs && (
-            <Link href={`/fests/${encodeURIComponent(slug)}/audit`}>
-              <Button variant="outline" size="sm" className="gap-1.5 text-xs">
-                <FileText className="h-3.5 w-3.5" />
-                <span>Audit Logs</span>
-              </Button>
-            </Link>
-          )}
+        <CardContent>
           <Link href="/fests">
             <Button variant="outline" size="sm" className="gap-1.5 text-xs">
               <ArrowLeft className="h-3.5 w-3.5" />

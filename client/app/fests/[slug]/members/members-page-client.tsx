@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useMemo, useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   ArrowLeftRight,
@@ -19,7 +20,6 @@ import { useTransferFestOwnership } from "@/hooks/fests/use-fests";
 import { useFestGroups } from "@/hooks/fests/use-fest-roles";
 import {
   useAddFestMember,
-  useBulkAddFestMembers,
   useFestMembers,
   useRemoveFestMember,
   useUpdateFestMemberRoles,
@@ -48,7 +48,6 @@ import {
   RemoveMemberDialog,
   TransferOwnershipDialog,
 } from "@/components/fests/member-dialogs";
-import { BulkImportMembersDialog } from "@/components/fests/bulk-import-members-dialog";
 
 function MembersTableSkeleton() {
   return (
@@ -148,7 +147,6 @@ export default function MembersPageClient() {
   });
 
   const addMember = useAddFestMember(slug);
-  const bulkAddMembers = useBulkAddFestMembers(slug);
   const updateMemberRoles = useUpdateFestMemberRoles(slug);
   const removeMember = useRemoveFestMember(slug);
   const transferOwnership = useTransferFestOwnership(slug);
@@ -158,7 +156,6 @@ export default function MembersPageClient() {
   const [statusFilter, setStatusFilter] = useState<"" | "active" | "pending">("");
 
   const [addOpen, setAddOpen] = useState(false);
-  const [bulkOpen, setBulkOpen] = useState(false);
   const [editingMember, setEditingMember] = useState<MemberResponse | null>(null);
   const [removingMember, setRemovingMember] = useState<MemberResponse | null>(null);
   const [transferTarget, setTransferTarget] = useState<MemberResponse | null>(null);
@@ -265,15 +262,16 @@ export default function MembersPageClient() {
 
           {canAddMembers && (
             <>
-              <Button
-                variant="outline"
-                size="sm"
-                className="h-9 px-3 text-xs gap-1.5"
-                onClick={() => setBulkOpen(true)}
-              >
-                <Upload className="h-3.5 w-3.5" />
-                <span>Bulk Add</span>
-              </Button>
+              <Link href={`/fests/${encodeURIComponent(slug)}/members/import`}>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-9 px-3 text-xs gap-1.5"
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  <span>Bulk Add</span>
+                </Button>
+              </Link>
 
               <Button
                 variant="primary"
@@ -570,15 +568,6 @@ export default function MembersPageClient() {
         groups={groups}
         onSubmit={handleAddMember}
         isPending={addMember.isPending}
-      />
-
-      <BulkImportMembersDialog
-        open={bulkOpen}
-        onClose={() => setBulkOpen(false)}
-        groups={groups}
-        existingEmails={members.map((m) => m.email)}
-        onSubmit={(payload) => bulkAddMembers.mutateAsync(payload)}
-        isPending={bulkAddMembers.isPending}
       />
 
       <EditMemberRolesDialog

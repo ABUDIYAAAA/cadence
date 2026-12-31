@@ -3,7 +3,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRight,
-  Check,
   CheckCircle2,
   ImagePlus,
   Mail,
@@ -29,6 +28,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Select } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 
 const MAX_LOGO_BYTES = 10 * 1024 * 1024; // 10 MB (matches backend media.MaxUploadBytes)
@@ -88,6 +88,7 @@ export function CreateFestModal({
 
   // Step 2 fields
   const [inviteEmail, setInviteEmail] = useState("");
+  const [inviteName, setInviteName] = useState("");
   const [selectedGroupIds, setSelectedGroupIds] = useState<string[] | null>(null);
   const [inviteError, setInviteError] = useState<string | null>(null);
   const [isFinishing, setIsFinishing] = useState(false);
@@ -164,6 +165,7 @@ export function CreateFestModal({
     setFieldErrors({});
     setIsSubmittingStep1(false);
     setInviteEmail("");
+    setInviteName("");
     setSelectedGroupIds(null);
     setInviteError(null);
     setIsFinishing(false);
@@ -258,15 +260,6 @@ export function CreateFestModal({
     }
   };
 
-  const toggleGroup = (groupId: string) => {
-    setSelectedGroupIds((prev) => {
-      const current = prev ?? activeGroupIds;
-      return current.includes(groupId)
-        ? current.filter((id) => id !== groupId)
-        : [...current, groupId];
-    });
-  };
-
   const handleInviteSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!createdFest) return;
@@ -277,13 +270,20 @@ export function CreateFestModal({
       setInviteError("Please enter a valid email address.");
       return;
     }
+    const displayName = inviteName.trim();
+    if (!displayName) {
+      setInviteError("Please enter a display name.");
+      return;
+    }
 
     try {
       await addMemberMutation.mutateAsync({
         email,
+        name: displayName,
         role_ids: activeGroupIds.length > 0 ? activeGroupIds : undefined,
       });
       setInviteEmail("");
+      setInviteName("");
       toast.success(`Invited ${email}`, "Teammate added");
     } catch (err) {
       setInviteError(apiErrorMessage(err, "Failed to invite teammate."));
@@ -324,11 +324,18 @@ export function CreateFestModal({
           setInviteError("Please enter a valid email address.");
           return;
         }
+        const pendingName = inviteName.trim();
+        if (!pendingName) {
+          setInviteError("Please enter a display name.");
+          return;
+        }
         await addMemberMutation.mutateAsync({
           email: pendingEmail,
+          name: pendingName,
           role_ids: activeGroupIds.length > 0 ? activeGroupIds : undefined,
         });
         setInviteEmail("");
+        setInviteName("");
         toast.success(`Invited ${pendingEmail}`, "Teammate added");
       }
 
@@ -625,20 +632,31 @@ export function CreateFestModal({
               </Alert>
             )}
 
-            <div className="flex items-end gap-2">
-              <div className="flex-1">
-                <Input
-                  label="Teammate Email"
-                  type="email"
-                  placeholder="teammate@college.edu"
-                  value={inviteEmail}
-                  onChange={(e) => {
-                    setInviteEmail(e.target.value);
-                    if (inviteError) setInviteError(null);
-                  }}
-                  disabled={addMemberMutation.isPending}
-                />
-              </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <Input
+                label="Teammate Email *"
+                type="email"
+                placeholder="teammate@college.edu"
+                value={inviteEmail}
+                onChange={(e) => {
+                  setInviteEmail(e.target.value);
+                  if (inviteError) setInviteError(null);
+                }}
+                disabled={addMemberMutation.isPending}
+              />
+              <Input
+                label="Display Name *"
+                placeholder="Full name"
+                value={inviteName}
+                onChange={(e) => {
+                  setInviteName(e.target.value);
+                  if (inviteError) setInviteError(null);
+                }}
+                disabled={addMemberMutation.isPending}
+              />
+            </div>
+
+            <div className="flex justify-end">
               <Button
                 type="submit"
                 variant="primary"
@@ -652,39 +670,32 @@ export function CreateFestModal({
             </div>
 
             <div className="space-y-1.5">
-              <span className="block text-xs font-medium text-[var(--ink-secondary)]">
-                Assign role group
-              </span>
               {loadingGroups ? (
                 <div className="flex items-center gap-2 text-[11px] text-[var(--ink-tertiary)] py-1">
                   <Spinner size="sm" />
-                  <span>Loading groups...</span>
+                  <span>Loading roles...</span>
                 </div>
               ) : assignableGroups.length === 0 ? (
                 <p className="text-[11px] text-[var(--ink-tertiary)]">
                   Default member access will be assigned.
                 </p>
               ) : (
-                <div className="flex flex-wrap gap-1.5">
-                  {assignableGroups.map((group) => {
-                    const selected = activeGroupIds.includes(group.id);
-                    return (
-                      <button
-                        key={group.id}
-                        type="button"
-                        onClick={() => toggleGroup(group.id)}
-                        className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium capitalize transition-colors cursor-pointer ${
-                          selected
-                            ? "border-[var(--color-blue)] bg-[var(--color-blue)]/10 text-[var(--color-blue)]"
-                            : "border-[var(--card-line)] bg-[var(--card-solid-subtle)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
-                        }`}
-                      >
-                        {selected && <Check className="h-3 w-3" />}
-                        <span>{group.name}</span>
-                      </button>
-                    );
-                  })}
-                </div>
+                <Select
+                  label="Role"
+                  value={activeGroupIds[0] ?? ""}
+                  onChange={(e) => {
+                    if (e.target.value) {
+                      setSelectedGroupIds([e.target.value]);
+                    }
+                  }}
+                  options={assignableGroups.map((group) => ({
+                    value: group.id,
+                    label:
+                      group.name.charAt(0).toUpperCase() + group.name.slice(1),
+                  }))}
+                  placeholder="Select a role"
+                  className="h-9 text-xs"
+                />
               )}
             </div>
           </form>

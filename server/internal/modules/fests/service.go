@@ -19,6 +19,7 @@ var (
 	ErrInvalidFestName    = errors.New("fest name must be between 2 and 200 characters")
 	ErrInvalidDates       = errors.New("end_date must be on or after start_date")
 	ErrInvalidEmail       = errors.New("valid email address is required")
+	ErrInvalidName        = errors.New("display name is required")
 	ErrMediaNotConfigured = errors.New("media storage is not configured")
 	ErrInvalidImageType   = errors.New("logo must be a JPEG, PNG, or WebP image")
 	ErrImageTooLarge      = errors.New("logo exceeds maximum size of 10 MB")
@@ -380,15 +381,17 @@ func (s *Service) AddMember(ctx context.Context, slug, userID string, req AddMem
 	if err != nil || parsed.Address == "" {
 		return nil, ErrInvalidEmail
 	}
-	var invitedName *string
-	if req.Name != nil {
-		if trimmed := strings.TrimSpace(*req.Name); trimmed != "" {
-			if len(trimmed) > 255 {
-				trimmed = trimmed[:255]
-			}
-			invitedName = &trimmed
-		}
+	if req.Name == nil {
+		return nil, ErrInvalidName
 	}
+	trimmedName := strings.TrimSpace(*req.Name)
+	if trimmedName == "" {
+		return nil, ErrInvalidName
+	}
+	if len(trimmedName) > 255 {
+		trimmedName = trimmedName[:255]
+	}
+	invitedName := &trimmedName
 	roleIDs, err := resolveSingleRoleIDs(req.RoleID, req.RoleIDs, req.GroupIDs)
 	if err != nil {
 		return nil, err
@@ -434,13 +437,19 @@ func (s *Service) BulkAddMembers(ctx context.Context, slug, userID string, req B
 			})
 			continue
 		}
-		var invitedName *string
-		if trimmed := strings.TrimSpace(item.Name); trimmed != "" {
-			if len(trimmed) > 255 {
-				trimmed = trimmed[:255]
-			}
-			invitedName = &trimmed
+		trimmedName := strings.TrimSpace(item.Name)
+		if trimmedName == "" {
+			preErrors = append(preErrors, BulkAddMemberError{
+				Index:  i,
+				Email:  item.Email,
+				Reason: ErrInvalidName.Error(),
+			})
+			continue
 		}
+		if len(trimmedName) > 255 {
+			trimmedName = trimmedName[:255]
+		}
+		invitedName := &trimmedName
 		roleIDs, err := resolveSingleRoleIDs(item.RoleID, item.RoleIDs, item.GroupIDs)
 		if err != nil {
 			preErrors = append(preErrors, BulkAddMemberError{

@@ -1,7 +1,6 @@
 "use client";
 
 import React, { useMemo, useState } from "react";
-import { Check } from "lucide-react";
 import type {
   AddMemberRequest,
   GroupResponse,
@@ -12,6 +11,7 @@ import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Select } from "@/components/ui/select";
 
 function isOwnerGroup(g: GroupResponse): boolean {
   return g.is_system && g.name === "owner";
@@ -28,7 +28,7 @@ function RoleGroupPicker({
   selectedIds,
   onToggle,
   disabled,
-  label = "Assign role groups",
+  label = "Role",
 }: {
   groups: GroupResponse[];
   selectedIds: string[];
@@ -36,39 +36,44 @@ function RoleGroupPicker({
   disabled?: boolean;
   label?: string;
 }) {
-  return (
-    <div className="space-y-1.5">
-      <span className="block text-xs font-semibold text-[var(--ink-primary)]">
-        {label}
-      </span>
-      {groups.length === 0 ? (
+  const options = useMemo(
+    () =>
+      groups.map((group) => ({
+        value: group.id,
+        label: group.name.charAt(0).toUpperCase() + group.name.slice(1),
+      })),
+    [groups]
+  );
+
+  const selectedValue = selectedIds[0] ?? "";
+
+  if (groups.length === 0) {
+    return (
+      <div className="space-y-1.5">
+        <span className="block text-xs font-semibold text-[var(--ink-primary)]">
+          {label}
+        </span>
         <p className="text-[11px] text-[var(--ink-tertiary)]">
-          No assignable groups available.
+          No assignable roles available.
         </p>
-      ) : (
-        <div className="flex flex-wrap gap-1.5">
-          {groups.map((group) => {
-            const selected = selectedIds.includes(group.id);
-            return (
-              <button
-                key={group.id}
-                type="button"
-                disabled={disabled}
-                onClick={() => onToggle(group.id)}
-                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium capitalize transition-colors cursor-pointer disabled:opacity-50 ${
-                  selected
-                    ? "border-[var(--color-blue)] bg-[var(--color-blue)]/10 text-[var(--color-blue)]"
-                    : "border-[var(--card-line)] bg-[var(--card-solid-subtle)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
-                }`}
-              >
-                {selected && <Check className="h-3 w-3" />}
-                <span>{group.name}</span>
-              </button>
-            );
-          })}
-        </div>
-      )}
-    </div>
+      </div>
+    );
+  }
+
+  return (
+    <Select
+      label={label}
+      value={selectedValue}
+      onChange={(e) => {
+        if (e.target.value) {
+          onToggle(e.target.value);
+        }
+      }}
+      options={options}
+      placeholder="Select a role"
+      disabled={disabled}
+      className="h-9 text-xs"
+    />
   );
 }
 
@@ -118,12 +123,7 @@ export function AddMemberDialog({
   };
 
   const toggleGroup = (id: string) => {
-    setSelectedIds((prev) => {
-      const current = prev ?? activeIds;
-      return current.includes(id)
-        ? current.filter((x) => x !== id)
-        : [...current, id];
-    });
+    setSelectedIds([id]);
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -136,10 +136,16 @@ export function AddMemberDialog({
       return;
     }
 
+    const trimmedName = name.trim();
+    if (!trimmedName) {
+      setError("Please enter a display name.");
+      return;
+    }
+
     try {
       await onSubmit({
         email: trimmedEmail,
-        name: name.trim() || undefined,
+        name: trimmedName,
         role_ids: activeIds.length > 0 ? activeIds : undefined,
       });
       reset();
@@ -203,11 +209,15 @@ export function AddMemberDialog({
         />
 
         <Input
-          label="Name (optional)"
-          placeholder="Display name for pending invite"
+          label="Name *"
+          placeholder="Display name"
           value={name}
-          onChange={(e) => setName(e.target.value)}
+          onChange={(e) => {
+            setName(e.target.value);
+            if (error) setError(null);
+          }}
           disabled={isPending}
+          required
         />
 
         <RoleGroupPicker
@@ -261,12 +271,7 @@ export function EditMemberRolesDialog({
 
   const toggleGroup = (id: string) => {
     setError(null);
-    setSelectedIds((prev) => {
-      const current = prev ?? activeIds;
-      return current.includes(id)
-        ? current.filter((x) => x !== id)
-        : [...current, id];
-    });
+    setSelectedIds([id]);
   };
 
   const handleSave = async () => {

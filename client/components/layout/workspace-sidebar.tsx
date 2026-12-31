@@ -5,6 +5,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
   Calendar,
+  CalendarDays,
   ChevronDown,
   ChevronUp,
   FileText,
@@ -381,6 +382,7 @@ export function WorkspaceSidebar() {
     groups,
     canReadMembers,
     canReadRoles,
+    canReadEvents,
     canReadAuditLogs,
   } = useFestWorkspace();
 
@@ -447,6 +449,13 @@ export function WorkspaceSidebar() {
 
   const trailingItems = useMemo<NavItem[]>(() => {
     const items: NavItem[] = [];
+    if (canReadEvents) {
+      items.push({
+        label: "Events",
+        href: `${baseHref}/events`,
+        icon: CalendarDays,
+      });
+    }
     if (canReadAuditLogs) {
       items.push({
         label: "Audit Logs",
@@ -455,7 +464,7 @@ export function WorkspaceSidebar() {
       });
     }
     return items;
-  }, [baseHref, canReadAuditLogs]);
+  }, [baseHref, canReadEvents, canReadAuditLogs]);
 
   const activeHref = useMemo(() => {
     const allItems = [

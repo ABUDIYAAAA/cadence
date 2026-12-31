@@ -5,7 +5,6 @@ import {
   AlertCircle,
   Check,
   CheckCircle2,
-  Download,
   FileSpreadsheet,
   Upload,
   XCircle,
@@ -216,26 +215,6 @@ export function BulkImportMembersDialog({
       }
     };
     reader.readAsText(file);
-  };
-
-  const handleDownloadSample = () => {
-    const sampleRole =
-      assignableGroups.find((g) => g.is_organiser)?.name ??
-      assignableGroups[0]?.name ??
-      "organiser";
-    const sample = [
-      "Email Address,Full Name,Role",
-      `alice@college.edu,Alice Smith,${sampleRole}`,
-      "bob@college.edu,Bob Jones,volunteer",
-      "charlie@college.edu,Charlie Brown,",
-    ].join("\n");
-    const blob = new Blob([sample], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "fest-members-sample.csv";
-    a.click();
-    URL.revokeObjectURL(url);
   };
 
   const toggleDefaultRole = (id: string) => {
@@ -546,16 +525,6 @@ export function BulkImportMembersDialog({
                 >
                   <Upload className="h-3.5 w-3.5" />
                   <span>{fileName ? "Replace CSV" : "Upload CSV"}</span>
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  onClick={handleDownloadSample}
-                  className="h-8 text-xs gap-1.5 text-[var(--ink-secondary)]"
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  <span>Sample CSV</span>
                 </Button>
               </div>
 

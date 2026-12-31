@@ -652,6 +652,7 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		errors.Is(err, ErrReservedSlug),
 		errors.Is(err, ErrInvalidDates),
 		errors.Is(err, ErrInvalidEmail),
+		errors.Is(err, ErrInvalidName),
 		errors.Is(err, ErrInvalidGroup),
 		errors.Is(err, ErrInvalidImageType),
 		errors.Is(err, media.ErrInvalidImageType),

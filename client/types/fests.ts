@@ -15,6 +15,10 @@ export type FestPermission =
   | "fest.roles.create"
   | "fest.roles.update"
   | "fest.roles.delete"
+  | "fest.events.read"
+  | "fest.events.create"
+  | "fest.events.update"
+  | "fest.events.delete"
   | "fest.audit.read"
   | (string & {});
 

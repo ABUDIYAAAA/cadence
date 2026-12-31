@@ -19,6 +19,7 @@ import (
 	"devclubxnst.com/cadence/internal/modules/fests"
 	"devclubxnst.com/cadence/internal/modules/notifications"
 	"devclubxnst.com/cadence/internal/outbox"
+	"devclubxnst.com/cadence/internal/realtime"
 	"devclubxnst.com/cadence/internal/storage"
 	"devclubxnst.com/cadence/internal/worker"
 	"devclubxnst.com/cadence/pkg/amqpqueue"
@@ -88,22 +89,6 @@ func main() {
 	}
 	defer func() { _ = mediaBroker.Close() }()
 
-	reg := worker.NewRegistry()
-	reg.Register(outbox.NewRelay(
-		dbPool,
-		map[string]amqpqueue.Broker{
-			audit.QueueName: auditBroker,
-			media.QueueName: mediaBroker,
-		},
-		outbox.RelayConfig{
-			PollInterval: cfg.OutboxPollInterval,
-			BatchSize:    cfg.OutboxBatchSize,
-			Retention:    cfg.OutboxRetention,
-			Logger:       appLogger.With(slog.String("component", "outbox_relay")),
-		},
-	))
-	reg.Register(audit.NewWorker(auditBroker, audit.NewRepository(dbPool), concurrency, appLogger))
-
 	chatNotifBroker, err := amqpqueue.NewAMQPBroker(amqpqueue.Config{
 		URL:            cfg.RabbitMQURL,
 		QueueName:      chat.NotificationQueueName,
@@ -119,10 +104,48 @@ func main() {
 	}
 	defer func() { _ = chatNotifBroker.Close() }()
 
-	notifService := notifications.NewService(notifications.NewRepository(dbPool), nil, appLogger)
+	reg := worker.NewRegistry()
+	reg.Register(outbox.NewRelay(
+		dbPool,
+		map[string]amqpqueue.Broker{
+			audit.QueueName:            auditBroker,
+			media.QueueName:            mediaBroker,
+			chat.NotificationQueueName: chatNotifBroker,
+		},
+		outbox.RelayConfig{
+			PollInterval: cfg.OutboxPollInterval,
+			BatchSize:    cfg.OutboxBatchSize,
+			Retention:    cfg.OutboxRetention,
+			Logger:       appLogger.With(slog.String("component", "outbox_relay")),
+		},
+	))
+	reg.Register(audit.NewWorker(auditBroker, audit.NewRepository(dbPool), concurrency, appLogger))
+
+	chatFestsRepo := fests.NewRepository(dbPool, nil, nil)
+	chatEventsRepo := events.NewRepository(dbPool, nil, nil)
+	chatRepo := chat.NewRepository(dbPool, nil).WithAudience(chatFestsRepo, chatEventsRepo)
+
+	// Publish-only Redis Pub/Sub broker so worker-delivered notifications push live over API WebSockets.
+	var notifPublisher notifications.Publisher
+	if cfg.RedisURL != "" {
+		redisClient, rErr := database.NewRedisClientWithOptions(ctx, cfg.RedisURL, database.RedisPoolOptions{
+			PoolSize:        5,
+			MinIdleConns:    1,
+			SkipInitialPing: true,
+		})
+		if rErr != nil {
+			appLogger.Warn("worker redis publisher disabled; notifications will persist without live WS push", slog.Any("error", rErr))
+		} else {
+			defer func() { _ = redisClient.Close() }()
+			notifPublisher = realtime.NewEnvelopePublisher(realtime.NewRedisBroker(redisClient, appLogger))
+			appLogger.Info("worker realtime Redis publisher enabled")
+		}
+	}
+
+	notifService := notifications.NewService(notifications.NewRepository(dbPool), notifPublisher, appLogger)
 	reg.Register(chat.NewWorker(
 		chatNotifBroker,
-		chat.NewRepository(dbPool, nil),
+		chatRepo,
 		func(notifyCtx context.Context, job chat.NotificationJob, userID, mentionKind string) error {
 			_, sendErr := notifService.SendChatMention(notifyCtx, userID, job.FestID, notifications.ChatMentionMetadata{
 				ChannelID:   job.ChannelID,

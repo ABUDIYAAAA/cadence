@@ -3,7 +3,6 @@ package bootstrap
 import (
 	"context"
 	"crypto/subtle"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -33,7 +32,6 @@ import (
 	"devclubxnst.com/cadence/internal/ratelimit"
 	"devclubxnst.com/cadence/internal/realtime"
 	"devclubxnst.com/cadence/internal/storage"
-	"devclubxnst.com/cadence/pkg/amqpqueue"
 	pkgAudit "devclubxnst.com/cadence/pkg/audit"
 	"devclubxnst.com/cadence/pkg/logger"
 	"devclubxnst.com/cadence/pkg/utils"
@@ -312,7 +310,9 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	}, wsBroker)
 	wsHub.StartBroker(ctx)
 
-	chatRepo := chat.NewRepository(dbPool, redisClient)
+	chatRepo := chat.NewRepository(dbPool, redisClient).
+		WithAudience(festsRepo, eventsRepo).
+		WithOutbox(outboxWriter)
 
 	wsAuthorizer := func(authCtx context.Context, userID, topic string) error {
 		prefix, id, ok := realtime.ParseTopic(topic)
@@ -329,13 +329,7 @@ func NewApplication(ctx context.Context) (*Application, error) {
 			if _, err := uuid.Parse(id); err != nil {
 				return fmt.Errorf("invalid fest topic id")
 			}
-			var isMember bool
-			err := dbPool.QueryRow(authCtx, `
-				SELECT EXISTS(
-					SELECT 1 FROM fest_members
-					WHERE fest_id = $1::uuid AND user_id = $2::uuid
-				)
-			`, id, userID).Scan(&isMember)
+			isMember, err := festsRepo.IsMemberUser(authCtx, id, userID)
 			if err != nil || !isMember {
 				return fmt.Errorf("forbidden fest topic")
 			}
@@ -344,15 +338,7 @@ func NewApplication(ctx context.Context) (*Application, error) {
 			if _, err := uuid.Parse(id); err != nil {
 				return fmt.Errorf("invalid event topic id")
 			}
-			var isMember bool
-			err := dbPool.QueryRow(authCtx, `
-				SELECT EXISTS(
-					SELECT 1
-					FROM events e
-					JOIN fest_members fm ON fm.fest_id = e.fest_id
-					WHERE e.id = $1::uuid AND fm.user_id = $2::uuid
-				)
-			`, id, userID).Scan(&isMember)
+			isMember, err := eventsRepo.IsUserMemberOfEventFest(authCtx, id, userID)
 			if err != nil || !isMember {
 				return fmt.Errorf("forbidden event topic")
 			}
@@ -463,60 +449,8 @@ func NewApplication(ctx context.Context) (*Application, error) {
 		}
 	})
 
-	// Mini-Discord Chat module (Postgres source of truth, Redis perm cache/PubSub, RabbitMQ mention fan-out)
+	// Mini-Discord Chat module (Postgres + transactional outbox for mention fan-out, Redis perm cache/PubSub)
 	chatService := chat.NewService(chatRepo, festsService, mediaStore, limiter, wsHub, appLogger)
-	var chatNotifBroker amqpqueue.Broker
-	if cfg.RabbitMQURL != "" {
-		if b, bErr := amqpqueue.NewAMQPBroker(amqpqueue.Config{
-			URL:            cfg.RabbitMQURL,
-			QueueName:      chat.NotificationQueueName,
-			DLQName:        chat.NotificationDLQName,
-			ConsumerPrefix: "api-chat-pub",
-			Prefetch:       1,
-			MaxRetries:     amqpqueue.DefaultMaxRetries,
-			PublishTimeout: 5 * time.Second,
-			Logger:         appLogger.With(slog.String("component", "chat_notif_amqp")),
-		}); bErr != nil {
-			appLogger.Warn("chat notification AMQP publisher unavailable; falling back to async in-process fan-out", slog.Any("error", bErr))
-		} else {
-			chatNotifBroker = b
-		}
-	}
-	chatService.WithNotificationEnqueuer(func(enqCtx context.Context, job chat.NotificationJob) error {
-		if chatNotifBroker != nil && chatNotifBroker.IsHealthy() {
-			payload, mErr := json.Marshal(job)
-			if mErr != nil {
-				return mErr
-			}
-			return chatNotifBroker.Publish(enqCtx, payload)
-		}
-		go func() {
-			bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-			recipients, rErr := chatRepo.ResolveMentionRecipients(bgCtx, job)
-			if rErr != nil {
-				appLogger.Warn("chat mention fallback resolution failed", slog.String("channel_id", job.ChannelID), slog.Any("error", rErr))
-				return
-			}
-			for _, rec := range recipients {
-				if rec.UserID == "" || rec.UserID == job.AuthorID {
-					continue
-				}
-				_, _ = notifService.SendChatMention(bgCtx, rec.UserID, job.FestID, notifications.ChatMentionMetadata{
-					ChannelID:   job.ChannelID,
-					ChannelName: job.ChannelName,
-					MessageID:   job.MessageID,
-					FestSlug:    job.FestSlug,
-					FestName:    job.FestName,
-					AuthorID:    job.AuthorID,
-					AuthorName:  job.AuthorName,
-					MentionKind: rec.Kind,
-					Snippet:     job.Snippet,
-				})
-			}
-		}()
-		return nil
-	})
 	chatHandler := chat.NewHandler(chatService)
 
 	router.Route("/api/v3", func(r chi.Router) {

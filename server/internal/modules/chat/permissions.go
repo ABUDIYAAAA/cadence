@@ -16,6 +16,44 @@ const (
 	permCacheTTL    = 60 * time.Second
 )
 
+// ErrAudienceUnavailable is returned when chat permission resolution is invoked
+// without wiring the fests/events audience seams.
+var ErrAudienceUnavailable = errors.New("chat audience readers are not configured")
+
+// FestAudienceReader is the consumer-defined seam through which chat inspects fest membership,
+// roles, and permissions without querying fests tables directly.
+type FestAudienceReader interface {
+	IsMemberUser(ctx context.Context, festID, userID string) (bool, error)
+	HasMemberPermission(ctx context.Context, festID, userID, permKey string) (bool, error)
+	UserHasAnyRole(ctx context.Context, festID, userID string, roleIDs []string) (bool, error)
+	ListMemberUserIDs(ctx context.Context, festID string) ([]string, error)
+	ListRoleMemberUserIDs(ctx context.Context, festID string, roleIDs []string) ([]string, error)
+	ListPermissionHolderUserIDs(ctx context.Context, festID, permKey string) ([]string, error)
+}
+
+// EventAudienceReader is the consumer-defined seam through which chat inspects event participants,
+// organisers, and POCs without querying events tables directly.
+type EventAudienceReader interface {
+	IsUserInEvent(ctx context.Context, festID, eventID, userID string) (bool, error)
+	IsConfirmedParticipant(ctx context.Context, eventID, userID string) (bool, error)
+	IsEventOrganiser(ctx context.Context, festID, eventID, userID string) (bool, error)
+	ListEventAudienceUserIDs(ctx context.Context, festID, eventID string) ([]string, error)
+	ListConfirmedParticipantUserIDs(ctx context.Context, eventID string) ([]string, error)
+	ListEventOrganiserUserIDs(ctx context.Context, festID, eventID string) ([]string, error)
+}
+
+// MentionRecipient is a single resolved, authorized notification target.
+type MentionRecipient struct {
+	UserID string
+	Kind   string // "user" | "role" | "everyone"
+}
+
+type channelAudienceConfig struct {
+	Channel         Channel
+	Rules           []ChannelRule
+	ExplicitMembers []ChannelMember
+}
+
 func permCacheKey(channelID, userID string) string {
 	return permCachePrefix + channelID + ":" + userID
 }
@@ -61,6 +99,10 @@ func (r *Repository) ResolveAccess(ctx context.Context, fest *fests.Fest, ch *Ch
 }
 
 func (r *Repository) resolveAccessFromDB(ctx context.Context, festID string, ch *Channel, userID string) (ChannelAccess, error) {
+	if r.festAudience == nil || r.eventAudience == nil {
+		return ChannelAccess{}, ErrAudienceUnavailable
+	}
+
 	// 1. Explicit per-user override in chat_channel_members takes highest precedence (after moderator).
 	var override ChannelAccess
 	err := r.db.QueryRow(ctx, `
@@ -79,10 +121,8 @@ func (r *Repository) resolveAccessFromDB(ctx context.Context, festID string, ch 
 
 	// 2. Fest-wide default read flag.
 	if ch.AllowReadAllFest {
-		var isFestMember bool
-		if err := r.db.QueryRow(ctx, `
-			SELECT EXISTS(SELECT 1 FROM fest_members WHERE fest_id = $1 AND user_id = $2::uuid)
-		`, festID, userID).Scan(&isFestMember); err != nil {
+		isFestMember, err := r.festAudience.IsMemberUser(ctx, festID, userID)
+		if err != nil {
 			return ChannelAccess{}, fmt.Errorf("check fest membership for chat: %w", err)
 		}
 		if isFestMember {
@@ -98,9 +138,9 @@ func (r *Repository) resolveAccessFromDB(ctx context.Context, festID string, ch 
 
 	// 3. Event-scoped default: participants, organisers, and POCs of ch.EventID automatically gain access.
 	if ch.ScopeType == ScopeEvent && ch.EventID != nil && *ch.EventID != "" {
-		inEvent, err := r.isUserInEvent(ctx, festID, *ch.EventID, userID)
+		inEvent, err := r.eventAudience.IsUserInEvent(ctx, festID, *ch.EventID, userID)
 		if err != nil {
-			return ChannelAccess{}, err
+			return ChannelAccess{}, fmt.Errorf("check user in event for chat: %w", err)
 		}
 		if inEvent {
 			access.CanRead = true
@@ -114,86 +154,116 @@ func (r *Repository) resolveAccessFromDB(ctx context.Context, festID string, ch 
 	}
 
 	// 4. Dynamic chat_channel_rules (role, event_participants, event_organisers).
-	rows, err := r.db.Query(ctx, `
-		SELECT r.can_read, r.can_send, r.can_mention_everyone
-		FROM chat_channel_rules r
-		WHERE r.channel_id = $1
-		  AND (
-		      (r.target_type = 'role' AND EXISTS (
-		          SELECT 1 FROM fest_members fm
-		          JOIN fest_member_groups fmg ON fmg.member_id = fm.id
-		          WHERE fm.fest_id = $2 AND fm.user_id = $3::uuid AND fmg.group_id = r.target_id
-		      ))
-		      OR (r.target_type = 'event_participants' AND EXISTS (
-		          SELECT 1 FROM event_registrations er
-		          WHERE er.event_id = r.target_id
-		            AND er.status = 'confirmed'
-		            AND (
-		                er.user_id = $3::uuid
-		                OR EXISTS (
-		                    SELECT 1 FROM event_team_members tm
-		                    WHERE tm.team_id = er.team_id AND tm.user_id = $3::uuid
-		                )
-		            )
-		      ))
-		      OR (r.target_type = 'event_organisers' AND EXISTS (
-		          SELECT 1 FROM event_organisers eo
-		          JOIN fest_members fm ON fm.id = eo.member_id
-		          WHERE eo.event_id = r.target_id AND fm.user_id = $3::uuid
-		      ))
-		  )
-	`, ch.ID, festID, userID)
+	rules, err := r.loadChannelRules(ctx, ch.ID)
 	if err != nil {
-		return ChannelAccess{}, fmt.Errorf("evaluate chat channel rules: %w", err)
+		return ChannelAccess{}, err
 	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var cr, cs, cm bool
-		if err := rows.Scan(&cr, &cs, &cm); err != nil {
-			return ChannelAccess{}, fmt.Errorf("scan chat rule access: %w", err)
+	for _, rule := range rules {
+		matched, err := r.userMatchesRule(ctx, festID, userID, rule)
+		if err != nil {
+			return ChannelAccess{}, err
 		}
-		if cr {
+		if !matched {
+			continue
+		}
+		if rule.CanRead {
 			access.CanRead = true
 		}
-		if cs {
+		if rule.CanSend {
 			access.CanSend = true
 		}
-		if cm {
+		if rule.CanMentionEveryone {
 			access.CanMentionEveryone = true
 		}
 	}
-	return access, rows.Err()
+	return access, nil
 }
 
-func (r *Repository) isUserInEvent(ctx context.Context, festID, eventID, userID string) (bool, error) {
-	var ok bool
-	err := r.db.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM event_registrations er
-			WHERE er.event_id = $1::uuid
-			  AND er.status = 'confirmed'
-			  AND (
-			      er.user_id = $3::uuid
-			      OR EXISTS (
-			          SELECT 1 FROM event_team_members tm
-			          WHERE tm.team_id = er.team_id AND tm.user_id = $3::uuid
-			      )
-			  )
-		) OR EXISTS (
-			SELECT 1 FROM event_organisers eo
-			JOIN fest_members fm ON fm.id = eo.member_id
-			WHERE eo.event_id = $1::uuid AND fm.fest_id = $2::uuid AND fm.user_id = $3::uuid
-		) OR EXISTS (
-			SELECT 1 FROM event_pocs ep
-			JOIN fest_members fm ON fm.id = ep.member_id
-			WHERE ep.event_id = $1::uuid AND fm.fest_id = $2::uuid AND fm.user_id = $3::uuid
-		)
-	`, eventID, festID, userID).Scan(&ok)
-	if err != nil {
-		return false, fmt.Errorf("check user in event for chat: %w", err)
+func (r *Repository) userMatchesRule(ctx context.Context, festID, userID string, rule ChannelRule) (bool, error) {
+	switch rule.TargetType {
+	case RuleTargetRole:
+		return r.festAudience.UserHasAnyRole(ctx, festID, userID, []string{rule.TargetID})
+	case RuleTargetEventParticipants:
+		return r.eventAudience.IsConfirmedParticipant(ctx, rule.TargetID, userID)
+	case RuleTargetEventOrganisers:
+		return r.eventAudience.IsEventOrganiser(ctx, festID, rule.TargetID, userID)
+	default:
+		return false, nil
 	}
-	return ok, nil
+}
+
+func (r *Repository) loadChannelRules(ctx context.Context, channelID string) ([]ChannelRule, error) {
+	rows, err := r.db.Query(ctx, `
+		SELECT target_type, target_id::text, can_read, can_send, can_mention_everyone
+		FROM chat_channel_rules
+		WHERE channel_id = $1::uuid
+	`, channelID)
+	if err != nil {
+		return nil, fmt.Errorf("load chat channel rules: %w", err)
+	}
+	defer rows.Close()
+
+	var rules []ChannelRule
+	for rows.Next() {
+		var rule ChannelRule
+		if err := rows.Scan(&rule.TargetType, &rule.TargetID, &rule.CanRead, &rule.CanSend, &rule.CanMentionEveryone); err != nil {
+			return nil, fmt.Errorf("scan chat channel rule: %w", err)
+		}
+		rules = append(rules, rule)
+	}
+	return rules, rows.Err()
+}
+
+func (r *Repository) loadChannelAudienceConfig(ctx context.Context, channelID string) (*channelAudienceConfig, error) {
+	var ch Channel
+	err := r.db.QueryRow(ctx, `
+		SELECT id, fest_id, event_id, slug, name, description, scope_type,
+		       is_archived, allow_read_all_fest, allow_send_all_readers, allow_mention_everyone_readers
+		FROM chat_channels
+		WHERE id = $1::uuid
+	`, channelID).Scan(
+		&ch.ID, &ch.FestID, &ch.EventID, &ch.Slug, &ch.Name, &ch.Description, &ch.ScopeType,
+		&ch.IsArchived, &ch.AllowReadAllFest, &ch.AllowSendAllReaders, &ch.AllowMentionEveryoneReaders,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrChannelNotFound
+		}
+		return nil, fmt.Errorf("load chat channel config: %w", err)
+	}
+
+	rules, err := r.loadChannelRules(ctx, channelID)
+	if err != nil {
+		return nil, err
+	}
+
+	rows, err := r.db.Query(ctx, `
+		SELECT user_id::text, can_read, can_send, can_mention_everyone
+		FROM chat_channel_members
+		WHERE channel_id = $1::uuid
+	`, channelID)
+	if err != nil {
+		return nil, fmt.Errorf("load chat channel members: %w", err)
+	}
+	defer rows.Close()
+
+	var members []ChannelMember
+	for rows.Next() {
+		var m ChannelMember
+		if err := rows.Scan(&m.UserID, &m.CanRead, &m.CanSend, &m.CanMentionEveryone); err != nil {
+			return nil, fmt.Errorf("scan chat channel member: %w", err)
+		}
+		members = append(members, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	return &channelAudienceConfig{
+		Channel:         ch,
+		Rules:           rules,
+		ExplicitMembers: members,
+	}, nil
 }
 
 // InvalidateChannelPermCache drops cached permission entries for a channel when rules/members change.
@@ -228,30 +298,19 @@ func (r *Repository) InvalidateUserPermCache(ctx context.Context, channelID, use
 
 // CanReadChannel checks if userID may subscribe to chat:<channelID> (used by WebSocket TopicAuthorizer).
 func (r *Repository) CanReadChannel(ctx context.Context, channelID, userID string) (bool, error) {
-	var (
-		ch       Channel
-		ownerID  string
-		hasAdmin bool
-	)
+	if r.festAudience == nil || r.eventAudience == nil {
+		return false, ErrAudienceUnavailable
+	}
+
+	var ch Channel
 	err := r.db.QueryRow(ctx, `
-		SELECT c.id, c.fest_id, c.event_id, c.slug, c.name, c.description, c.scope_type,
-		       c.is_archived, c.allow_read_all_fest, c.allow_send_all_readers, c.allow_mention_everyone_readers,
-		       f.owner_id,
-		       EXISTS (
-		           SELECT 1 FROM fest_members fm
-		           JOIN fest_member_groups fmg ON fmg.member_id = fm.id
-		           JOIN fest_group_permissions fgp ON fgp.group_id = fmg.group_id
-		           WHERE fm.fest_id = c.fest_id
-		             AND fm.user_id = $2::uuid
-		             AND fgp.permission_key = $3
-		       )
-		FROM chat_channels c
-		JOIN fests f ON f.id = c.fest_id
-		WHERE c.id = $1::uuid
-	`, channelID, userID, fests.PermFestChatManage).Scan(
+		SELECT id, fest_id, event_id, slug, name, description, scope_type,
+		       is_archived, allow_read_all_fest, allow_send_all_readers, allow_mention_everyone_readers
+		FROM chat_channels
+		WHERE id = $1::uuid
+	`, channelID).Scan(
 		&ch.ID, &ch.FestID, &ch.EventID, &ch.Slug, &ch.Name, &ch.Description, &ch.ScopeType,
 		&ch.IsArchived, &ch.AllowReadAllFest, &ch.AllowSendAllReaders, &ch.AllowMentionEveryoneReaders,
-		&ownerID, &hasAdmin,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -259,78 +318,197 @@ func (r *Repository) CanReadChannel(ctx context.Context, channelID, userID strin
 		}
 		return false, err
 	}
-	if ownerID == userID || hasAdmin {
+
+	hasAdmin, err := r.festAudience.HasMemberPermission(ctx, ch.FestID, userID, fests.PermFestChatManage)
+	if err != nil {
+		return false, err
+	}
+	if hasAdmin {
 		return true, nil
 	}
-	access, err := r.ResolveAccess(ctx, &fests.Fest{ID: ch.FestID, OwnerID: ownerID}, &ch, userID, false)
+
+	// Owner check via permission-holder list (owner is always included in ListPermissionHolderUserIDs).
+	mods, err := r.festAudience.ListPermissionHolderUserIDs(ctx, ch.FestID, fests.PermFestChatManage)
+	if err != nil {
+		return false, err
+	}
+	for _, m := range mods {
+		if m == userID {
+			return true, nil
+		}
+	}
+
+	access, err := r.ResolveAccess(ctx, &fests.Fest{ID: ch.FestID}, &ch, userID, false)
 	if err != nil {
 		return false, err
 	}
 	return access.CanRead, nil
 }
 
-// ResolveMentionRecipients resolves all unique user IDs to notify for @user, @role, and @everyone in a channel.
-func (r *Repository) ResolveMentionRecipients(ctx context.Context, job NotificationJob) ([]struct {
-	UserID string
-	Kind   string
-}, error) {
+// ResolveMentionRecipients resolves all unique, AUTHORIZED user IDs to notify for
+// @user, @role, and @everyone in a channel. Every candidate is strictly filtered through
+// the channel's effective read audience so restricted channels never leak snippets.
+func (r *Repository) ResolveMentionRecipients(ctx context.Context, job NotificationJob) ([]MentionRecipient, error) {
+	if r.festAudience == nil || r.eventAudience == nil {
+		return nil, ErrAudienceUnavailable
+	}
+	cfg, err := r.loadChannelAudienceConfig(ctx, job.ChannelID)
+	if err != nil {
+		return nil, err
+	}
+	return resolveMentionRecipientsWithAudience(ctx, cfg, job, r.festAudience, r.eventAudience)
+}
+
+// resolveMentionRecipientsWithAudience computes the authorized reader set and intersects
+// @everyone, @role, and @user mention targets against it. Pure with respect to DB so it
+// can be tested directly with fake audience seams.
+func resolveMentionRecipientsWithAudience(
+	ctx context.Context,
+	cfg *channelAudienceConfig,
+	job NotificationJob,
+	fa FestAudienceReader,
+	ea EventAudienceReader,
+) ([]MentionRecipient, error) {
+	readers, err := resolveAuthorizedReaders(ctx, cfg, fa, ea)
+	if err != nil {
+		return nil, err
+	}
+
 	byUser := make(map[string]string)
 
-	// 1. @everyone / @here -> all users with read access to the channel.
+	// 1. @everyone -> strictly limited to authorized readers of this channel.
 	if job.MentionEveryone {
-		rows, err := r.db.Query(ctx, `
-			SELECT DISTINCT fm.user_id
-			FROM fest_members fm
-			WHERE fm.fest_id = $1::uuid AND fm.user_id IS NOT NULL
-		`, job.FestID)
-		if err == nil {
-			for rows.Next() {
-				var uid string
-				if rows.Scan(&uid) == nil && uid != "" && uid != job.AuthorID {
-					byUser[uid] = "everyone"
-				}
+		for uid := range readers {
+			if uid != "" && uid != job.AuthorID {
+				byUser[uid] = "everyone"
 			}
-			rows.Close()
 		}
 	}
 
-	// 2. @role -> all users belonging to the mentioned roles in this fest.
+	// 2. @role -> only role members who can read this channel.
 	if len(job.MentionedRoleIDs) > 0 {
-		rows, err := r.db.Query(ctx, `
-			SELECT DISTINCT fm.user_id
-			FROM fest_members fm
-			JOIN fest_member_groups fmg ON fmg.member_id = fm.id
-			WHERE fm.fest_id = $1::uuid
-			  AND fmg.group_id = ANY($2::uuid[])
-			  AND fm.user_id IS NOT NULL
-		`, job.FestID, job.MentionedRoleIDs)
-		if err == nil {
-			for rows.Next() {
-				var uid string
-				if rows.Scan(&uid) == nil && uid != "" && uid != job.AuthorID {
-					byUser[uid] = "role"
-				}
+		roleUsers, err := fa.ListRoleMemberUserIDs(ctx, cfg.Channel.FestID, job.MentionedRoleIDs)
+		if err != nil {
+			return nil, fmt.Errorf("resolve @role mention members: %w", err)
+		}
+		for _, uid := range roleUsers {
+			if uid == "" || uid == job.AuthorID {
+				continue
 			}
-			rows.Close()
+			if _, canRead := readers[uid]; canRead {
+				byUser[uid] = "role"
+			}
 		}
 	}
 
-	// 3. Explicit @user mentions (highest priority label).
+	// 3. Explicit @user mentions (highest priority label), still gated by channel read access.
 	for _, uid := range job.MentionedUserIDs {
-		if uid != "" && uid != job.AuthorID {
+		if uid == "" || uid == job.AuthorID {
+			continue
+		}
+		if _, canRead := readers[uid]; canRead {
 			byUser[uid] = "user"
 		}
 	}
 
-	out := make([]struct {
-		UserID string
-		Kind   string
-	}, 0, len(byUser))
+	out := make([]MentionRecipient, 0, len(byUser))
 	for uid, kind := range byUser {
-		out = append(out, struct {
-			UserID string
-			Kind   string
-		}{UserID: uid, Kind: kind})
+		out = append(out, MentionRecipient{UserID: uid, Kind: kind})
 	}
 	return out, nil
+}
+
+// resolveAuthorizedReaders builds the exact set of user IDs allowed to read cfg.Channel.
+// Moderators (fest owner + fest.chat.manage holders) always retain access.
+func resolveAuthorizedReaders(
+	ctx context.Context,
+	cfg *channelAudienceConfig,
+	fa FestAudienceReader,
+	ea EventAudienceReader,
+) (map[string]struct{}, error) {
+	readers := make(map[string]struct{})
+	ch := cfg.Channel
+
+	// Moderators (fest owner + fest.chat.manage holders) always have read access.
+	mods, err := fa.ListPermissionHolderUserIDs(ctx, ch.FestID, fests.PermFestChatManage)
+	if err != nil {
+		return nil, fmt.Errorf("list chat moderators: %w", err)
+	}
+	modSet := make(map[string]struct{}, len(mods))
+	for _, uid := range mods {
+		if uid != "" {
+			modSet[uid] = struct{}{}
+			readers[uid] = struct{}{}
+		}
+	}
+
+	// Fest-wide default readers.
+	if ch.AllowReadAllFest {
+		members, err := fa.ListMemberUserIDs(ctx, ch.FestID)
+		if err != nil {
+			return nil, fmt.Errorf("list fest readers for chat: %w", err)
+		}
+		for _, uid := range members {
+			if uid != "" {
+				readers[uid] = struct{}{}
+			}
+		}
+	}
+
+	// Event-scoped default readers (participants + organisers + POCs).
+	if ch.ScopeType == ScopeEvent && ch.EventID != nil && *ch.EventID != "" {
+		evUsers, err := ea.ListEventAudienceUserIDs(ctx, ch.FestID, *ch.EventID)
+		if err != nil {
+			return nil, fmt.Errorf("list event readers for chat: %w", err)
+		}
+		for _, uid := range evUsers {
+			if uid != "" {
+				readers[uid] = struct{}{}
+			}
+		}
+	}
+
+	// Dynamic rules granting can_read.
+	for _, rule := range cfg.Rules {
+		if !rule.CanRead {
+			continue
+		}
+		var (
+			uids []string
+			rErr error
+		)
+		switch rule.TargetType {
+		case RuleTargetRole:
+			uids, rErr = fa.ListRoleMemberUserIDs(ctx, ch.FestID, []string{rule.TargetID})
+		case RuleTargetEventParticipants:
+			uids, rErr = ea.ListConfirmedParticipantUserIDs(ctx, rule.TargetID)
+		case RuleTargetEventOrganisers:
+			uids, rErr = ea.ListEventOrganiserUserIDs(ctx, ch.FestID, rule.TargetID)
+		}
+		if rErr != nil {
+			return nil, fmt.Errorf("list chat rule readers (%s): %w", rule.TargetType, rErr)
+		}
+		for _, uid := range uids {
+			if uid != "" {
+				readers[uid] = struct{}{}
+			}
+		}
+	}
+
+	// Explicit per-user overrides take highest precedence (after moderator/owner).
+	for _, m := range cfg.ExplicitMembers {
+		if m.UserID == "" {
+			continue
+		}
+		if _, isMod := modSet[m.UserID]; isMod {
+			continue
+		}
+		if m.CanRead {
+			readers[m.UserID] = struct{}{}
+		} else {
+			delete(readers, m.UserID)
+		}
+	}
+
+	return readers, nil
 }

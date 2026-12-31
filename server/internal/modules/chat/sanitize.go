@@ -1,35 +1,18 @@
 package chat
 
 import (
-	"path"
+	"errors"
 	"regexp"
 	"strings"
 	"unicode/utf8"
+
+	"devclubxnst.com/cadence/internal/media"
 )
 
 var (
 	controlCharsRegex   = regexp.MustCompile(`[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]`)
 	excessNewlinesRegex = regexp.MustCompile(`\n{3,}`)
-	unsafeFilenameChars = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
 )
-
-var allowedAttachmentTypes = map[string]string{
-	".png":  "image/png",
-	".jpg":  "image/jpeg",
-	".jpeg": "image/jpeg",
-	".webp": "image/webp",
-	".gif":  "image/gif",
-	".pdf":  "application/pdf",
-	".doc":  "application/msword",
-	".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-	".xls":  "application/vnd.ms-excel",
-	".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-	".ppt":  "application/vnd.ms-powerpoint",
-	".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-	".csv":  "text/csv",
-	".txt":  "text/plain",
-	".md":   "text/markdown",
-}
 
 // SanitizeMessageBody strips ASCII control characters, normalizes line endings,
 // collapses excessive blank lines, and enforces the 2000-rune limit.
@@ -67,28 +50,17 @@ func TruncateSnippet(s string, maxRunes int) string {
 	return string(runes[:maxRunes]) + "…"
 }
 
-// ValidateAttachment checks file count, size, and extension allowlist.
+// ValidateAttachment delegates to the shared media.ValidateAttachment allowlist and sanitizer,
+// enforcing chat's 15 MB cap and mapping sentinel errors to chat domain errors.
 func ValidateAttachment(fileName string, size int64) (safeName, contentType string, err error) {
-	if size <= 0 {
+	safeBase, ext, ct, valErr := media.ValidateAttachment(fileName, size, MaxAttachmentBytes)
+	if valErr != nil {
+		if errors.Is(valErr, media.ErrAttachmentTooLarge) {
+			return "", "", ErrAttachmentTooLarge
+		}
 		return "", "", ErrInvalidAttachment
 	}
-	if size > MaxAttachmentBytes {
-		return "", "", ErrAttachmentTooLarge
-	}
-	ext := strings.ToLower(path.Ext(fileName))
-	ct, ok := allowedAttachmentTypes[ext]
-	if !ok {
-		return "", "", ErrInvalidAttachment
-	}
-	base := path.Base(fileName)
-	safe := unsafeFilenameChars.ReplaceAllString(base, "_")
-	if safe == "" || safe == "." || safe == ".." {
-		safe = "file" + ext
-	}
-	if len(safe) > 120 {
-		safe = safe[:120-len(ext)] + ext
-	}
-	return safe, ct, nil
+	return safeBase + ext, ct, nil
 }
 
 // ValidateMentions deduplicates mentions and enforces per-message caps.

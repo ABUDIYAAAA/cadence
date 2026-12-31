@@ -108,3 +108,24 @@ func NewMemoryBroker() *MemoryBroker { return &MemoryBroker{} }
 
 func (b *MemoryBroker) Publish(_ context.Context, _ string, _ []byte) error { return nil }
 func (b *MemoryBroker) Run(ctx context.Context, _ func(string, []byte))     { <-ctx.Done() }
+
+// EnvelopePublisher adapts a publish-only Broker (e.g. RedisBroker in cmd/worker)
+// to the Publish(ctx, topic, Envelope) seam used by modules like notifications.
+type EnvelopePublisher struct {
+	broker Broker
+}
+
+func NewEnvelopePublisher(broker Broker) *EnvelopePublisher {
+	return &EnvelopePublisher{broker: broker}
+}
+
+func (p *EnvelopePublisher) Publish(ctx context.Context, topic string, env Envelope) error {
+	if p == nil || p.broker == nil {
+		return nil
+	}
+	payload, err := json.Marshal(env)
+	if err != nil {
+		return err
+	}
+	return p.broker.Publish(ctx, topic, payload)
+}

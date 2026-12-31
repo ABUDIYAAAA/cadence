@@ -19,16 +19,12 @@ type Publisher interface {
 	Publish(ctx context.Context, topic string, env realtime.Envelope) error
 }
 
-// NotificationEnqueuer enqueues async mention fan-out jobs (RabbitMQ in prod).
-type NotificationEnqueuer func(ctx context.Context, job NotificationJob) error
-
 type Service struct {
 	repo      *Repository
 	festsSvc  *fests.Service
 	store     storage.ObjectStore
 	limiter   *ratelimit.Limiter
 	publisher Publisher
-	enqueue   NotificationEnqueuer
 	logger    *slog.Logger
 }
 
@@ -51,11 +47,6 @@ func NewService(
 		publisher: publisher,
 		logger:    logger.With(slog.String("component", "chat")),
 	}
-}
-
-func (s *Service) WithNotificationEnqueuer(fn NotificationEnqueuer) *Service {
-	s.enqueue = fn
-	return s
 }
 
 func (s *Service) CanReadChannel(ctx context.Context, channelID, userID string) (bool, error) {
@@ -352,6 +343,22 @@ func (s *Service) SendMessage(ctx context.Context, festSlug, channelID, userID s
 		})
 	}
 
+	var notifJob *NotificationJob
+	if req.MentionEveryone || len(mUsers) > 0 || len(mRoles) > 0 {
+		notifJob = &NotificationJob{
+			FestID:           fest.ID,
+			FestSlug:         fest.Slug,
+			FestName:         fest.Name,
+			ChannelID:        ch.ID,
+			ChannelName:      ch.Name,
+			AuthorID:         userID,
+			Snippet:          TruncateSnippet(body, 120),
+			MentionedUserIDs: mUsers,
+			MentionedRoleIDs: mRoles,
+			MentionEveryone:  req.MentionEveryone,
+		}
+	}
+
 	authorID := userID
 	saved, err := s.repo.CreateMessage(ctx, Message{
 		ChannelID:        ch.ID,
@@ -361,34 +368,14 @@ func (s *Service) SendMessage(ctx context.Context, festSlug, channelID, userID s
 		MentionedUserIDs: mUsers,
 		MentionedRoleIDs: mRoles,
 		MentionEveryone:  req.MentionEveryone,
-	}, attachments)
+	}, attachments, notifJob)
 	if err != nil {
 		return nil, err
 	}
 
-	// 1. Immediate live delivery over WebSocket + Redis Pub/Sub.
+	// Immediate live delivery over WebSocket + Redis Pub/Sub.
+	// Mention fan-out is committed atomically via the transactional outbox in CreateMessage.
 	s.broadcast(ctx, ch.ID, "message.created", saved)
-
-	// 2. Async mention fan-out via RabbitMQ worker (keeps HTTP POST latency flat).
-	if s.enqueue != nil && (saved.MentionEveryone || len(saved.MentionedUserIDs) > 0 || len(saved.MentionedRoleIDs) > 0) {
-		job := NotificationJob{
-			FestID:           fest.ID,
-			FestSlug:         fest.Slug,
-			FestName:         fest.Name,
-			ChannelID:        ch.ID,
-			ChannelName:      ch.Name,
-			MessageID:        saved.ID,
-			AuthorID:         userID,
-			AuthorName:       saved.AuthorName,
-			Snippet:          TruncateSnippet(saved.Body, 120),
-			MentionedUserIDs: saved.MentionedUserIDs,
-			MentionedRoleIDs: saved.MentionedRoleIDs,
-			MentionEveryone:  saved.MentionEveryone,
-		}
-		if err := s.enqueue(ctx, job); err != nil {
-			s.logger.Warn("failed to enqueue chat notification job", slog.String("channel_id", ch.ID), slog.Any("error", err))
-		}
-	}
 	return saved, nil
 }
 

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"devclubxnst.com/cadence/internal/modules/auth"
 	"devclubxnst.com/cadence/internal/modules/fests"
@@ -219,6 +220,12 @@ func (h *Handler) HandleSendMessage(w http.ResponseWriter, r *http.Request) {
 
 	ct := strings.ToLower(r.Header.Get("Content-Type"))
 	if strings.HasPrefix(ct, "multipart/form-data") {
+		// Allow slow links and sequential R2 uploads (up to 5x15 MB) to finish beyond the global 15s server timeout.
+		rc := http.NewResponseController(w)
+		deadline := time.Now().Add(2 * time.Minute)
+		_ = rc.SetReadDeadline(deadline)
+		_ = rc.SetWriteDeadline(deadline)
+
 		const maxMultipartBody = int64(MaxAttachmentsPerMsg*MaxAttachmentBytes) + (1 << 20)
 		r.Body = http.MaxBytesReader(w, r.Body, maxMultipartBody)
 		if err := r.ParseMultipartForm(16 << 20); err != nil {

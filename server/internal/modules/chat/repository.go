@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"devclubxnst.com/cadence/internal/outbox"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -15,12 +17,30 @@ import (
 )
 
 type Repository struct {
-	db    *pgxpool.Pool
-	redis *redis.Client
+	db            *pgxpool.Pool
+	redis         *redis.Client
+	festAudience  FestAudienceReader
+	eventAudience EventAudienceReader
+	outboxWriter  *outbox.Writer
 }
 
 func NewRepository(db *pgxpool.Pool, redisClient *redis.Client) *Repository {
 	return &Repository{db: db, redis: redisClient}
+}
+
+// WithAudience wires the consumer-defined fests and events membership seams so chat never
+// queries fests or events tables directly.
+func (r *Repository) WithAudience(fa FestAudienceReader, ea EventAudienceReader) *Repository {
+	r.festAudience = fa
+	r.eventAudience = ea
+	return r
+}
+
+// WithOutbox wires the transactional outbox writer so chat mention fan-out jobs commit atomically
+// with the message itself.
+func (r *Repository) WithOutbox(w *outbox.Writer) *Repository {
+	r.outboxWriter = w
+	return r
 }
 
 // --- Channels ---
@@ -301,7 +321,7 @@ func decodeCursor(cursor string) (time.Time, string, bool) {
 
 // --- Messages ---
 
-func (r *Repository) CreateMessage(ctx context.Context, msg Message, attachments []Attachment) (*Message, error) {
+func (r *Repository) CreateMessage(ctx context.Context, msg Message, attachments []Attachment, notifJob *NotificationJob) (*Message, error) {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin create message tx: %w", err)
@@ -341,6 +361,20 @@ func (r *Repository) CreateMessage(ctx context.Context, msg Message, attachments
 			return nil, fmt.Errorf("insert chat attachment: %w", err)
 		}
 		msg.Attachments = append(msg.Attachments, saved)
+	}
+
+	if notifJob != nil && r.outboxWriter != nil {
+		job := *notifJob
+		job.MessageID = msg.ID
+		if job.AuthorName == "" && job.AuthorID != "" {
+			var name string
+			if err := tx.QueryRow(ctx, `SELECT COALESCE(name, '') FROM users WHERE id = $1::uuid`, job.AuthorID).Scan(&name); err == nil {
+				job.AuthorName = name
+			}
+		}
+		if err := r.outboxWriter.EnqueueTx(ctx, tx, uuid.NewString(), NotificationQueueName, "chat.mention_fanout", job); err != nil {
+			return nil, fmt.Errorf("enqueue chat mention outbox event: %w", err)
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {

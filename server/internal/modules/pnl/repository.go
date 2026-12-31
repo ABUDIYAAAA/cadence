@@ -1,0 +1,295 @@
+package pnl
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type Repository struct {
+	db *pgxpool.Pool
+}
+
+func NewRepository(db *pgxpool.Pool) *Repository {
+	return &Repository{db: db}
+}
+
+const entrySelectColumns = `
+	p.id, p.fest_id, p.task_id, p.entry_type, p.title, p.category, p.description,
+	p.budget_amount, p.actual_amount, p.proof_url,
+	p.incurred_by_member_id, fm.email, COALESCE(u.name, fm.invited_name),
+	p.incurred_at, p.reimbursement_status, p.created_by, p.created_at, p.updated_at
+`
+
+const entryFromJoins = `
+	FROM fest_pnl_entries p
+	LEFT JOIN fest_members fm ON fm.id = p.incurred_by_member_id
+	LEFT JOIN users u ON u.id = fm.user_id
+`
+
+func scanEntry(row pgx.Row) (Entry, error) {
+	var e Entry
+	err := row.Scan(
+		&e.ID, &e.FestID, &e.TaskID, &e.EntryType, &e.Title, &e.Category, &e.Description,
+		&e.BudgetAmount, &e.ActualAmount, &e.ProofURL,
+		&e.IncurredByMemberID, &e.IncurredByEmail, &e.IncurredByName,
+		&e.IncurredAt, &e.ReimbursementStatus, &e.CreatedBy, &e.CreatedAt, &e.UpdatedAt,
+	)
+	return e, err
+}
+
+func (r *Repository) List(ctx context.Context, festID string, f ListFilter) ([]Entry, int, int, error) {
+	limit := f.Limit
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	offset := f.Offset
+	if offset < 0 {
+		offset = 0
+	}
+
+	where := []string{"p.fest_id = $1"}
+	args := []any{festID}
+	idx := 2
+
+	if f.EntryType != "" {
+		where = append(where, fmt.Sprintf("p.entry_type = $%d", idx))
+		args = append(args, f.EntryType)
+		idx++
+	}
+	if f.Category != "" {
+		where = append(where, fmt.Sprintf("LOWER(p.category) = LOWER($%d)", idx))
+		args = append(args, f.Category)
+		idx++
+	}
+	if f.TaskID != "" {
+		where = append(where, fmt.Sprintf("p.task_id = $%d::uuid", idx))
+		args = append(args, f.TaskID)
+		idx++
+	}
+	if f.ReimbursementStatus != "" {
+		where = append(where, fmt.Sprintf("p.reimbursement_status = $%d", idx))
+		args = append(args, f.ReimbursementStatus)
+		idx++
+	}
+
+	q := fmt.Sprintf(`
+		SELECT %s %s
+		WHERE %s
+		ORDER BY p.incurred_at DESC, p.created_at DESC
+		LIMIT $%d OFFSET $%d
+	`, entrySelectColumns, entryFromJoins, strings.Join(where, " AND "), idx, idx+1)
+	args = append(args, limit, offset)
+
+	rows, err := r.db.Query(ctx, q, args...)
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("list pnl entries: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]Entry, 0)
+	for rows.Next() {
+		e, err := scanEntry(rows)
+		if err != nil {
+			return nil, 0, 0, fmt.Errorf("scan pnl entry: %w", err)
+		}
+		out = append(out, e)
+	}
+	return out, limit, offset, rows.Err()
+}
+
+func (r *Repository) GetByID(ctx context.Context, festID, entryID string) (*Entry, error) {
+	q := fmt.Sprintf(`SELECT %s %s WHERE p.fest_id = $1 AND p.id = $2`, entrySelectColumns, entryFromJoins)
+	e, err := scanEntry(r.db.QueryRow(ctx, q, festID, entryID))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrEntryNotFound
+		}
+		return nil, fmt.Errorf("get pnl entry: %w", err)
+	}
+	return &e, nil
+}
+
+func (r *Repository) Create(ctx context.Context, e Entry) (*Entry, error) {
+	var id string
+	err := r.db.QueryRow(ctx, `
+		INSERT INTO fest_pnl_entries (
+			fest_id, task_id, entry_type, title, category, description,
+			budget_amount, actual_amount, proof_url,
+			incurred_by_member_id, incurred_at, reimbursement_status, created_by
+		)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+		RETURNING id
+	`,
+		e.FestID, e.TaskID, e.EntryType, e.Title, e.Category, e.Description,
+		e.BudgetAmount, e.ActualAmount, e.ProofURL,
+		e.IncurredByMemberID, e.IncurredAt, e.ReimbursementStatus, e.CreatedBy,
+	).Scan(&id)
+	if err != nil {
+		return nil, fmt.Errorf("insert pnl entry: %w", err)
+	}
+	return r.GetByID(ctx, e.FestID, id)
+}
+
+func (r *Repository) Update(ctx context.Context, e Entry) (*Entry, error) {
+	ct, err := r.db.Exec(ctx, `
+		UPDATE fest_pnl_entries
+		SET entry_type = $3,
+		    title = $4,
+		    category = $5,
+		    description = $6,
+		    budget_amount = $7,
+		    actual_amount = $8,
+		    proof_url = $9,
+		    incurred_by_member_id = $10,
+		    incurred_at = $11,
+		    reimbursement_status = $12,
+		    updated_at = CURRENT_TIMESTAMP
+		WHERE fest_id = $1 AND id = $2
+	`,
+		e.FestID, e.ID, e.EntryType, e.Title, e.Category, e.Description,
+		e.BudgetAmount, e.ActualAmount, e.ProofURL,
+		e.IncurredByMemberID, e.IncurredAt, e.ReimbursementStatus,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("update pnl entry: %w", err)
+	}
+	if ct.RowsAffected() == 0 {
+		return nil, ErrEntryNotFound
+	}
+	return r.GetByID(ctx, e.FestID, e.ID)
+}
+
+func (r *Repository) Delete(ctx context.Context, festID, entryID string) error {
+	ct, err := r.db.Exec(ctx, `DELETE FROM fest_pnl_entries WHERE fest_id = $1 AND id = $2`, festID, entryID)
+	if err != nil {
+		return fmt.Errorf("delete pnl entry: %w", err)
+	}
+	if ct.RowsAffected() == 0 {
+		return ErrEntryNotFound
+	}
+	return nil
+}
+
+// UpsertTaskEntry syncs a task's budget/actual amount into the central P&L sheet idempotently.
+func (r *Repository) UpsertTaskEntry(
+	ctx context.Context,
+	festID, taskID, entryType, title string,
+	budgetAmount *float64,
+	actualAmount float64,
+	proofURL *string,
+	note, actorID string,
+) error {
+	if entryType == "" {
+		entryType = EntryTypeExpense
+	}
+	reimbStatus := ReimbursementNotApplicable
+	if entryType == EntryTypeExpense && actualAmount > 0 {
+		reimbStatus = ReimbursementPending
+	}
+
+	var incurredByMemberID *string
+	if actorID != "" {
+		var mid string
+		if err := r.db.QueryRow(ctx, `
+			SELECT id FROM fest_members WHERE fest_id = $1 AND user_id = $2::uuid LIMIT 1
+		`, festID, actorID).Scan(&mid); err == nil {
+			incurredByMemberID = &mid
+		}
+	}
+
+	_, err := r.db.Exec(ctx, `
+		INSERT INTO fest_pnl_entries (
+			fest_id, task_id, entry_type, title, category, description,
+			budget_amount, actual_amount, proof_url,
+			incurred_by_member_id, incurred_at, reimbursement_status, created_by
+		)
+		VALUES ($1, $2::uuid, $3, $4, 'tasks', $5, $6, $7, $8, $9, $10, $11, $12)
+		ON CONFLICT (task_id) WHERE task_id IS NOT NULL
+		DO UPDATE SET
+			entry_type = EXCLUDED.entry_type,
+			title = EXCLUDED.title,
+			budget_amount = COALESCE(EXCLUDED.budget_amount, fest_pnl_entries.budget_amount),
+			actual_amount = EXCLUDED.actual_amount,
+			proof_url = COALESCE(EXCLUDED.proof_url, fest_pnl_entries.proof_url),
+			description = CASE
+				WHEN EXCLUDED.description <> '' THEN EXCLUDED.description
+				ELSE fest_pnl_entries.description
+			END,
+			incurred_by_member_id = COALESCE(EXCLUDED.incurred_by_member_id, fest_pnl_entries.incurred_by_member_id),
+			reimbursement_status = CASE
+				WHEN fest_pnl_entries.reimbursement_status = 'reimbursed' THEN 'reimbursed'
+				ELSE EXCLUDED.reimbursement_status
+			END,
+			updated_at = CURRENT_TIMESTAMP
+	`,
+		festID, taskID, entryType, title, note,
+		budgetAmount, actualAmount, proofURL,
+		incurredByMemberID, time.Now().UTC(), reimbStatus, nullIfEmpty(actorID),
+	)
+	if err != nil {
+		return fmt.Errorf("upsert task pnl entry: %w", err)
+	}
+	return nil
+}
+
+func (r *Repository) Summary(ctx context.Context, festID string) (*SummaryResponse, error) {
+	var s SummaryResponse
+	err := r.db.QueryRow(ctx, `
+		SELECT
+			COALESCE(SUM(CASE WHEN entry_type = 'income' THEN COALESCE(budget_amount, 0) ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN entry_type = 'expense' THEN COALESCE(budget_amount, 0) ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN entry_type = 'income' THEN actual_amount ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN entry_type = 'expense' THEN actual_amount ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN entry_type = 'expense' AND reimbursement_status = 'pending' THEN actual_amount ELSE 0 END), 0),
+			COUNT(*)
+		FROM fest_pnl_entries
+		WHERE fest_id = $1
+	`, festID).Scan(
+		&s.BudgetedIncome, &s.BudgetedExpense,
+		&s.ActualIncome, &s.ActualExpense,
+		&s.PendingReimbursement, &s.TotalEntries,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("compute pnl summary: %w", err)
+	}
+	s.NetBudgeted = s.BudgetedIncome - s.BudgetedExpense
+	s.NetActual = s.ActualIncome - s.ActualExpense
+
+	rows, err := r.db.Query(ctx, `
+		SELECT category, entry_type,
+		       COALESCE(SUM(COALESCE(budget_amount, 0)), 0),
+		       COALESCE(SUM(actual_amount), 0),
+		       COUNT(*)
+		FROM fest_pnl_entries
+		WHERE fest_id = $1
+		GROUP BY category, entry_type
+		ORDER BY entry_type ASC, category ASC
+	`, festID)
+	if err != nil {
+		return nil, fmt.Errorf("compute pnl category breakdown: %w", err)
+	}
+	defer rows.Close()
+
+	s.Categories = make([]CategorySummary, 0)
+	for rows.Next() {
+		var c CategorySummary
+		if err := rows.Scan(&c.Category, &c.EntryType, &c.BudgetTotal, &c.ActualTotal, &c.EntriesCount); err != nil {
+			return nil, fmt.Errorf("scan pnl category summary: %w", err)
+		}
+		s.Categories = append(s.Categories, c)
+	}
+	return &s, rows.Err()
+}
+
+func nullIfEmpty(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
+}

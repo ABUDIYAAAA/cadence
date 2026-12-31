@@ -46,6 +46,10 @@ const (
 	PermFestTasksCreate         = "fest.tasks.create"
 	PermFestTasksUpdate         = "fest.tasks.update"
 	PermFestTasksDelete         = "fest.tasks.delete"
+	PermFestPnLRead             = "fest.pnl.read"
+	PermFestPnLCreate           = "fest.pnl.create"
+	PermFestPnLUpdate           = "fest.pnl.update"
+	PermFestPnLDelete           = "fest.pnl.delete"
 )
 
 // FestPreferences holds per-fest visibility and behavior settings.

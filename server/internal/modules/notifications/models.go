@@ -12,6 +12,7 @@ type NotificationType string
 const (
 	TypeTaskAssigned         NotificationType = "task.assigned"
 	TypeTaskDeadlineReminder NotificationType = "task.deadline_reminder"
+	TypeTaskCommentMention   NotificationType = "task.comment_mention"
 )
 
 var (
@@ -36,6 +37,18 @@ type TaskDeadlineReminderMetadata struct {
 	FestSlug  string    `json:"fest_slug"`
 	FestName  string    `json:"fest_name,omitempty"`
 	Deadline  time.Time `json:"deadline"`
+}
+
+// TaskCommentMentionMetadata is the strongly-typed payload for TypeTaskCommentMention.
+type TaskCommentMentionMetadata struct {
+	TaskID     string `json:"task_id"`
+	TaskTitle  string `json:"task_title"`
+	CommentID  string `json:"comment_id"`
+	FestSlug   string `json:"fest_slug"`
+	FestName   string `json:"fest_name,omitempty"`
+	AuthorID   string `json:"author_id"`
+	AuthorName string `json:"author_name,omitempty"`
+	Snippet    string `json:"snippet,omitempty"`
 }
 
 type Notification struct {

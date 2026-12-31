@@ -11,6 +11,9 @@ const (
 	PriorityMedium = "medium"
 	PriorityHigh   = "high"
 	PriorityUrgent = "urgent"
+
+	BudgetTypeIncome  = "income"
+	BudgetTypeExpense = "expense"
 )
 
 type Task struct {
@@ -23,6 +26,9 @@ type Task struct {
 	Deadline     *time.Time
 	LinkedType   *string
 	LinkedID     *string
+	BudgetType   *string
+	BudgetAmount *float64
+	ActualAmount *float64
 	CompletedAt  *time.Time
 	CompletedBy  *string
 	CreatedBy    string
@@ -54,14 +60,15 @@ type Subtask struct {
 }
 
 type Comment struct {
-	ID          string
-	TaskID      string
-	AuthorID    string
-	AuthorEmail string
-	AuthorName  string
-	Body        string
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
+	ID               string
+	TaskID           string
+	AuthorID         string
+	AuthorEmail      string
+	AuthorName       string
+	Body             string
+	MentionedUserIDs []string
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
 }
 
 type ListFilter struct {

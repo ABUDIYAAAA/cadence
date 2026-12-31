@@ -1,0 +1,219 @@
+package pnl
+
+import (
+	"context"
+	"strings"
+	"time"
+
+	"devclubxnst.com/cadence/internal/modules/fests"
+)
+
+type Service struct {
+	repo     *Repository
+	festsSvc *fests.Service
+}
+
+func NewService(repo *Repository, festsSvc *fests.Service) *Service {
+	return &Service{
+		repo:     repo,
+		festsSvc: festsSvc,
+	}
+}
+
+func isValidEntryType(t string) bool {
+	return t == EntryTypeIncome || t == EntryTypeExpense
+}
+
+func isValidReimbursementStatus(s string) bool {
+	return s == ReimbursementNotApplicable || s == ReimbursementPending || s == ReimbursementReimbursed
+}
+
+func (s *Service) List(ctx context.Context, festSlug, userID string, f ListFilter) ([]Entry, int, int, error) {
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestPnLRead)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	if f.EntryType != "" && !isValidEntryType(f.EntryType) {
+		return nil, 0, 0, ErrInvalidEntryType
+	}
+	if f.ReimbursementStatus != "" && !isValidReimbursementStatus(f.ReimbursementStatus) {
+		return nil, 0, 0, ErrInvalidReimbursement
+	}
+	return s.repo.List(ctx, fest.ID, f)
+}
+
+func (s *Service) Get(ctx context.Context, festSlug, entryID, userID string) (*Entry, error) {
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestPnLRead)
+	if err != nil {
+		return nil, err
+	}
+	return s.repo.GetByID(ctx, fest.ID, entryID)
+}
+
+func (s *Service) Summary(ctx context.Context, festSlug, userID string) (*SummaryResponse, error) {
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestPnLRead)
+	if err != nil {
+		return nil, err
+	}
+	return s.repo.Summary(ctx, fest.ID)
+}
+
+func (s *Service) Create(ctx context.Context, festSlug, userID string, req CreateEntryRequest) (*Entry, error) {
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestPnLCreate)
+	if err != nil {
+		return nil, err
+	}
+
+	entryType := strings.ToLower(strings.TrimSpace(req.EntryType))
+	if !isValidEntryType(entryType) {
+		return nil, ErrInvalidEntryType
+	}
+	title := strings.TrimSpace(req.Title)
+	if len(title) < 2 || len(title) > 200 {
+		return nil, ErrInvalidTitle
+	}
+	if req.ActualAmount < 0 || (req.BudgetAmount != nil && *req.BudgetAmount < 0) {
+		return nil, ErrInvalidAmount
+	}
+
+	category := strings.TrimSpace(req.Category)
+	if category == "" {
+		category = "general"
+	}
+	reimbStatus := strings.ToLower(strings.TrimSpace(req.ReimbursementStatus))
+	if reimbStatus == "" {
+		if entryType == EntryTypeExpense && req.IncurredByMemberID != nil && *req.IncurredByMemberID != "" {
+			reimbStatus = ReimbursementPending
+		} else {
+			reimbStatus = ReimbursementNotApplicable
+		}
+	}
+	if !isValidReimbursementStatus(reimbStatus) {
+		return nil, ErrInvalidReimbursement
+	}
+
+	incurredAt := time.Now().UTC()
+	if req.IncurredAt != nil {
+		incurredAt = req.IncurredAt.UTC()
+	}
+
+	var proofURL *string
+	if req.ProofURL != nil && strings.TrimSpace(*req.ProofURL) != "" {
+		trimmed := strings.TrimSpace(*req.ProofURL)
+		proofURL = &trimmed
+	}
+
+	createdBy := userID
+	return s.repo.Create(ctx, Entry{
+		FestID:              fest.ID,
+		TaskID:              req.TaskID,
+		EntryType:           entryType,
+		Title:               title,
+		Category:            category,
+		Description:         strings.TrimSpace(req.Description),
+		BudgetAmount:        req.BudgetAmount,
+		ActualAmount:        req.ActualAmount,
+		ProofURL:            proofURL,
+		IncurredByMemberID:  req.IncurredByMemberID,
+		IncurredAt:          incurredAt,
+		ReimbursementStatus: reimbStatus,
+		CreatedBy:           &createdBy,
+	})
+}
+
+func (s *Service) Update(ctx context.Context, festSlug, entryID, userID string, req UpdateEntryRequest) (*Entry, error) {
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestPnLUpdate)
+	if err != nil {
+		return nil, err
+	}
+	existing, err := s.repo.GetByID(ctx, fest.ID, entryID)
+	if err != nil {
+		return nil, err
+	}
+
+	updated := *existing
+	if req.EntryType != nil {
+		et := strings.ToLower(strings.TrimSpace(*req.EntryType))
+		if !isValidEntryType(et) {
+			return nil, ErrInvalidEntryType
+		}
+		updated.EntryType = et
+	}
+	if req.Title != nil {
+		t := strings.TrimSpace(*req.Title)
+		if len(t) < 2 || len(t) > 200 {
+			return nil, ErrInvalidTitle
+		}
+		updated.Title = t
+	}
+	if req.Category != nil {
+		c := strings.TrimSpace(*req.Category)
+		if c == "" {
+			c = "general"
+		}
+		updated.Category = c
+	}
+	if req.Description != nil {
+		updated.Description = strings.TrimSpace(*req.Description)
+	}
+	if req.BudgetAmount != nil {
+		if *req.BudgetAmount < 0 {
+			return nil, ErrInvalidAmount
+		}
+		updated.BudgetAmount = req.BudgetAmount
+	}
+	if req.ActualAmount != nil {
+		if *req.ActualAmount < 0 {
+			return nil, ErrInvalidAmount
+		}
+		updated.ActualAmount = *req.ActualAmount
+	}
+	if req.ProofURL != nil {
+		trimmed := strings.TrimSpace(*req.ProofURL)
+		if trimmed == "" {
+			updated.ProofURL = nil
+		} else {
+			updated.ProofURL = &trimmed
+		}
+	}
+	if req.IncurredByMemberID != nil {
+		trimmed := strings.TrimSpace(*req.IncurredByMemberID)
+		if trimmed == "" {
+			updated.IncurredByMemberID = nil
+		} else {
+			updated.IncurredByMemberID = &trimmed
+		}
+	}
+	if req.IncurredAt != nil {
+		updated.IncurredAt = req.IncurredAt.UTC()
+	}
+	if req.ReimbursementStatus != nil {
+		rs := strings.ToLower(strings.TrimSpace(*req.ReimbursementStatus))
+		if !isValidReimbursementStatus(rs) {
+			return nil, ErrInvalidReimbursement
+		}
+		updated.ReimbursementStatus = rs
+	}
+
+	return s.repo.Update(ctx, updated)
+}
+
+func (s *Service) Delete(ctx context.Context, festSlug, entryID, userID string) error {
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestPnLDelete)
+	if err != nil {
+		return err
+	}
+	return s.repo.Delete(ctx, fest.ID, entryID)
+}
+
+// SyncFromTask keeps the central P&L sheet synchronized whenever a task's budget or actual spend/income changes.
+func (s *Service) SyncFromTask(
+	ctx context.Context,
+	festID, taskID, entryType, title string,
+	budgetAmount *float64,
+	actualAmount float64,
+	proofURL *string,
+	note, actorID string,
+) error {
+	return s.repo.UpsertTaskEntry(ctx, festID, taskID, entryType, title, budgetAmount, actualAmount, proofURL, note, actorID)
+}

@@ -120,6 +120,28 @@ func (s *Service) SendTaskDeadlineReminder(
 	return s.Send(ctx, userID, fID, TypeTaskDeadlineReminder, title, body, meta)
 }
 
+// SendTaskCommentMention sends a strongly-typed notification when a user is tagged in a task comment.
+func (s *Service) SendTaskCommentMention(
+	ctx context.Context,
+	userID, festID string,
+	meta TaskCommentMentionMetadata,
+) (*Notification, error) {
+	if userID == "" {
+		return nil, nil
+	}
+	var fID *string
+	if festID != "" {
+		fID = &festID
+	}
+	title := "You were mentioned in a comment"
+	author := meta.AuthorName
+	if author == "" {
+		author = "A teammate"
+	}
+	body := fmt.Sprintf("%s mentioned you on \"%s\"", author, meta.TaskTitle)
+	return s.Send(ctx, userID, fID, TypeTaskCommentMention, title, body, meta)
+}
+
 func (s *Service) List(ctx context.Context, userID string, unreadOnly bool, limit, offset int) (*NotificationsListResponse, error) {
 	items, unread, err := s.repo.ListByUser(ctx, userID, unreadOnly, limit, offset)
 	if err != nil {

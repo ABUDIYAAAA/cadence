@@ -18,6 +18,7 @@ func RegisterRoutes(r chi.Router, h *Handler, authMiddleware func(http.Handler) 
 		r.Route("/{taskId}", func(r chi.Router) {
 			r.Get("/", h.HandleGetTask)
 			r.Patch("/", h.HandleUpdateTask)
+			r.Patch("/finance", h.HandleUpdateTaskFinance)
 			r.Delete("/", h.HandleDeleteTask)
 			r.Post("/toggle", h.HandleToggleTask)
 

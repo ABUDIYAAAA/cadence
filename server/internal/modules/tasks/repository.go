@@ -58,17 +58,21 @@ func (r *Repository) CreateTask(
 	err = tx.QueryRow(ctx, `
 		INSERT INTO fest_tasks (
 			fest_id, title, description, status, priority, deadline,
-			linked_type, linked_id, completed_at, completed_by, created_by
+			linked_type, linked_id, budget_type, budget_amount, actual_amount,
+			completed_at, completed_by, created_by
 		)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
 		RETURNING id, fest_id, title, description, status, priority, deadline,
-		          linked_type, linked_id, completed_at, completed_by, created_by, created_at, updated_at
+		          linked_type, linked_id, budget_type, budget_amount, actual_amount,
+		          completed_at, completed_by, created_by, created_at, updated_at
 	`,
 		fest.ID, t.Title, t.Description, t.Status, t.Priority, t.Deadline,
-		t.LinkedType, t.LinkedID, completedAt, completedBy, t.CreatedBy,
+		t.LinkedType, t.LinkedID, t.BudgetType, t.BudgetAmount, t.ActualAmount,
+		completedAt, completedBy, t.CreatedBy,
 	).Scan(
 		&out.ID, &out.FestID, &out.Title, &out.Description, &out.Status, &out.Priority, &out.Deadline,
-		&out.LinkedType, &out.LinkedID, &out.CompletedAt, &out.CompletedBy, &out.CreatedBy, &out.CreatedAt, &out.UpdatedAt,
+		&out.LinkedType, &out.LinkedID, &out.BudgetType, &out.BudgetAmount, &out.ActualAmount,
+		&out.CompletedAt, &out.CompletedBy, &out.CreatedBy, &out.CreatedAt, &out.UpdatedAt,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("insert fest task: %w", err)
@@ -128,12 +132,14 @@ func (r *Repository) GetTaskByID(ctx context.Context, festID, taskID string) (*T
 	var out Task
 	err = tx.QueryRow(ctx, `
 		SELECT id, fest_id, title, description, status, priority, deadline,
-		       linked_type, linked_id, completed_at, completed_by, created_by, created_at, updated_at
+		       linked_type, linked_id, budget_type, budget_amount, actual_amount,
+		       completed_at, completed_by, created_by, created_at, updated_at
 		FROM fest_tasks
 		WHERE id = $1 AND fest_id = $2
 	`, taskID, festID).Scan(
 		&out.ID, &out.FestID, &out.Title, &out.Description, &out.Status, &out.Priority, &out.Deadline,
-		&out.LinkedType, &out.LinkedID, &out.CompletedAt, &out.CompletedBy, &out.CreatedBy, &out.CreatedAt, &out.UpdatedAt,
+		&out.LinkedType, &out.LinkedID, &out.BudgetType, &out.BudgetAmount, &out.ActualAmount,
+		&out.CompletedAt, &out.CompletedBy, &out.CreatedBy, &out.CreatedAt, &out.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -204,7 +210,8 @@ func (r *Repository) ListTasks(ctx context.Context, festID string, f ListFilter)
 
 	q := fmt.Sprintf(`
 		SELECT t.id, t.fest_id, t.title, t.description, t.status, t.priority, t.deadline,
-		       t.linked_type, t.linked_id, t.completed_at, t.completed_by, t.created_by, t.created_at, t.updated_at
+		       t.linked_type, t.linked_id, t.budget_type, t.budget_amount, t.actual_amount,
+		       t.completed_at, t.completed_by, t.created_by, t.created_at, t.updated_at
 		FROM fest_tasks t
 		WHERE %s
 		ORDER BY (t.status = 'done') ASC, t.deadline ASC NULLS LAST, t.created_at DESC
@@ -223,7 +230,8 @@ func (r *Repository) ListTasks(ctx context.Context, festID string, f ListFilter)
 		var t Task
 		if err := rows.Scan(
 			&t.ID, &t.FestID, &t.Title, &t.Description, &t.Status, &t.Priority, &t.Deadline,
-			&t.LinkedType, &t.LinkedID, &t.CompletedAt, &t.CompletedBy, &t.CreatedBy, &t.CreatedAt, &t.UpdatedAt,
+			&t.LinkedType, &t.LinkedID, &t.BudgetType, &t.BudgetAmount, &t.ActualAmount,
+			&t.CompletedAt, &t.CompletedBy, &t.CreatedBy, &t.CreatedAt, &t.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan fest task: %w", err)
 		}
@@ -296,18 +304,24 @@ func (r *Repository) UpdateTask(
 		    deadline = $7,
 		    linked_type = $8,
 		    linked_id = $9,
-		    completed_at = $10,
-		    completed_by = $11,
+		    budget_type = $10,
+		    budget_amount = $11,
+		    actual_amount = $12,
+		    completed_at = $13,
+		    completed_by = $14,
 		    updated_at = CURRENT_TIMESTAMP
 		WHERE id = $1 AND fest_id = $2
 		RETURNING id, fest_id, title, description, status, priority, deadline,
-		          linked_type, linked_id, completed_at, completed_by, created_by, created_at, updated_at
+		          linked_type, linked_id, budget_type, budget_amount, actual_amount,
+		          completed_at, completed_by, created_by, created_at, updated_at
 	`,
 		t.ID, fest.ID, t.Title, t.Description, t.Status, t.Priority, t.Deadline,
-		t.LinkedType, t.LinkedID, completedAt, completedBy,
+		t.LinkedType, t.LinkedID, t.BudgetType, t.BudgetAmount, t.ActualAmount,
+		completedAt, completedBy,
 	).Scan(
 		&out.ID, &out.FestID, &out.Title, &out.Description, &out.Status, &out.Priority, &out.Deadline,
-		&out.LinkedType, &out.LinkedID, &out.CompletedAt, &out.CompletedBy, &out.CreatedBy, &out.CreatedAt, &out.UpdatedAt,
+		&out.LinkedType, &out.LinkedID, &out.BudgetType, &out.BudgetAmount, &out.ActualAmount,
+		&out.CompletedAt, &out.CompletedBy, &out.CreatedBy, &out.CreatedAt, &out.UpdatedAt,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("update fest task: %w", err)
@@ -620,7 +634,7 @@ func (r *Repository) ListComments(ctx context.Context, festID, taskID string, li
 	}
 
 	rows, err := r.db.Query(ctx, `
-		SELECT c.id, c.task_id, c.author_id, u.email, u.name, c.body, c.created_at, c.updated_at
+		SELECT c.id, c.task_id, c.author_id, u.email, u.name, c.body, c.mentioned_user_ids, c.created_at, c.updated_at
 		FROM fest_task_comments c
 		JOIN users u ON u.id = c.author_id
 		WHERE c.task_id = $1
@@ -635,41 +649,87 @@ func (r *Repository) ListComments(ctx context.Context, festID, taskID string, li
 	out := make([]Comment, 0)
 	for rows.Next() {
 		var c Comment
-		if err := rows.Scan(&c.ID, &c.TaskID, &c.AuthorID, &c.AuthorEmail, &c.AuthorName, &c.Body, &c.CreatedAt, &c.UpdatedAt); err != nil {
+		if err := rows.Scan(&c.ID, &c.TaskID, &c.AuthorID, &c.AuthorEmail, &c.AuthorName, &c.Body, &c.MentionedUserIDs, &c.CreatedAt, &c.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("scan task comment: %w", err)
+		}
+		if c.MentionedUserIDs == nil {
+			c.MentionedUserIDs = []string{}
 		}
 		out = append(out, c)
 	}
 	return out, rows.Err()
 }
 
-func (r *Repository) AddComment(ctx context.Context, fest *fests.Fest, taskID, authorID, body string) (*Comment, error) {
+func (r *Repository) UpdateTaskFinance(ctx context.Context, festID, taskID string, actualAmount float64) (*Task, error) {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("begin add comment tx: %w", err)
+		return nil, fmt.Errorf("begin update task finance tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var out Task
+	err = tx.QueryRow(ctx, `
+		UPDATE fest_tasks
+		SET actual_amount = $3,
+		    updated_at = CURRENT_TIMESTAMP
+		WHERE id = $1 AND fest_id = $2
+		RETURNING id, fest_id, title, description, status, priority, deadline,
+		          linked_type, linked_id, budget_type, budget_amount, actual_amount,
+		          completed_at, completed_by, created_by, created_at, updated_at
+	`, taskID, festID, actualAmount).Scan(
+		&out.ID, &out.FestID, &out.Title, &out.Description, &out.Status, &out.Priority, &out.Deadline,
+		&out.LinkedType, &out.LinkedID, &out.BudgetType, &out.BudgetAmount, &out.ActualAmount,
+		&out.CompletedAt, &out.CompletedBy, &out.CreatedBy, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrTaskNotFound
+		}
+		return nil, fmt.Errorf("update task finance: %w", err)
+	}
+	if err := hydrateTaskTx(ctx, tx, &out); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit update task finance tx: %w", err)
+	}
+	return &out, nil
+}
+
+func (r *Repository) AddComment(ctx context.Context, fest *fests.Fest, taskID, authorID, body string, mentionedUserIDs []string) (*Comment, string, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, "", fmt.Errorf("begin add comment tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var taskTitle string
 	if err := tx.QueryRow(ctx, `SELECT title FROM fest_tasks WHERE id = $1 AND fest_id = $2`, taskID, fest.ID).Scan(&taskTitle); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrTaskNotFound
+			return nil, "", ErrTaskNotFound
 		}
-		return nil, fmt.Errorf("lookup task for comment: %w", err)
+		return nil, "", fmt.Errorf("lookup task for comment: %w", err)
+	}
+
+	if mentionedUserIDs == nil {
+		mentionedUserIDs = []string{}
 	}
 
 	var c Comment
 	err = tx.QueryRow(ctx, `
-		INSERT INTO fest_task_comments (task_id, author_id, body)
-		VALUES ($1, $2, $3)
-		RETURNING id, task_id, author_id, body, created_at, updated_at
-	`, taskID, authorID, body).Scan(&c.ID, &c.TaskID, &c.AuthorID, &c.Body, &c.CreatedAt, &c.UpdatedAt)
+		INSERT INTO fest_task_comments (task_id, author_id, body, mentioned_user_ids)
+		VALUES ($1, $2, $3, $4::uuid[])
+		RETURNING id, task_id, author_id, body, mentioned_user_ids, created_at, updated_at
+	`, taskID, authorID, body, mentionedUserIDs).Scan(&c.ID, &c.TaskID, &c.AuthorID, &c.Body, &c.MentionedUserIDs, &c.CreatedAt, &c.UpdatedAt)
 	if err != nil {
-		return nil, fmt.Errorf("insert task comment: %w", err)
+		return nil, "", fmt.Errorf("insert task comment: %w", err)
+	}
+	if c.MentionedUserIDs == nil {
+		c.MentionedUserIDs = []string{}
 	}
 
 	if err := tx.QueryRow(ctx, `SELECT email, name FROM users WHERE id = $1`, authorID).Scan(&c.AuthorEmail, &c.AuthorName); err != nil {
-		return nil, fmt.Errorf("load comment author: %w", err)
+		return nil, "", fmt.Errorf("load comment author: %w", err)
 	}
 
 	if r.auditor != nil {
@@ -677,17 +737,17 @@ func (r *Repository) AddComment(ctx context.Context, fest *fests.Fest, taskID, a
 			fmt.Sprintf("Commented on task %s", taskTitle),
 			pkgAudit.FestTaskMetadata{FestID: fest.ID, Slug: fest.Slug, TaskID: taskID, Title: taskTitle, CommentID: c.ID})
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		if err := r.auditor.RecordTx(ctx, tx, ev); err != nil {
-			return nil, fmt.Errorf("record task comment audit: %w", err)
+			return nil, "", fmt.Errorf("record task comment audit: %w", err)
 		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("commit add comment tx: %w", err)
+		return nil, "", fmt.Errorf("commit add comment tx: %w", err)
 	}
-	return &c, nil
+	return &c, taskTitle, nil
 }
 
 func (r *Repository) DeleteComment(ctx context.Context, festID, taskID, commentID, callerID string, canManage bool) error {

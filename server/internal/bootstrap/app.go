@@ -25,6 +25,7 @@ import (
 	"devclubxnst.com/cadence/internal/modules/events"
 	"devclubxnst.com/cadence/internal/modules/fests"
 	"devclubxnst.com/cadence/internal/modules/notifications"
+	"devclubxnst.com/cadence/internal/modules/pnl"
 	"devclubxnst.com/cadence/internal/modules/tasks"
 	"devclubxnst.com/cadence/internal/outbox"
 	"devclubxnst.com/cadence/internal/ratelimit"
@@ -394,6 +395,60 @@ func NewApplication(ctx context.Context) (*Application, error) {
 		}
 	})
 
+	// Profit & Loss sheet module (strictly scoped via fest.pnl.* permissions, owner-only by default)
+	pnlRepo := pnl.NewRepository(dbPool)
+	pnlService := pnl.NewService(pnlRepo, festsService)
+	pnlHandler := pnl.NewHandler(pnlService)
+
+	tasksService.WithTaskFinanceSync(func(
+		syncCtx context.Context,
+		fest *fests.Fest,
+		task *tasks.Task,
+		actorID string,
+		proofURL *string,
+		note string,
+	) {
+		entryType := pnl.EntryTypeExpense
+		if task.BudgetType != nil && *task.BudgetType != "" {
+			entryType = *task.BudgetType
+		}
+		var actual float64
+		if task.ActualAmount != nil {
+			actual = *task.ActualAmount
+		}
+		if err := pnlService.SyncFromTask(syncCtx, fest.ID, task.ID, entryType, task.Title, task.BudgetAmount, actual, proofURL, note, actorID); err != nil {
+			appLogger.Warn("failed to sync task finance to P&L sheet", slog.String("task_id", task.ID), slog.Any("error", err))
+		}
+	})
+
+	tasksService.WithCommentMentionNotifier(func(
+		notifyCtx context.Context,
+		fest *fests.Fest,
+		taskID, taskTitle string,
+		comment *tasks.Comment,
+		mentionedUserIDs []string,
+	) {
+		snippet := comment.Body
+		if len(snippet) > 120 {
+			snippet = snippet[:120]
+		}
+		meta := notifications.TaskCommentMentionMetadata{
+			TaskID:     taskID,
+			TaskTitle:  taskTitle,
+			CommentID:  comment.ID,
+			FestSlug:   fest.Slug,
+			FestName:   fest.Name,
+			AuthorID:   comment.AuthorID,
+			AuthorName: comment.AuthorName,
+			Snippet:    snippet,
+		}
+		for _, targetUserID := range mentionedUserIDs {
+			if _, err := notifService.SendTaskCommentMention(notifyCtx, targetUserID, fest.ID, meta); err != nil {
+				appLogger.Warn("failed to send comment mention notification", slog.String("user_id", targetUserID), slog.Any("error", err))
+			}
+		}
+	})
+
 	router.Route("/api/v3", func(r chi.Router) {
 		r.Get("/health", healthHandlerWithState(cfg, dbPool, redisClient, mailQueue, dbState, appLogger))
 		r.Group(func(r chi.Router) {
@@ -406,6 +461,7 @@ func NewApplication(ctx context.Context) (*Application, error) {
 			fests.RegisterRoutes(r, festsHandler, authMiddleware)
 			events.RegisterRoutes(r, eventsHandler, authMiddleware)
 			tasks.RegisterRoutes(r, tasksHandler, authMiddleware)
+			pnl.RegisterRoutes(r, pnlHandler, authMiddleware)
 		})
 	})
 

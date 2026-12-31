@@ -146,6 +146,30 @@ func (h *Handler) HandleUpdateTask(w http.ResponseWriter, r *http.Request) {
 	utils.JSON(w, http.StatusOK, toTaskResponse(*task))
 }
 
+func (h *Handler) HandleUpdateTaskFinance(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.GetUserID(r.Context())
+	if !ok || userID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	taskID := chi.URLParam(r, "taskId")
+	if _, err := uuid.Parse(taskID); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid task id")
+		return
+	}
+	var req UpdateTaskFinanceRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	task, err := h.service.UpdateTaskFinance(r.Context(), chi.URLParam(r, "slug"), taskID, userID, req)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, toTaskResponse(*task))
+}
+
 func (h *Handler) HandleToggleTask(w http.ResponseWriter, r *http.Request) {
 	userID, ok := auth.GetUserID(r.Context())
 	if !ok || userID == "" {
@@ -431,6 +455,9 @@ func toTaskResponse(t Task) TaskResponse {
 		Deadline:     t.Deadline,
 		LinkedType:   t.LinkedType,
 		LinkedID:     t.LinkedID,
+		BudgetType:   t.BudgetType,
+		BudgetAmount: t.BudgetAmount,
+		ActualAmount: t.ActualAmount,
 		CompletedAt:  t.CompletedAt,
 		CompletedBy:  t.CompletedBy,
 		CreatedBy:    t.CreatedBy,
@@ -457,14 +484,19 @@ func toSubtaskResponse(st Subtask) SubtaskResponse {
 }
 
 func toCommentResponse(c Comment) CommentResponse {
+	mentions := c.MentionedUserIDs
+	if mentions == nil {
+		mentions = []string{}
+	}
 	return CommentResponse{
-		ID:          c.ID,
-		TaskID:      c.TaskID,
-		AuthorID:    c.AuthorID,
-		AuthorEmail: c.AuthorEmail,
-		AuthorName:  c.AuthorName,
-		Body:        c.Body,
-		CreatedAt:   c.CreatedAt,
-		UpdatedAt:   c.UpdatedAt,
+		ID:               c.ID,
+		TaskID:           c.TaskID,
+		AuthorID:         c.AuthorID,
+		AuthorEmail:      c.AuthorEmail,
+		AuthorName:       c.AuthorName,
+		Body:             c.Body,
+		MentionedUserIDs: mentions,
+		CreatedAt:        c.CreatedAt,
+		UpdatedAt:        c.UpdatedAt,
 	}
 }

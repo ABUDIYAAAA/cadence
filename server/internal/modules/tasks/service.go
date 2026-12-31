@@ -26,11 +26,19 @@ type EventOrganiserChecker func(ctx context.Context, festID, linkedType, linkedI
 // TaskAssignedNotifier is invoked when users are assigned to a task.
 type TaskAssignedNotifier func(ctx context.Context, fest *fests.Fest, task *Task, assigneeUserIDs []string, assignedBy string)
 
+// CommentMentionNotifier is invoked when users are tagged/mentioned in a task comment.
+type CommentMentionNotifier func(ctx context.Context, fest *fests.Fest, taskID, taskTitle string, comment *Comment, mentionedUserIDs []string)
+
+// TaskFinanceSyncFunc is invoked whenever a task's budget or actual amount changes to keep the central P&L sheet in sync.
+type TaskFinanceSyncFunc func(ctx context.Context, fest *fests.Fest, task *Task, actorID string, proofURL *string, note string)
+
 type Service struct {
-	repo                  *Repository
-	festsSvc              *fests.Service
-	eventOrganiserChecker EventOrganiserChecker
-	taskAssignedNotifier  TaskAssignedNotifier
+	repo                   *Repository
+	festsSvc               *fests.Service
+	eventOrganiserChecker  EventOrganiserChecker
+	taskAssignedNotifier   TaskAssignedNotifier
+	commentMentionNotifier CommentMentionNotifier
+	taskFinanceSync        TaskFinanceSyncFunc
 }
 
 func NewService(repo *Repository, festsSvc *fests.Service) *Service {
@@ -50,6 +58,18 @@ func (s *Service) WithEventOrganiserChecker(fn EventOrganiserChecker) *Service {
 // WithTaskAssignedNotifier injects a callback invoked when users are assigned to a task.
 func (s *Service) WithTaskAssignedNotifier(fn TaskAssignedNotifier) *Service {
 	s.taskAssignedNotifier = fn
+	return s
+}
+
+// WithCommentMentionNotifier injects a callback invoked when users are mentioned in a task comment.
+func (s *Service) WithCommentMentionNotifier(fn CommentMentionNotifier) *Service {
+	s.commentMentionNotifier = fn
+	return s
+}
+
+// WithTaskFinanceSync injects a callback that mirrors task budget/actual amounts into the central P&L sheet.
+func (s *Service) WithTaskFinanceSync(fn TaskFinanceSyncFunc) *Service {
+	s.taskFinanceSync = fn
 	return s
 }
 
@@ -109,19 +129,40 @@ func (s *Service) CreateTask(ctx context.Context, festSlug, userID string, req C
 		}
 	}
 
+	var budgetType *string
+	if req.BudgetType != nil && strings.TrimSpace(*req.BudgetType) != "" {
+		bt := strings.ToLower(strings.TrimSpace(*req.BudgetType))
+		if bt != BudgetTypeIncome && bt != BudgetTypeExpense {
+			return nil, errors.New("budget_type must be income or expense")
+		}
+		budgetType = &bt
+	}
+	if req.BudgetAmount != nil && *req.BudgetAmount < 0 {
+		return nil, errors.New("budget_amount must be >= 0")
+	}
+	if req.ActualAmount != nil && *req.ActualAmount < 0 {
+		return nil, errors.New("actual_amount must be >= 0")
+	}
+
 	t := Task{
-		Title:       title,
-		Description: req.Description,
-		Status:      status,
-		Priority:    priority,
-		Deadline:    req.Deadline,
-		LinkedType:  linkedType,
-		LinkedID:    linkedID,
-		CreatedBy:   userID,
+		Title:        title,
+		Description:  req.Description,
+		Status:       status,
+		Priority:     priority,
+		Deadline:     req.Deadline,
+		LinkedType:   linkedType,
+		LinkedID:     linkedID,
+		BudgetType:   budgetType,
+		BudgetAmount: req.BudgetAmount,
+		ActualAmount: req.ActualAmount,
+		CreatedBy:    userID,
 	}
 	created, err := s.repo.CreateTask(ctx, fest, t, req.AssigneeMemberIDs, req.Subtasks)
 	if err != nil {
 		return nil, err
+	}
+	if s.taskFinanceSync != nil && created.BudgetType != nil {
+		s.taskFinanceSync(ctx, fest, created, userID, nil, "")
 	}
 	if s.taskAssignedNotifier != nil && len(created.Assignees) > 0 {
 		ids := make([]string, 0, len(created.Assignees))
@@ -260,9 +301,36 @@ func (s *Service) UpdateTask(ctx context.Context, festSlug, taskID, userID strin
 		}
 	}
 
+	if req.BudgetType != nil {
+		if strings.TrimSpace(*req.BudgetType) == "" {
+			updated.BudgetType = nil
+		} else {
+			bt := strings.ToLower(strings.TrimSpace(*req.BudgetType))
+			if bt != BudgetTypeIncome && bt != BudgetTypeExpense {
+				return nil, errors.New("budget_type must be income or expense")
+			}
+			updated.BudgetType = &bt
+		}
+	}
+	if req.BudgetAmount != nil {
+		if *req.BudgetAmount < 0 {
+			return nil, errors.New("budget_amount must be >= 0")
+		}
+		updated.BudgetAmount = req.BudgetAmount
+	}
+	if req.ActualAmount != nil {
+		if *req.ActualAmount < 0 {
+			return nil, errors.New("actual_amount must be >= 0")
+		}
+		updated.ActualAmount = req.ActualAmount
+	}
+
 	res, err := s.repo.UpdateTask(ctx, fest, updated, userID, req.HasAssignees, req.AssigneeMemberIDs)
 	if err != nil {
 		return nil, err
+	}
+	if s.taskFinanceSync != nil && res.BudgetType != nil {
+		s.taskFinanceSync(ctx, fest, res, userID, nil, "")
 	}
 	if req.HasAssignees && s.taskAssignedNotifier != nil && len(res.Assignees) > 0 {
 		added := make([]string, 0, len(res.Assignees))
@@ -356,6 +424,26 @@ func (s *Service) ListComments(ctx context.Context, festSlug, taskID, userID str
 	return comments, limit, offset, err
 }
 
+// UpdateTaskFinance allows assignees, event organisers, or fest.tasks.update holders
+// to report how much was actually spent or received on a task and sync it to the central P&L sheet.
+func (s *Service) UpdateTaskFinance(ctx context.Context, festSlug, taskID, userID string, req UpdateTaskFinanceRequest) (*Task, error) {
+	if req.ActualAmount < 0 {
+		return nil, errors.New("actual_amount must be >= 0")
+	}
+	fest, _, err := s.authorizeTaskAccess(ctx, festSlug, taskID, userID, fests.PermFestTasksUpdate, true)
+	if err != nil {
+		return nil, err
+	}
+	updated, err := s.repo.UpdateTaskFinance(ctx, fest.ID, taskID, req.ActualAmount)
+	if err != nil {
+		return nil, err
+	}
+	if s.taskFinanceSync != nil {
+		s.taskFinanceSync(ctx, fest, updated, userID, req.ProofURL, strings.TrimSpace(req.Note))
+	}
+	return updated, nil
+}
+
 func (s *Service) AddComment(ctx context.Context, festSlug, taskID, userID string, req CreateCommentRequest) (*Comment, error) {
 	fest, _, err := s.authorizeTaskAccess(ctx, festSlug, taskID, userID, fests.PermFestTasksRead, true)
 	if err != nil {
@@ -365,7 +453,29 @@ func (s *Service) AddComment(ctx context.Context, festSlug, taskID, userID strin
 	if len(body) < 1 || len(body) > 4000 {
 		return nil, ErrInvalidCommentBody
 	}
-	return s.repo.AddComment(ctx, fest, taskID, userID, body)
+
+	seen := make(map[string]struct{}, len(req.MentionedUserIDs))
+	mentions := make([]string, 0, len(req.MentionedUserIDs))
+	for _, raw := range req.MentionedUserIDs {
+		uid := strings.TrimSpace(raw)
+		if uid == "" || uid == userID {
+			continue
+		}
+		if _, dup := seen[uid]; dup {
+			continue
+		}
+		seen[uid] = struct{}{}
+		mentions = append(mentions, uid)
+	}
+
+	comment, taskTitle, err := s.repo.AddComment(ctx, fest, taskID, userID, body, mentions)
+	if err != nil {
+		return nil, err
+	}
+	if s.commentMentionNotifier != nil && len(comment.MentionedUserIDs) > 0 {
+		s.commentMentionNotifier(ctx, fest, taskID, taskTitle, comment, comment.MentionedUserIDs)
+	}
+	return comment, nil
 }
 
 func (s *Service) DeleteComment(ctx context.Context, festSlug, taskID, commentID, userID string) error {

@@ -398,6 +398,58 @@ func NewApplication(ctx context.Context) (*Application, error) {
 		}
 	})
 
+	festsService.WithAnnouncementNotifier(func(
+		notifyCtx context.Context,
+		fest *fests.Fest,
+		a *fests.Announcement,
+		memberUserIDs []string,
+	) {
+		meta := notifications.FestAnnouncementMetadata{
+			AnnouncementID: a.ID,
+			FestSlug:       fest.Slug,
+			FestName:       fest.Name,
+			Category:       a.Category,
+			Title:          a.Title,
+		}
+		for _, targetUserID := range memberUserIDs {
+			if _, err := notifService.SendFestAnnouncement(notifyCtx, targetUserID, fest.ID, meta); err != nil {
+				appLogger.Warn("failed to send fest announcement notification",
+					slog.String("user_id", targetUserID),
+					slog.String("announcement_id", a.ID),
+					slog.Any("error", err),
+				)
+			}
+		}
+	})
+
+	eventsService.WithAnnouncementNotifier(func(
+		notifyCtx context.Context,
+		fest *fests.Fest,
+		ev *events.Event,
+		a *events.Announcement,
+		participantUserIDs []string,
+	) {
+		meta := notifications.EventAnnouncementMetadata{
+			AnnouncementID: a.ID,
+			EventID:        ev.ID,
+			EventSlug:      ev.Slug,
+			EventName:      ev.Name,
+			FestSlug:       fest.Slug,
+			FestName:       fest.Name,
+			Category:       a.Category,
+			Title:          a.Title,
+		}
+		for _, targetUserID := range participantUserIDs {
+			if _, err := notifService.SendEventAnnouncement(notifyCtx, targetUserID, fest.ID, meta); err != nil {
+				appLogger.Warn("failed to send event announcement notification",
+					slog.String("user_id", targetUserID),
+					slog.String("announcement_id", a.ID),
+					slog.Any("error", err),
+				)
+			}
+		}
+	})
+
 	// Profit & Loss sheet module (strictly scoped via fest.pnl.* permissions, owner-only by default)
 	pnlRepo := pnl.NewRepository(dbPool)
 	pnlService := pnl.NewService(pnlRepo, festsService)

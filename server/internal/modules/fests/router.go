@@ -36,6 +36,16 @@ func RegisterRoutes(r chi.Router, h *Handler, authMiddleware func(http.Handler) 
 			r.Delete("/sponsors/{sponsorId}", h.HandleDeleteSponsor)
 			r.Post("/sponsors/{sponsorId}/logo", h.HandleUploadSponsorLogo)
 
+			r.Route("/announcements", func(r chi.Router) {
+				r.Get("/", h.HandleListFestAnnouncements)
+				r.Get("/pending", h.HandleListPendingFestAnnouncements)
+				r.Post("/", h.HandleCreateFestAnnouncement)
+				r.Patch("/{announcementId}", h.HandleUpdateFestAnnouncement)
+				r.Delete("/{announcementId}", h.HandleDeleteFestAnnouncement)
+				r.Post("/{announcementId}/approve", h.HandleApproveFestAnnouncement)
+				r.Post("/{announcementId}/reject", h.HandleRejectFestAnnouncement)
+			})
+
 			r.Get("/groups", h.HandleListGroups)
 			r.Get("/members", h.HandleListMembers)
 			r.Post("/members", h.HandleAddMember)

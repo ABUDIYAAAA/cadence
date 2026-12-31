@@ -14,6 +14,8 @@ const (
 	TypeTaskDeadlineReminder NotificationType = "task.deadline_reminder"
 	TypeTaskCommentMention   NotificationType = "task.comment_mention"
 	TypeChatMention          NotificationType = "chat.mention"
+	TypeEventAnnouncement    NotificationType = "event.announcement"
+	TypeFestAnnouncement     NotificationType = "fest.announcement"
 )
 
 var (
@@ -63,6 +65,27 @@ type ChatMentionMetadata struct {
 	AuthorName  string `json:"author_name,omitempty"`
 	MentionKind string `json:"mention_kind"` // "user" | "role" | "everyone"
 	Snippet     string `json:"snippet,omitempty"`
+}
+
+// EventAnnouncementMetadata is the strongly-typed payload for TypeEventAnnouncement.
+type EventAnnouncementMetadata struct {
+	AnnouncementID string `json:"announcement_id"`
+	EventID        string `json:"event_id"`
+	EventSlug      string `json:"event_slug"`
+	EventName      string `json:"event_name"`
+	FestSlug       string `json:"fest_slug"`
+	FestName       string `json:"fest_name,omitempty"`
+	Category       string `json:"category"`
+	Title          string `json:"title"`
+}
+
+// FestAnnouncementMetadata is the strongly-typed payload for TypeFestAnnouncement.
+type FestAnnouncementMetadata struct {
+	AnnouncementID string `json:"announcement_id"`
+	FestSlug       string `json:"fest_slug"`
+	FestName       string `json:"fest_name,omitempty"`
+	Category       string `json:"category"`
+	Title          string `json:"title"`
 }
 
 type Notification struct {

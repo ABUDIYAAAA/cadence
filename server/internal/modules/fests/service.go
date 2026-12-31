@@ -31,8 +31,9 @@ var (
 )
 
 type Service struct {
-	repo  *Repository
-	store storage.ObjectStore
+	repo                 *Repository
+	store                storage.ObjectStore
+	announcementNotifier AnnouncementNotifier
 }
 
 func NewService(repo *Repository, store storage.ObjectStore) *Service {
@@ -40,6 +41,13 @@ func NewService(repo *Repository, store storage.ObjectStore) *Service {
 		repo:  repo,
 		store: store,
 	}
+}
+
+// WithAnnouncementNotifier wires a callback invoked when a fest-level announcement is published
+// so matching fest members receive notifications without fests importing notifications.
+func (s *Service) WithAnnouncementNotifier(fn AnnouncementNotifier) *Service {
+	s.announcementNotifier = fn
+	return s
 }
 
 // CheckSlug validates format and checks availability, returning a UUID-chunked suggestion if taken.

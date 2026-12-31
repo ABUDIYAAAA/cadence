@@ -172,6 +172,47 @@ func (s *Service) SendChatMention(
 	return s.Send(ctx, userID, fID, TypeChatMention, title, body, meta)
 }
 
+// SendEventAnnouncement notifies a confirmed participant when an event announcement is published.
+func (s *Service) SendEventAnnouncement(
+	ctx context.Context,
+	userID, festID string,
+	meta EventAnnouncementMetadata,
+) (*Notification, error) {
+	if userID == "" {
+		return nil, nil
+	}
+	var fID *string
+	if festID != "" {
+		fID = &festID
+	}
+	title := fmt.Sprintf("New update for %s", meta.EventName)
+	body := meta.Title
+	if meta.Category == "problem_statement" {
+		title = fmt.Sprintf("Problem statement released: %s", meta.EventName)
+	}
+	return s.Send(ctx, userID, fID, TypeEventAnnouncement, title, body, meta)
+}
+
+// SendFestAnnouncement notifies a fest member when a fest-level announcement is published.
+func (s *Service) SendFestAnnouncement(
+	ctx context.Context,
+	userID, festID string,
+	meta FestAnnouncementMetadata,
+) (*Notification, error) {
+	if userID == "" {
+		return nil, nil
+	}
+	var fID *string
+	if festID != "" {
+		fID = &festID
+	}
+	title := fmt.Sprintf("Announcement from %s", meta.FestName)
+	if meta.Category == "emergency" {
+		title = fmt.Sprintf("Urgent: %s", meta.FestName)
+	}
+	return s.Send(ctx, userID, fID, TypeFestAnnouncement, title, meta.Title, meta)
+}
+
 func (s *Service) List(ctx context.Context, userID string, unreadOnly bool, limit, offset int) (*NotificationsListResponse, error) {
 	items, unread, err := s.repo.ListByUser(ctx, userID, unreadOnly, limit, offset)
 	if err != nil {

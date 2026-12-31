@@ -16,6 +16,7 @@ func RegisterRoutes(r chi.Router, h *Handler, authMiddleware func(http.Handler) 
 		r.Get("/", h.HandleListEvents)
 		r.Post("/", h.HandleCreateEvent)
 		r.Get("/pending-approvals", h.HandleListPendingApprovals)
+		r.Get("/pending-announcements", h.HandleListPendingAnnouncements)
 
 		r.Route("/{eventSlug}", func(r chi.Router) {
 			r.Get("/", h.HandleGetEvent)
@@ -60,6 +61,15 @@ func RegisterRoutes(r chi.Router, h *Handler, authMiddleware func(http.Handler) 
 				r.Patch("/visibility", h.HandleUpdateTimelineVisibility)
 				r.Patch("/{itemId}", h.HandleUpdateTimelineItem)
 				r.Delete("/{itemId}", h.HandleDeleteTimelineItem)
+			})
+
+			r.Route("/announcements", func(r chi.Router) {
+				r.Get("/", h.HandleListEventAnnouncements)
+				r.Post("/", h.HandleCreateAnnouncement)
+				r.Patch("/{announcementId}", h.HandleUpdateAnnouncement)
+				r.Delete("/{announcementId}", h.HandleDeleteAnnouncement)
+				r.Post("/{announcementId}/approve", h.HandleApproveAnnouncement)
+				r.Post("/{announcementId}/reject", h.HandleRejectAnnouncement)
 			})
 
 			r.Route("/registrations", func(r chi.Router) {

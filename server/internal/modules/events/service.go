@@ -38,10 +38,11 @@ var (
 )
 
 type Service struct {
-	repo          *Repository
-	festsSvc      *fests.Service
-	store         storage.ObjectStore
-	tasksProvider FestTasksProvider
+	repo                 *Repository
+	festsSvc             *fests.Service
+	store                storage.ObjectStore
+	tasksProvider        FestTasksProvider
+	announcementNotifier AnnouncementNotifier
 }
 
 func NewService(repo *Repository, festsSvc *fests.Service, store storage.ObjectStore) *Service {
@@ -56,6 +57,13 @@ func NewService(repo *Repository, festsSvc *fests.Service, store storage.ObjectS
 // includes tasks without events importing the tasks package.
 func (s *Service) WithFestTasksProvider(fn FestTasksProvider) *Service {
 	s.tasksProvider = fn
+	return s
+}
+
+// WithAnnouncementNotifier wires a callback invoked when an event announcement is published
+// so all confirmed participants receive a notification without events importing notifications.
+func (s *Service) WithAnnouncementNotifier(fn AnnouncementNotifier) *Service {
+	s.announcementNotifier = fn
 	return s
 }
 

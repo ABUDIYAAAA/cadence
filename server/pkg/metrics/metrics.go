@@ -100,6 +100,45 @@ var (
 		[]string{"limiter_type", "status"},
 	)
 
+	// Realtime WebSocket Metrics
+	WSActiveConnections = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: "cadence",
+			Subsystem: "ws",
+			Name:      "active_connections",
+			Help:      "Current number of active WebSocket connections",
+		},
+	)
+
+	WSConnectionsTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "cadence",
+			Subsystem: "ws",
+			Name:      "connections_total",
+			Help:      "Total WebSocket connection lifecycle events",
+		},
+		[]string{"status"},
+	)
+
+	WSMessagesTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "cadence",
+			Subsystem: "ws",
+			Name:      "messages_total",
+			Help:      "Total WebSocket messages processed by direction and type",
+		},
+		[]string{"direction", "type"},
+	)
+
+	WSSlowClientDropsTotal = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "cadence",
+			Subsystem: "ws",
+			Name:      "slow_client_drops_total",
+			Help:      "Total WebSocket clients disconnected due to full send buffers",
+		},
+	)
+
 	// Domain & Hackathon Operations Metrics
 	TicketsScannedTotal = promauto.NewCounterVec(
 		prometheus.CounterOpts{

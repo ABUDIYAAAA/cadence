@@ -19,10 +19,16 @@ type Config struct {
 	DatabaseURL       string `env:"DATABASE_URL,required"`
 	RedisURL          string `env:"REDIS_URL,required"`
 	RabbitMQURL       string `env:"RABBITMQ_URL,required"`
-	PGMaxConns        int32  `env:"PG_MAX_CONNS" envDefault:"25"`
-	PGMinConns        int32  `env:"PG_MIN_CONNS" envDefault:"5"`
-	RedisPoolSize     int    `env:"REDIS_POOL_SIZE" envDefault:"25"`
-	RedisMinIdleConns int    `env:"REDIS_MIN_IDLE_CONNS" envDefault:"5"`
+	// Optional Connection Pool Tuning
+	PGMaxConns        int32         `env:"PG_MAX_CONNS" envDefault:"25"`
+	PGMinConns        int32         `env:"PG_MIN_CONNS" envDefault:"5"`
+	RedisPoolSize     int           `env:"REDIS_POOL_SIZE" envDefault:"25"`
+	RedisMinIdleConns int           `env:"REDIS_MIN_IDLE_CONNS" envDefault:"5"`
+
+	// Realtime WebSocket Tuning
+	WSMaxConns        int           `env:"WS_MAX_CONNS" envDefault:"2000"`
+	WSMaxConnsPerUser int           `env:"WS_MAX_CONNS_PER_USER" envDefault:"3"`
+	WSTicketTTL       time.Duration `env:"WS_TICKET_TTL" envDefault:"30s"`
 
 	// SMTP Settings (only initialized when MAIL_ENABLED=true)
 	MailEnabled   bool   `env:"MAIL_ENABLED" envDefault:"false"`

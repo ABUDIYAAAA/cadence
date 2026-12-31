@@ -11,6 +11,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/cors"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
@@ -26,6 +27,7 @@ import (
 	"devclubxnst.com/cadence/internal/modules/tasks"
 	"devclubxnst.com/cadence/internal/outbox"
 	"devclubxnst.com/cadence/internal/ratelimit"
+	"devclubxnst.com/cadence/internal/realtime"
 	"devclubxnst.com/cadence/internal/storage"
 	pkgAudit "devclubxnst.com/cadence/pkg/audit"
 	"devclubxnst.com/cadence/pkg/logger"
@@ -41,6 +43,7 @@ type Application struct {
 	Mailer        *mailer.Mailer
 	MailQueue     *mailer.Queue
 	Limiter       *ratelimit.Limiter
+	Realtime      *realtime.Hub
 	Logger        *slog.Logger
 	Router        *chi.Mux
 	CookieManager *utils.CookieManager
@@ -158,7 +161,7 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	// Global request body size limiter (2 MiB default; multipart image uploads enforce their own 10 MiB limit via media.ReadMultipartImage)
 	router.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Body != nil && !media.IsMultipartUpload(r) {
+			if r.Body != nil && r.URL.Path != "/api/v3/ws" && !media.IsMultipartUpload(r) {
 				r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
 			}
 			next.ServeHTTP(w, r)
@@ -295,10 +298,78 @@ func NewApplication(ctx context.Context) (*Application, error) {
 		appLogger.Info("database backup disabled: R2 credentials not configured")
 	}
 
+	// Realtime WebSocket Hub, Redis Pub/Sub Broker & single-use Ticket Store
+	wsBroker := realtime.NewRedisBroker(redisClient, appLogger)
+	wsHub := realtime.NewHub(realtime.HubConfig{
+		MaxConns:        cfg.WSMaxConns,
+		MaxConnsPerUser: cfg.WSMaxConnsPerUser,
+		Logger:          appLogger,
+	}, wsBroker)
+	wsHub.StartBroker(ctx)
+
+	wsAuthorizer := func(authCtx context.Context, userID, topic string) error {
+		prefix, id, ok := realtime.ParseTopic(topic)
+		if !ok {
+			return fmt.Errorf("invalid topic")
+		}
+		switch prefix {
+		case "user":
+			if id != userID {
+				return fmt.Errorf("forbidden user topic")
+			}
+			return nil
+		case "fest":
+			if _, err := uuid.Parse(id); err != nil {
+				return fmt.Errorf("invalid fest topic id")
+			}
+			var isMember bool
+			err := dbPool.QueryRow(authCtx, `
+				SELECT EXISTS(
+					SELECT 1 FROM fest_members
+					WHERE fest_id = $1::uuid AND user_id = $2::uuid
+				)
+			`, id, userID).Scan(&isMember)
+			if err != nil || !isMember {
+				return fmt.Errorf("forbidden fest topic")
+			}
+			return nil
+		case "event":
+			if _, err := uuid.Parse(id); err != nil {
+				return fmt.Errorf("invalid event topic id")
+			}
+			var isMember bool
+			err := dbPool.QueryRow(authCtx, `
+				SELECT EXISTS(
+					SELECT 1
+					FROM events e
+					JOIN fest_members fm ON fm.fest_id = e.fest_id
+					WHERE e.id = $1::uuid AND fm.user_id = $2::uuid
+				)
+			`, id, userID).Scan(&isMember)
+			if err != nil || !isMember {
+				return fmt.Errorf("forbidden event topic")
+			}
+			return nil
+		default:
+			return fmt.Errorf("unsupported topic prefix")
+		}
+	}
+
+	wsHandler := realtime.NewHandler(
+		wsHub,
+		realtime.NewRedisTicketStore(redisClient),
+		cfg.WSTicketTTL,
+		cfg.FrontendURL,
+		wsAuthorizer,
+		appLogger,
+	)
+
 	router.Route("/api/v3", func(r chi.Router) {
 		r.Get("/health", healthHandlerWithState(cfg, dbPool, redisClient, mailQueue, dbState, appLogger))
 		r.Group(func(r chi.Router) {
 			r.Use(RequireDBMiddleware(dbState))
+			r.With(authMiddleware).Post("/ws/ticket", wsHandler.HandleIssueTicket)
+			r.Get("/ws", wsHandler.HandleConnect)
 			media.RegisterRoutes(r, mediaStore)
 			auth.RegisterRoutes(r, authHandler, authMiddleware)
 			fests.RegisterRoutes(r, festsHandler, authMiddleware)
@@ -315,6 +386,7 @@ func NewApplication(ctx context.Context) (*Application, error) {
 		Mailer:        mailClient,
 		MailQueue:     mailQueue,
 		Limiter:       limiter,
+		Realtime:      wsHub,
 		Logger:        appLogger,
 		Router:        router,
 		CookieManager: cookieManager,

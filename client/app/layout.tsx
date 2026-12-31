@@ -4,6 +4,7 @@ import { Plus_Jakarta_Sans, Geist_Mono } from "next/font/google";
 import "./globals.css";
 import { QueryProvider } from "@/providers/query-provider";
 import { AuthProvider } from "@/providers/auth-provider";
+import { RealtimeProvider } from "@/providers/realtime-provider";
 import { ToastProvider } from "@/providers/toast-provider";
 import { Navbar } from "@/components/layout/navbar";
 import { AppShell } from "@/components/layout/app-shell";
@@ -63,18 +64,20 @@ export default function RootLayout({
       >
         <QueryProvider>
           <AuthProvider>
-            <ToastProvider>
-              <Suspense fallback={<header className="app-header h-12" />}>
-                <Navbar />
-              </Suspense>
-              <Suspense
-                fallback={
-                  <main className="flex-1 min-h-[calc(100vh-3rem)]" />
-                }
-              >
-                <AppShell>{children}</AppShell>
-              </Suspense>
-            </ToastProvider>
+            <RealtimeProvider>
+              <ToastProvider>
+                <Suspense fallback={<header className="app-header h-12" />}>
+                  <Navbar />
+                </Suspense>
+                <Suspense
+                  fallback={
+                    <main className="flex-1 min-h-[calc(100vh-3rem)]" />
+                  }
+                >
+                  <AppShell>{children}</AppShell>
+                </Suspense>
+              </ToastProvider>
+            </RealtimeProvider>
           </AuthProvider>
         </QueryProvider>
       </body>

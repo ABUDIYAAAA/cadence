@@ -19,7 +19,9 @@ import {
   Check,
 } from "lucide-react";
 import { useAuth } from "@/providers/auth-provider";
+import { useRealtimeTopic } from "@/providers/realtime-provider";
 import { useToast } from "@/providers/toast-provider";
+import type { PresencePayload } from "@/types/realtime";
 import { useMyFests } from "@/hooks/fests/use-fests";
 import { getPostAuthRoute, getWorkspaceRoute } from "@/lib/oauth-callback";
 import { Button } from "@/components/ui/button";
@@ -63,6 +65,27 @@ export function Navbar() {
     () => myFests.find((f) => f.slug === workspaceSlug) ?? null,
     [myFests, workspaceSlug]
   );
+
+  const [onlineByFest, setOnlineByFest] = useState<Record<string, number>>({});
+  const festTopic = activeFest ? `fest:${activeFest.id}` : null;
+
+  useRealtimeTopic(festTopic, (env) => {
+    if (
+      (env.type === "subscribed" || env.type === "presence.update") &&
+      env.payload &&
+      activeFest
+    ) {
+      const payload = env.payload as PresencePayload;
+      if (typeof payload.online_count === "number") {
+        setOnlineByFest((prev) => ({
+          ...prev,
+          [activeFest.id]: payload.online_count,
+        }));
+      }
+    }
+  });
+
+  const onlineCount = activeFest ? onlineByFest[activeFest.id] : undefined;
 
   const [isLoggingOut, setIsLoggingOut] = useState(false);
   const [dropdownOpen, setDropdownOpen] = useState(false);
@@ -244,6 +267,15 @@ export function Navbar() {
                   </div>
                 )}
               </div>
+              {onlineCount !== undefined && onlineCount > 0 && (
+                <span
+                  title={`${onlineCount} ${onlineCount === 1 ? "person" : "people"} online in ${activeFest.name}`}
+                  className="hidden sm:inline-flex items-center gap-1.5 rounded-full border border-[var(--card-line)] bg-[var(--card-solid-subtle)] px-2 py-0.5 text-[11px] font-medium tabular-nums text-[var(--ink-secondary)]"
+                >
+                  <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-emerald)]" />
+                  <span>{onlineCount} online</span>
+                </span>
+              )}
             </div>
           )}
         </div>

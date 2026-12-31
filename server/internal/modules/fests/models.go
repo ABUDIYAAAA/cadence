@@ -55,6 +55,8 @@ const (
 	PermFestFormsManage         = "fest.forms.manage"
 	PermFestDepartmentsRead     = "fest.departments.read"
 	PermFestDepartmentsManage   = "fest.departments.manage"
+	PermFestCheckinsManage      = "fest.checkins.manage"
+	PermFestCheckinsScan        = "fest.checkins.scan"
 )
 
 // FestPreferences holds per-fest visibility and behavior settings.

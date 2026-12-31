@@ -1,0 +1,512 @@
+package checkins
+
+import (
+	"context"
+	"strings"
+	"time"
+
+	"devclubxnst.com/cadence/internal/modules/fests"
+)
+
+type Service struct {
+	repo     *Repository
+	festsSvc *fests.Service
+	signer   *TicketSigner
+}
+
+func NewService(repo *Repository, festsSvc *fests.Service, signer *TicketSigner) *Service {
+	return &Service{
+		repo:     repo,
+		festsSvc: festsSvc,
+		signer:   signer,
+	}
+}
+
+func (s *Service) GetMyTicket(ctx context.Context, festSlug, userID string) (*TicketResponse, error) {
+	fest, access, err := s.festsSvc.GetFestWithAccess(ctx, festSlug, userID)
+	if err != nil {
+		return nil, err
+	}
+	if access == nil {
+		return nil, ErrForbidden
+	}
+	memberID, err := s.repo.GetMemberID(ctx, fest.ID, userID)
+	if err != nil {
+		return nil, err
+	}
+	token, err := s.signer.Issue(fest.ID, userID, memberID)
+	if err != nil {
+		return nil, err
+	}
+	return &TicketResponse{
+		FestID:   fest.ID,
+		FestSlug: fest.Slug,
+		UserID:   userID,
+		MemberID: memberID,
+		Ticket:   token,
+	}, nil
+}
+
+// --- Gate Management ---
+
+func (s *Service) ListGates(ctx context.Context, festSlug, userID string) ([]Gate, error) {
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestCheckinsScan)
+	if err != nil {
+		return nil, err
+	}
+	return s.repo.ListGates(ctx, fest.ID)
+}
+
+func (s *Service) ListAvailableSelfCheckinGates(ctx context.Context, festSlug, userID string) ([]AvailableGate, error) {
+	fest, access, err := s.festsSvc.GetFestWithAccess(ctx, festSlug, userID)
+	if err != nil {
+		return nil, err
+	}
+	if access == nil {
+		return nil, ErrForbidden
+	}
+	return s.repo.ListAvailableSelfCheckinGates(ctx, fest.ID, userID)
+}
+
+func (s *Service) CreateGate(ctx context.Context, festSlug, userID string, req CreateGateRequest) (*Gate, error) {
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestCheckinsManage)
+	if err != nil {
+		return nil, err
+	}
+	name := strings.TrimSpace(req.Name)
+	if len(name) < 2 || len(name) > 120 {
+		return nil, ErrInvalidGateName
+	}
+	scanMode := strings.ToLower(strings.TrimSpace(req.ScanMode))
+	if scanMode == "" {
+		scanMode = ScanModeIndividual
+	}
+	if scanMode != ScanModeIndividual && scanMode != ScanModeTeamLeader {
+		return nil, ErrInvalidScanMode
+	}
+	if scanMode == ScanModeTeamLeader && (req.EventID == nil || strings.TrimSpace(*req.EventID) == "") {
+		return nil, ErrTeamEventRequired
+	}
+	codeMode := strings.ToLower(strings.TrimSpace(req.CodeMode))
+	if codeMode == "" {
+		codeMode = CodeModeStatic
+	}
+	if codeMode != CodeModeStatic && codeMode != CodeModeRotating {
+		return nil, ErrInvalidCodeMode
+	}
+	rotationSecs := req.CodeRotationSeconds
+	if rotationSecs < 30 || rotationSecs > 3600 {
+		rotationSecs = 120
+	}
+	if req.RequiresGateID != nil && *req.RequiresGateID != "" {
+		if _, err := s.repo.GetGateByID(ctx, fest.ID, *req.RequiresGateID); err != nil {
+			return nil, err
+		}
+	}
+
+	isActive := true
+	if req.IsActive != nil {
+		isActive = *req.IsActive
+	}
+	staticCode := GenerateStaticCode()
+	rotatingSecret := GenerateRotatingSecret()
+	createdBy := userID
+
+	return s.repo.CreateGate(ctx, Gate{
+		FestID:              fest.ID,
+		Name:                name,
+		Description:         strings.TrimSpace(req.Description),
+		ScanMode:            scanMode,
+		RequiresGateID:      req.RequiresGateID,
+		EventID:             req.EventID,
+		TimelineItemID:      req.TimelineItemID,
+		TaskID:              req.TaskID,
+		AllowSelfCheckin:    req.AllowSelfCheckin,
+		IsActive:            isActive,
+		CodeMode:            codeMode,
+		StaticCode:          &staticCode,
+		RotatingSecret:      &rotatingSecret,
+		CodeRotationSeconds: rotationSecs,
+		OpensAt:             req.OpensAt,
+		ClosesAt:            req.ClosesAt,
+		CreatedBy:           &createdBy,
+	})
+}
+
+func (s *Service) UpdateGate(ctx context.Context, festSlug, gateID, userID string, req UpdateGateRequest) (*Gate, error) {
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestCheckinsManage)
+	if err != nil {
+		return nil, err
+	}
+	existing, err := s.repo.GetGateByID(ctx, fest.ID, gateID)
+	if err != nil {
+		return nil, err
+	}
+	if req.Name != nil {
+		n := strings.TrimSpace(*req.Name)
+		if len(n) < 2 || len(n) > 120 {
+			return nil, ErrInvalidGateName
+		}
+		existing.Name = n
+	}
+	if req.Description != nil {
+		existing.Description = strings.TrimSpace(*req.Description)
+	}
+	if req.ScanMode != nil {
+		sm := strings.ToLower(strings.TrimSpace(*req.ScanMode))
+		if sm != ScanModeIndividual && sm != ScanModeTeamLeader {
+			return nil, ErrInvalidScanMode
+		}
+		existing.ScanMode = sm
+	}
+	if req.EventID != nil {
+		if strings.TrimSpace(*req.EventID) == "" {
+			existing.EventID = nil
+		} else {
+			existing.EventID = req.EventID
+		}
+	}
+	if existing.ScanMode == ScanModeTeamLeader && (existing.EventID == nil || *existing.EventID == "") {
+		return nil, ErrTeamEventRequired
+	}
+	if req.RequiresGateID != nil {
+		if strings.TrimSpace(*req.RequiresGateID) == "" {
+			existing.RequiresGateID = nil
+		} else {
+			cycle, cErr := s.repo.HasPrerequisiteCycle(ctx, fest.ID, existing.ID, *req.RequiresGateID)
+			if cErr != nil {
+				return nil, cErr
+			}
+			if cycle {
+				return nil, ErrPrerequisiteCycle
+			}
+			existing.RequiresGateID = req.RequiresGateID
+		}
+	}
+	if req.TimelineItemID != nil {
+		if strings.TrimSpace(*req.TimelineItemID) == "" {
+			existing.TimelineItemID = nil
+		} else {
+			existing.TimelineItemID = req.TimelineItemID
+		}
+	}
+	if req.TaskID != nil {
+		if strings.TrimSpace(*req.TaskID) == "" {
+			existing.TaskID = nil
+		} else {
+			existing.TaskID = req.TaskID
+		}
+	}
+	if req.AllowSelfCheckin != nil {
+		existing.AllowSelfCheckin = *req.AllowSelfCheckin
+	}
+	if req.IsActive != nil {
+		existing.IsActive = *req.IsActive
+	}
+	if req.CodeMode != nil {
+		cm := strings.ToLower(strings.TrimSpace(*req.CodeMode))
+		if cm != CodeModeStatic && cm != CodeModeRotating {
+			return nil, ErrInvalidCodeMode
+		}
+		existing.CodeMode = cm
+	}
+	if req.CodeRotationSeconds != nil && *req.CodeRotationSeconds >= 30 && *req.CodeRotationSeconds <= 3600 {
+		existing.CodeRotationSeconds = *req.CodeRotationSeconds
+	}
+	if req.OpensAt != nil {
+		existing.OpensAt = req.OpensAt
+	}
+	if req.ClosesAt != nil {
+		existing.ClosesAt = req.ClosesAt
+	}
+	return s.repo.UpdateGate(ctx, *existing)
+}
+
+func (s *Service) DeleteGate(ctx context.Context, festSlug, gateID, userID string) error {
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestCheckinsManage)
+	if err != nil {
+		return err
+	}
+	return s.repo.DeleteGate(ctx, fest.ID, gateID)
+}
+
+func (s *Service) GetGateCode(ctx context.Context, festSlug, gateID, userID string) (*GateCodeResponse, error) {
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestCheckinsScan)
+	if err != nil {
+		return nil, err
+	}
+	gate, err := s.repo.GetGateByID(ctx, fest.ID, gateID)
+	if err != nil {
+		return nil, err
+	}
+	return buildGateCodeResponse(gate, time.Now().UTC()), nil
+}
+
+func (s *Service) RegenerateGateCode(ctx context.Context, festSlug, gateID, userID string) (*GateCodeResponse, error) {
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestCheckinsManage)
+	if err != nil {
+		return nil, err
+	}
+	gate, err := s.repo.GetGateByID(ctx, fest.ID, gateID)
+	if err != nil {
+		return nil, err
+	}
+	staticCode := GenerateStaticCode()
+	rotatingSecret := GenerateRotatingSecret()
+	gate.StaticCode = &staticCode
+	gate.RotatingSecret = &rotatingSecret
+
+	updated, err := s.repo.UpdateGate(ctx, *gate)
+	if err != nil {
+		return nil, err
+	}
+	return buildGateCodeResponse(updated, time.Now().UTC()), nil
+}
+
+func buildGateCodeResponse(gate *Gate, now time.Time) *GateCodeResponse {
+	if gate.CodeMode == CodeModeRotating && gate.RotatingSecret != nil {
+		code, exp := CurrentRotatingCode(*gate.RotatingSecret, gate.CodeRotationSeconds, now)
+		return &GateCodeResponse{
+			GateID:    gate.ID,
+			CodeMode:  gate.CodeMode,
+			Code:      code,
+			ExpiresAt: &exp,
+		}
+	}
+	code := ""
+	if gate.StaticCode != nil {
+		code = *gate.StaticCode
+	}
+	return &GateCodeResponse{
+		GateID:   gate.ID,
+		CodeMode: gate.CodeMode,
+		Code:     code,
+	}
+}
+
+// --- Scanning & Self Check-In ---
+
+func (s *Service) ScanTicket(ctx context.Context, festSlug, gateID, scannerUserID, rawTicket string) (*ScanResult, error) {
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, scannerUserID, fests.PermFestCheckinsScan)
+	if err != nil {
+		return nil, err
+	}
+	payload, err := s.signer.Verify(rawTicket)
+	if err != nil {
+		return nil, err
+	}
+	if payload.FestID != fest.ID {
+		return nil, ErrWrongFestTicket
+	}
+	gate, err := s.repo.GetGateByID(ctx, fest.ID, gateID)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkGateOpen(gate, time.Now().UTC()); err != nil {
+		return nil, err
+	}
+	if err := s.checkPrerequisite(ctx, gate, payload.UserID); err != nil {
+		return nil, err
+	}
+
+	var memberIDPtr *string
+	if payload.MemberID != "" {
+		m := payload.MemberID
+		memberIDPtr = &m
+	}
+	scannerPtr := scannerUserID
+
+	if gate.ScanMode == ScanModeTeamLeader {
+		if gate.EventID == nil || *gate.EventID == "" {
+			return nil, ErrTeamEventRequired
+		}
+		teamID, teamName, memberUserIDs, err := s.repo.FindUserTeamInEvent(ctx, *gate.EventID, payload.UserID)
+		if err != nil {
+			return nil, err
+		}
+		res := &ScanResult{
+			GateID:   gate.ID,
+			GateName: gate.Name,
+			ScanMode: gate.ScanMode,
+			Method:   MethodTeamLeader,
+			TeamID:   &teamID,
+			TeamName: teamName,
+			Members:  make([]ScanMemberOutcome, 0, len(memberUserIDs)),
+		}
+		for _, uid := range memberUserIDs {
+			var mPtr *string
+			if mID, mErr := s.repo.GetMemberID(ctx, fest.ID, uid); mErr == nil {
+				mCopy := mID
+				mPtr = &mCopy
+			}
+			outcome, err := s.repo.RecordSingleCheckin(ctx, fest.ID, gate.ID, uid, mPtr, &teamID, &scannerPtr, MethodTeamLeader)
+			if err != nil {
+				return nil, err
+			}
+			res.Members = append(res.Members, *outcome)
+			if outcome.AlreadyCheckedIn {
+				res.AlreadyCheckedIn++
+			} else {
+				res.NewlyCheckedIn++
+			}
+		}
+		return res, nil
+	}
+
+	outcome, err := s.repo.RecordSingleCheckin(ctx, fest.ID, gate.ID, payload.UserID, memberIDPtr, nil, &scannerPtr, MethodScan)
+	if err != nil {
+		return nil, err
+	}
+	res := &ScanResult{
+		GateID:   gate.ID,
+		GateName: gate.Name,
+		ScanMode: gate.ScanMode,
+		Method:   MethodScan,
+		Members:  []ScanMemberOutcome{*outcome},
+	}
+	if outcome.AlreadyCheckedIn {
+		res.AlreadyCheckedIn = 1
+	} else {
+		res.NewlyCheckedIn = 1
+	}
+	return res, nil
+}
+
+func (s *Service) SelfCheckin(ctx context.Context, festSlug, userID, gateID, suppliedCode string) (*ScanResult, error) {
+	fest, access, err := s.festsSvc.GetFestWithAccess(ctx, festSlug, userID)
+	if err != nil {
+		return nil, err
+	}
+	if access == nil {
+		return nil, ErrForbidden
+	}
+	gate, err := s.repo.GetGateByID(ctx, fest.ID, gateID)
+	if err != nil {
+		return nil, err
+	}
+	if !gate.AllowSelfCheckin {
+		return nil, ErrSelfCheckinOff
+	}
+	now := time.Now().UTC()
+	if err := checkGateOpen(gate, now); err != nil {
+		return nil, err
+	}
+	if !verifyGateCode(gate, suppliedCode, now) {
+		return nil, ErrInvalidGateCode
+	}
+	if err := s.checkPrerequisite(ctx, gate, userID); err != nil {
+		return nil, err
+	}
+
+	var memberIDPtr *string
+	if mID, mErr := s.repo.GetMemberID(ctx, fest.ID, userID); mErr == nil {
+		mCopy := mID
+		memberIDPtr = &mCopy
+	}
+	outcome, err := s.repo.RecordSingleCheckin(ctx, fest.ID, gate.ID, userID, memberIDPtr, nil, nil, MethodSelfCode)
+	if err != nil {
+		return nil, err
+	}
+	res := &ScanResult{
+		GateID:   gate.ID,
+		GateName: gate.Name,
+		ScanMode: gate.ScanMode,
+		Method:   MethodSelfCode,
+		Members:  []ScanMemberOutcome{*outcome},
+	}
+	if outcome.AlreadyCheckedIn {
+		res.AlreadyCheckedIn = 1
+	} else {
+		res.NewlyCheckedIn = 1
+	}
+	return res, nil
+}
+
+func checkGateOpen(gate *Gate, now time.Time) error {
+	if !gate.IsActive {
+		return ErrGateInactive
+	}
+	if gate.OpensAt != nil && now.Before(*gate.OpensAt) {
+		return ErrGateClosed
+	}
+	if gate.ClosesAt != nil && now.After(*gate.ClosesAt) {
+		return ErrGateClosed
+	}
+	return nil
+}
+
+func verifyGateCode(gate *Gate, supplied string, now time.Time) bool {
+	if gate.CodeMode == CodeModeRotating {
+		if gate.RotatingSecret == nil {
+			return false
+		}
+		return VerifyRotatingCode(*gate.RotatingSecret, gate.CodeRotationSeconds, supplied, now)
+	}
+	if gate.StaticCode == nil || *gate.StaticCode == "" {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(supplied), strings.TrimSpace(*gate.StaticCode))
+}
+
+func (s *Service) checkPrerequisite(ctx context.Context, gate *Gate, userID string) error {
+	if gate.RequiresGateID == nil || *gate.RequiresGateID == "" {
+		return nil
+	}
+	ok, err := s.repo.HasCheckedIn(ctx, *gate.RequiresGateID, userID)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return &PrerequisiteNotMetError{
+			RequiredGateID:   *gate.RequiresGateID,
+			RequiredGateName: gate.RequiresGateName,
+		}
+	}
+	return nil
+}
+
+// --- Analytics & Records ---
+
+func (s *Service) ListRecords(ctx context.Context, festSlug, gateID, userID, search string, limit, offset int) ([]Record, error) {
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestCheckinsScan)
+	if err != nil {
+		return nil, err
+	}
+	return s.repo.ListRecords(ctx, fest.ID, gateID, search, limit, offset)
+}
+
+func (s *Service) FestAnalytics(ctx context.Context, festSlug, userID string) (*FestCheckinAnalytics, error) {
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestCheckinsManage)
+	if err != nil {
+		return nil, err
+	}
+	return s.repo.GetFestAnalytics(ctx, fest.ID)
+}
+
+func (s *Service) GateAnalytics(ctx context.Context, festSlug, gateID, userID string) (*GateAnalytics, error) {
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestCheckinsManage)
+	if err != nil {
+		return nil, err
+	}
+	gate, err := s.repo.GetGateByID(ctx, fest.ID, gateID)
+	if err != nil {
+		return nil, err
+	}
+	return s.repo.GetGateAnalytics(ctx, gate)
+}
+
+func (s *Service) ExportGateCSVRecords(ctx context.Context, festSlug, gateID, userID string) (*Gate, []Record, error) {
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestCheckinsManage)
+	if err != nil {
+		return nil, nil, err
+	}
+	gate, err := s.repo.GetGateByID(ctx, fest.ID, gateID)
+	if err != nil {
+		return nil, nil, err
+	}
+	recs, err := s.repo.ListRecords(ctx, fest.ID, gateID, "", 5000, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	return gate, recs, nil
+}

@@ -24,6 +24,7 @@ import (
 	"devclubxnst.com/cadence/internal/modules/auth"
 	"devclubxnst.com/cadence/internal/modules/canvasflow"
 	"devclubxnst.com/cadence/internal/modules/chat"
+	"devclubxnst.com/cadence/internal/modules/checkins"
 	"devclubxnst.com/cadence/internal/modules/departments"
 	"devclubxnst.com/cadence/internal/modules/events"
 	"devclubxnst.com/cadence/internal/modules/fests"
@@ -617,6 +618,12 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	deptService := departments.NewService(deptRepo, festsService)
 	deptHandler := departments.NewHandler(deptService)
 
+	// Fest-wide Check-Ins (HMAC tickets, chained gates, team-leader scans, self check-in codes, analytics & CSV export)
+	checkinsRepo := checkins.NewRepository(dbPool)
+	checkinsSigner := checkins.NewTicketSigner(cfg.JWTAccessSecret)
+	checkinsService := checkins.NewService(checkinsRepo, festsService, checkinsSigner)
+	checkinsHandler := checkins.NewHandler(checkinsService)
+
 	router.Route("/api/v3", func(r chi.Router) {
 		r.Get("/health", healthHandlerWithState(cfg, dbPool, redisClient, mailQueue, dbState, appLogger))
 		r.Group(func(r chi.Router) {
@@ -634,6 +641,7 @@ func NewApplication(ctx context.Context) (*Application, error) {
 			chat.RegisterRoutes(r, chatHandler, authMiddleware)
 			canvasflow.RegisterRoutes(r, cfHandler, authMiddleware, optionalAuthMiddleware)
 			departments.RegisterRoutes(r, deptHandler, authMiddleware)
+			checkins.RegisterRoutes(r, checkinsHandler, authMiddleware)
 		})
 	})
 

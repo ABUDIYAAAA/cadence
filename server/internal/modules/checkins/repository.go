@@ -1,0 +1,486 @@
+package checkins
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type Repository struct {
+	db *pgxpool.Pool
+}
+
+func NewRepository(db *pgxpool.Pool) *Repository {
+	return &Repository{db: db}
+}
+
+func (r *Repository) GetMemberID(ctx context.Context, festID, userID string) (string, error) {
+	var memberID string
+	err := r.db.QueryRow(ctx, `
+		SELECT id::text FROM fest_members
+		WHERE fest_id = $1::uuid AND user_id = $2::uuid
+		LIMIT 1
+	`, festID, userID).Scan(&memberID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", ErrForbidden
+		}
+		return "", fmt.Errorf("lookup fest member id: %w", err)
+	}
+	return memberID, nil
+}
+
+// --- Gate CRUD ---
+
+func (r *Repository) ListGates(ctx context.Context, festID string) ([]Gate, error) {
+	rows, err := r.db.Query(ctx, `
+		SELECT g.id::text, g.fest_id::text, g.name, g.description, g.scan_mode,
+		       g.requires_gate_id::text, COALESCE(p.name, ''),
+		       g.event_id::text, g.timeline_item_id::text, g.task_id::text,
+		       g.allow_self_checkin, g.is_active, g.code_mode,
+		       g.static_code, g.rotating_secret, g.code_rotation_seconds,
+		       g.opens_at, g.closes_at,
+		       (SELECT COUNT(*)::int FROM checkin_records cr WHERE cr.gate_id = g.id) AS checked_in_count,
+		       g.created_by::text, g.created_at, g.updated_at
+		FROM checkin_gates g
+		LEFT JOIN checkin_gates p ON p.id = g.requires_gate_id
+		WHERE g.fest_id = $1::uuid
+		ORDER BY g.created_at ASC
+	`, festID)
+	if err != nil {
+		return nil, fmt.Errorf("list checkin gates: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]Gate, 0)
+	for rows.Next() {
+		var g Gate
+		if err := rows.Scan(
+			&g.ID, &g.FestID, &g.Name, &g.Description, &g.ScanMode,
+			&g.RequiresGateID, &g.RequiresGateName,
+			&g.EventID, &g.TimelineItemID, &g.TaskID,
+			&g.AllowSelfCheckin, &g.IsActive, &g.CodeMode,
+			&g.StaticCode, &g.RotatingSecret, &g.CodeRotationSeconds,
+			&g.OpensAt, &g.ClosesAt, &g.CheckedInCount,
+			&g.CreatedBy, &g.CreatedAt, &g.UpdatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan checkin gate: %w", err)
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}
+
+// ListAvailableSelfCheckinGates returns ONLY active gates where allow_self_checkin = TRUE.
+// Staff-only gates and secret codes are never exposed to participants.
+func (r *Repository) ListAvailableSelfCheckinGates(ctx context.Context, festID, userID string) ([]AvailableGate, error) {
+	rows, err := r.db.Query(ctx, `
+		SELECT g.id::text, g.name, g.description,
+		       g.requires_gate_id::text, COALESCE(p.name, ''),
+		       g.event_id::text, g.timeline_item_id::text, g.task_id::text,
+		       g.code_mode, g.opens_at, g.closes_at,
+		       cr.checked_in_at
+		FROM checkin_gates g
+		LEFT JOIN checkin_gates p ON p.id = g.requires_gate_id
+		LEFT JOIN checkin_records cr ON cr.gate_id = g.id AND cr.user_id = $2::uuid
+		WHERE g.fest_id = $1::uuid
+		  AND g.allow_self_checkin = TRUE
+		  AND g.is_active = TRUE
+		ORDER BY g.created_at ASC
+	`, festID, userID)
+	if err != nil {
+		return nil, fmt.Errorf("list available self-checkin gates: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]AvailableGate, 0)
+	for rows.Next() {
+		var g AvailableGate
+		var checkedInAt *time.Time
+		if err := rows.Scan(
+			&g.ID, &g.Name, &g.Description,
+			&g.RequiresGateID, &g.RequiresGateName,
+			&g.EventID, &g.TimelineItemID, &g.TaskID,
+			&g.CodeMode, &g.OpensAt, &g.ClosesAt,
+			&checkedInAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan available gate: %w", err)
+		}
+		if checkedInAt != nil {
+			g.AlreadyCheckedIn = true
+			g.CheckedInAt = checkedInAt
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}
+
+func (r *Repository) GetGateByID(ctx context.Context, festID, gateID string) (*Gate, error) {
+	var g Gate
+	err := r.db.QueryRow(ctx, `
+		SELECT g.id::text, g.fest_id::text, g.name, g.description, g.scan_mode,
+		       g.requires_gate_id::text, COALESCE(p.name, ''),
+		       g.event_id::text, g.timeline_item_id::text, g.task_id::text,
+		       g.allow_self_checkin, g.is_active, g.code_mode,
+		       g.static_code, g.rotating_secret, g.code_rotation_seconds,
+		       g.opens_at, g.closes_at,
+		       (SELECT COUNT(*)::int FROM checkin_records cr WHERE cr.gate_id = g.id) AS checked_in_count,
+		       g.created_by::text, g.created_at, g.updated_at
+		FROM checkin_gates g
+		LEFT JOIN checkin_gates p ON p.id = g.requires_gate_id
+		WHERE g.fest_id = $1::uuid AND g.id = $2::uuid
+	`, festID, gateID).Scan(
+		&g.ID, &g.FestID, &g.Name, &g.Description, &g.ScanMode,
+		&g.RequiresGateID, &g.RequiresGateName,
+		&g.EventID, &g.TimelineItemID, &g.TaskID,
+		&g.AllowSelfCheckin, &g.IsActive, &g.CodeMode,
+		&g.StaticCode, &g.RotatingSecret, &g.CodeRotationSeconds,
+		&g.OpensAt, &g.ClosesAt, &g.CheckedInCount,
+		&g.CreatedBy, &g.CreatedAt, &g.UpdatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrGateNotFound
+		}
+		return nil, fmt.Errorf("get checkin gate: %w", err)
+	}
+	return &g, nil
+}
+
+func (r *Repository) CreateGate(ctx context.Context, g Gate) (*Gate, error) {
+	var id string
+	err := r.db.QueryRow(ctx, `
+		INSERT INTO checkin_gates (
+			fest_id, name, description, scan_mode, requires_gate_id,
+			event_id, timeline_item_id, task_id,
+			allow_self_checkin, is_active, code_mode,
+			static_code, rotating_secret, code_rotation_seconds,
+			opens_at, closes_at, created_by
+		)
+		VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+		RETURNING id::text
+	`, g.FestID, g.Name, g.Description, g.ScanMode, g.RequiresGateID,
+		g.EventID, g.TimelineItemID, g.TaskID,
+		g.AllowSelfCheckin, g.IsActive, g.CodeMode,
+		g.StaticCode, g.RotatingSecret, g.CodeRotationSeconds,
+		g.OpensAt, g.ClosesAt, g.CreatedBy,
+	).Scan(&id)
+	if err != nil {
+		return nil, fmt.Errorf("create checkin gate: %w", err)
+	}
+	return r.GetGateByID(ctx, g.FestID, id)
+}
+
+func (r *Repository) UpdateGate(ctx context.Context, g Gate) (*Gate, error) {
+	tag, err := r.db.Exec(ctx, `
+		UPDATE checkin_gates
+		SET name = $3, description = $4, scan_mode = $5, requires_gate_id = $6,
+		    event_id = $7, timeline_item_id = $8, task_id = $9,
+		    allow_self_checkin = $10, is_active = $11, code_mode = $12,
+		    static_code = $13, rotating_secret = $14, code_rotation_seconds = $15,
+		    opens_at = $16, closes_at = $17, updated_at = CURRENT_TIMESTAMP
+		WHERE fest_id = $1::uuid AND id = $2::uuid
+	`, g.FestID, g.ID, g.Name, g.Description, g.ScanMode, g.RequiresGateID,
+		g.EventID, g.TimelineItemID, g.TaskID,
+		g.AllowSelfCheckin, g.IsActive, g.CodeMode,
+		g.StaticCode, g.RotatingSecret, g.CodeRotationSeconds,
+		g.OpensAt, g.ClosesAt,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("update checkin gate: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return nil, ErrGateNotFound
+	}
+	return r.GetGateByID(ctx, g.FestID, g.ID)
+}
+
+func (r *Repository) DeleteGate(ctx context.Context, festID, gateID string) error {
+	tag, err := r.db.Exec(ctx, `DELETE FROM checkin_gates WHERE fest_id = $1::uuid AND id = $2::uuid`, festID, gateID)
+	if err != nil {
+		return fmt.Errorf("delete checkin gate: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrGateNotFound
+	}
+	return nil
+}
+
+// HasPrerequisiteCycle checks whether setting gateID.requires_gate_id = reqGateID creates a cycle.
+func (r *Repository) HasPrerequisiteCycle(ctx context.Context, festID, gateID, reqGateID string) (bool, error) {
+	if gateID != "" && gateID == reqGateID {
+		return true, nil
+	}
+	var cur *string
+	next := reqGateID
+	visited := make(map[string]struct{})
+	for i := 0; i < 32 && next != ""; i++ {
+		if _, seen := visited[next]; seen {
+			return true, nil
+		}
+		visited[next] = struct{}{}
+		err := r.db.QueryRow(ctx, `
+			SELECT requires_gate_id::text FROM checkin_gates WHERE fest_id = $1::uuid AND id = $2::uuid
+		`, festID, next).Scan(&cur)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return false, ErrGateNotFound
+			}
+			return false, err
+		}
+		if cur == nil || *cur == "" {
+			return false, nil
+		}
+		if gateID != "" && *cur == gateID {
+			return true, nil
+		}
+		next = *cur
+	}
+	return false, nil
+}
+
+// --- Scanning / Check-In Persistence ---
+
+func (r *Repository) HasCheckedIn(ctx context.Context, gateID, userID string) (bool, error) {
+	var ok bool
+	err := r.db.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM checkin_records WHERE gate_id = $1::uuid AND user_id = $2::uuid)
+	`, gateID, userID).Scan(&ok)
+	return ok, err
+}
+
+func (r *Repository) RecordSingleCheckin(ctx context.Context, festID, gateID, userID string, memberID, teamID, scannedBy *string, method string) (*ScanMemberOutcome, error) {
+	var (
+		outcome   ScanMemberOutcome
+		inserted  bool
+		checkedAt time.Time
+	)
+	err := r.db.QueryRow(ctx, `
+		WITH ins AS (
+			INSERT INTO checkin_records (fest_id, gate_id, user_id, member_id, team_id, method, scanned_by)
+			VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7)
+			ON CONFLICT (gate_id, user_id) DO NOTHING
+			RETURNING user_id, checked_in_at, TRUE AS inserted
+		)
+		SELECT COALESCE(u.id::text, $3), COALESCE(u.name, ''), COALESCE(u.email, ''),
+		       COALESCE(ins.checked_in_at, cr.checked_in_at),
+		       COALESCE(ins.inserted, FALSE)
+		FROM users u
+		LEFT JOIN ins ON ins.user_id = u.id
+		LEFT JOIN checkin_records cr ON cr.gate_id = $2::uuid AND cr.user_id = u.id
+		WHERE u.id = $3::uuid
+	`, festID, gateID, userID, memberID, teamID, method, scannedBy).Scan(
+		&outcome.UserID, &outcome.UserName, &outcome.UserEmail, &checkedAt, &inserted,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("record checkin: %w", err)
+	}
+	outcome.CheckedInAt = checkedAt
+	outcome.AlreadyCheckedIn = !inserted
+	return &outcome, nil
+}
+
+// FindUserTeamInEvent returns the team ID, team name, and all user IDs belonging to userID's team in eventID.
+func (r *Repository) FindUserTeamInEvent(ctx context.Context, eventID, userID string) (teamID, teamName string, memberUserIDs []string, err error) {
+	err = r.db.QueryRow(ctx, `
+		SELECT t.id::text, t.name
+		FROM event_teams t
+		JOIN event_team_members tm ON tm.team_id = t.id
+		WHERE t.event_id = $1::uuid AND tm.user_id = $2::uuid
+		LIMIT 1
+	`, eventID, userID).Scan(&teamID, &teamName)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", "", nil, ErrNotInTeam
+		}
+		return "", "", nil, fmt.Errorf("find user team for checkin: %w", err)
+	}
+
+	rows, err := r.db.Query(ctx, `
+		SELECT DISTINCT user_id::text FROM event_team_members
+		WHERE team_id = $1::uuid AND user_id IS NOT NULL
+	`, teamID)
+	if err != nil {
+		return "", "", nil, fmt.Errorf("list team members for checkin: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var uid string
+		if err := rows.Scan(&uid); err != nil {
+			return "", "", nil, err
+		}
+		if uid != "" {
+			memberUserIDs = append(memberUserIDs, uid)
+		}
+	}
+	return teamID, teamName, memberUserIDs, rows.Err()
+}
+
+// --- Records, Analytics & Export ---
+
+func (r *Repository) ListRecords(ctx context.Context, festID, gateID, search string, limit, offset int) ([]Record, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 50
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	q := `
+		SELECT cr.id::text, cr.fest_id::text, cr.gate_id::text, g.name,
+		       cr.user_id::text, COALESCE(u.name, ''), COALESCE(u.email, ''),
+		       cr.member_id::text, cr.team_id::text, COALESCE(t.name, ''),
+		       cr.method, cr.scanned_by::text, COALESCE(sc.name, ''), cr.checked_in_at
+		FROM checkin_records cr
+		JOIN checkin_gates g ON g.id = cr.gate_id
+		JOIN users u ON u.id = cr.user_id
+		LEFT JOIN event_teams t ON t.id = cr.team_id
+		LEFT JOIN users sc ON sc.id = cr.scanned_by
+		WHERE cr.fest_id = $1::uuid AND cr.gate_id = $2::uuid
+		  AND ($3 = '' OR LOWER(u.name) LIKE '%' || LOWER($3) || '%' OR LOWER(u.email) LIKE '%' || LOWER($3) || '%' OR LOWER(COALESCE(t.name, '')) LIKE '%' || LOWER($3) || '%')
+		ORDER BY cr.checked_in_at DESC
+		LIMIT $4 OFFSET $5
+	`
+	rows, err := r.db.Query(ctx, q, festID, gateID, strings.TrimSpace(search), limit, offset)
+	if err != nil {
+		return nil, fmt.Errorf("list checkin records: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]Record, 0)
+	for rows.Next() {
+		var rec Record
+		if err := rows.Scan(
+			&rec.ID, &rec.FestID, &rec.GateID, &rec.GateName,
+			&rec.UserID, &rec.UserName, &rec.UserEmail,
+			&rec.MemberID, &rec.TeamID, &rec.TeamName,
+			&rec.Method, &rec.ScannedBy, &rec.ScannerName, &rec.CheckedInAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan checkin record: %w", err)
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+func (r *Repository) GetFestAnalytics(ctx context.Context, festID string) (*FestCheckinAnalytics, error) {
+	out := &FestCheckinAnalytics{
+		FestID: festID,
+		Gates:  make([]GateSummaryRow, 0),
+	}
+	_ = r.db.QueryRow(ctx, `
+		SELECT COUNT(*)::int, COUNT(DISTINCT user_id)::int
+		FROM checkin_records WHERE fest_id = $1::uuid
+	`, festID).Scan(&out.TotalCheckins, &out.UniqueUsers)
+
+	rows, err := r.db.Query(ctx, `
+		SELECT g.id::text, g.name, g.scan_mode, g.is_active,
+		       COUNT(cr.id)::int,
+		       COUNT(DISTINCT cr.team_id)::int
+		FROM checkin_gates g
+		LEFT JOIN checkin_records cr ON cr.gate_id = g.id
+		WHERE g.fest_id = $1::uuid
+		GROUP BY g.id
+		ORDER BY g.created_at ASC
+	`, festID)
+	if err != nil {
+		return nil, fmt.Errorf("fest checkin analytics: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var row GateSummaryRow
+		if err := rows.Scan(&row.GateID, &row.GateName, &row.ScanMode, &row.IsActive, &row.TotalCheckedIn, &row.UniqueTeams); err != nil {
+			return nil, err
+		}
+		out.Gates = append(out.Gates, row)
+	}
+	out.TotalGates = len(out.Gates)
+	return out, rows.Err()
+}
+
+func (r *Repository) GetGateAnalytics(ctx context.Context, gate *Gate) (*GateAnalytics, error) {
+	out := &GateAnalytics{
+		GateID:           gate.ID,
+		GateName:         gate.Name,
+		ScanMode:         gate.ScanMode,
+		ByMethod:         map[string]int{},
+		HourlyThroughput: []HourlyBucket{},
+	}
+
+	_ = r.db.QueryRow(ctx, `
+		SELECT COUNT(*)::int, COUNT(DISTINCT user_id)::int, COUNT(DISTINCT team_id)::int
+		FROM checkin_records WHERE gate_id = $1::uuid
+	`, gate.ID).Scan(&out.TotalCheckedIn, &out.UniqueUsers, &out.UniqueTeams)
+
+	methodRows, err := r.db.Query(ctx, `
+		SELECT method, COUNT(*)::int FROM checkin_records WHERE gate_id = $1::uuid GROUP BY method
+	`, gate.ID)
+	if err == nil {
+		for methodRows.Next() {
+			var m string
+			var c int
+			if methodRows.Scan(&m, &c) == nil {
+				out.ByMethod[m] = c
+			}
+		}
+		methodRows.Close()
+	}
+
+	hourRows, err := r.db.Query(ctx, `
+		SELECT date_trunc('hour', checked_in_at) AS bucket, COUNT(*)::int
+		FROM checkin_records
+		WHERE gate_id = $1::uuid
+		GROUP BY bucket
+		ORDER BY bucket ASC
+	`, gate.ID)
+	if err == nil {
+		for hourRows.Next() {
+			var hb HourlyBucket
+			if hourRows.Scan(&hb.Hour, &hb.Count) == nil {
+				out.HourlyThroughput = append(out.HourlyThroughput, hb)
+			}
+		}
+		hourRows.Close()
+	}
+
+	// If gate is linked to an event, return team-level check-in progress breakdown.
+	if gate.EventID != nil && *gate.EventID != "" {
+		tRows, err := r.db.Query(ctx, `
+			SELECT t.id::text, t.name,
+			       COUNT(tm.user_id)::int AS total_members,
+			       COUNT(cr.id)::int AS checked_in_count
+			FROM event_teams t
+			JOIN event_team_members tm ON tm.team_id = t.id
+			LEFT JOIN checkin_records cr ON cr.gate_id = $1::uuid AND cr.user_id = tm.user_id
+			WHERE t.event_id = $2::uuid
+			GROUP BY t.id, t.name
+			ORDER BY checked_in_count DESC, t.name ASC
+		`, gate.ID, *gate.EventID)
+		if err == nil {
+			out.Teams = make([]TeamCheckinStatus, 0)
+			for tRows.Next() {
+				var ts TeamCheckinStatus
+				if tRows.Scan(&ts.TeamID, &ts.TeamName, &ts.TotalMembers, &ts.CheckedInCount) == nil {
+					switch {
+					case ts.CheckedInCount == 0:
+						ts.Status = "pending"
+					case ts.CheckedInCount >= ts.TotalMembers:
+						ts.Status = "complete"
+					default:
+						ts.Status = "partial"
+					}
+					out.Teams = append(out.Teams, ts)
+				}
+			}
+			tRows.Close()
+		}
+	}
+
+	return out, nil
+}

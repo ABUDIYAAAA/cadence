@@ -14,8 +14,10 @@ import (
 	"devclubxnst.com/cadence/internal/database"
 	"devclubxnst.com/cadence/internal/media"
 	"devclubxnst.com/cadence/internal/modules/audit"
+	"devclubxnst.com/cadence/internal/modules/chat"
 	"devclubxnst.com/cadence/internal/modules/events"
 	"devclubxnst.com/cadence/internal/modules/fests"
+	"devclubxnst.com/cadence/internal/modules/notifications"
 	"devclubxnst.com/cadence/internal/outbox"
 	"devclubxnst.com/cadence/internal/storage"
 	"devclubxnst.com/cadence/internal/worker"
@@ -101,6 +103,43 @@ func main() {
 		},
 	))
 	reg.Register(audit.NewWorker(auditBroker, audit.NewRepository(dbPool), concurrency, appLogger))
+
+	chatNotifBroker, err := amqpqueue.NewAMQPBroker(amqpqueue.Config{
+		URL:            cfg.RabbitMQURL,
+		QueueName:      chat.NotificationQueueName,
+		DLQName:        chat.NotificationDLQName,
+		ConsumerPrefix: "chat-notif-worker",
+		Prefetch:       10,
+		MaxRetries:     amqpqueue.DefaultMaxRetries,
+		PublishTimeout: 5 * time.Second,
+		Logger:         appLogger.With(slog.String("component", "chat_notif_amqp")),
+	})
+	if err != nil {
+		log.Fatalf("Failed to connect chat notification AMQP broker: %v", err)
+	}
+	defer func() { _ = chatNotifBroker.Close() }()
+
+	notifService := notifications.NewService(notifications.NewRepository(dbPool), nil, appLogger)
+	reg.Register(chat.NewWorker(
+		chatNotifBroker,
+		chat.NewRepository(dbPool, nil),
+		func(notifyCtx context.Context, job chat.NotificationJob, userID, mentionKind string) error {
+			_, sendErr := notifService.SendChatMention(notifyCtx, userID, job.FestID, notifications.ChatMentionMetadata{
+				ChannelID:   job.ChannelID,
+				ChannelName: job.ChannelName,
+				MessageID:   job.MessageID,
+				FestSlug:    job.FestSlug,
+				FestName:    job.FestName,
+				AuthorID:    job.AuthorID,
+				AuthorName:  job.AuthorName,
+				MentionKind: mentionKind,
+				Snippet:     job.Snippet,
+			})
+			return sendErr
+		},
+		concurrency,
+		appLogger,
+	))
 
 	if cfg.MediaStorageEnabled() {
 		mediaStore, err := storage.NewR2Store(storage.R2Config{

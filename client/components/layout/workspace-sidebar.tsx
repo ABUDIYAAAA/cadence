@@ -6,6 +6,7 @@ import { usePathname } from "next/navigation";
 import {
   Calendar,
   CalendarDays,
+  CalendarRange,
   CheckSquare,
   ChevronDown,
   ChevronUp,
@@ -459,6 +460,11 @@ export function WorkspaceSidebar() {
         icon: CalendarDays,
       });
     }
+    items.push({
+      label: "Timeline",
+      href: `${baseHref}/timeline`,
+      icon: CalendarRange,
+    });
     items.push({
       label: "Tasks",
       href: `${baseHref}/tasks`,

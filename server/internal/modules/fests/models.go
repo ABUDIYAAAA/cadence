@@ -50,6 +50,7 @@ const (
 	PermFestPnLCreate           = "fest.pnl.create"
 	PermFestPnLUpdate           = "fest.pnl.update"
 	PermFestPnLDelete           = "fest.pnl.delete"
+	PermFestChatManage          = "fest.chat.manage"
 )
 
 // FestPreferences holds per-fest visibility and behavior settings.

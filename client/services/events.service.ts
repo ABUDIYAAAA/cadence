@@ -13,6 +13,8 @@ import type {
   EventsResponse,
   EventTimelineResponse,
   EventUsersResponse,
+  FestTimelineParams,
+  FestTimelineResponse,
   ImportEventUsersRequest,
   ImportEventUsersResponse,
   TimelineItemResponse,
@@ -239,6 +241,19 @@ export const eventsService = {
     const { data } = await apiClient.post<BulkApproveTeamsResponse>(
       `${festEventsPath(festSlug)}/${encodeURIComponent(eventSlug)}/teams/approve-import`,
       { identifiers }
+    );
+    return data;
+  },
+
+  /* --- Fest-wide Unified Timeline --- */
+
+  async getFestTimeline(
+    festSlug: string,
+    params?: FestTimelineParams
+  ): Promise<FestTimelineResponse> {
+    const { data } = await apiClient.get<FestTimelineResponse>(
+      `/fests/${encodeURIComponent(festSlug)}/timeline`,
+      { params }
     );
     return data;
   },

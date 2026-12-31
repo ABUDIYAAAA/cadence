@@ -13,6 +13,7 @@ const (
 	TypeTaskAssigned         NotificationType = "task.assigned"
 	TypeTaskDeadlineReminder NotificationType = "task.deadline_reminder"
 	TypeTaskCommentMention   NotificationType = "task.comment_mention"
+	TypeChatMention          NotificationType = "chat.mention"
 )
 
 var (
@@ -49,6 +50,19 @@ type TaskCommentMentionMetadata struct {
 	AuthorID   string `json:"author_id"`
 	AuthorName string `json:"author_name,omitempty"`
 	Snippet    string `json:"snippet,omitempty"`
+}
+
+// ChatMentionMetadata is the strongly-typed payload for TypeChatMention.
+type ChatMentionMetadata struct {
+	ChannelID   string `json:"channel_id"`
+	ChannelName string `json:"channel_name"`
+	MessageID   string `json:"message_id"`
+	FestSlug    string `json:"fest_slug"`
+	FestName    string `json:"fest_name,omitempty"`
+	AuthorID    string `json:"author_id"`
+	AuthorName  string `json:"author_name,omitempty"`
+	MentionKind string `json:"mention_kind"` // "user" | "role" | "everyone"
+	Snippet     string `json:"snippet,omitempty"`
 }
 
 type Notification struct {

@@ -142,6 +142,36 @@ func (s *Service) SendTaskCommentMention(
 	return s.Send(ctx, userID, fID, TypeTaskCommentMention, title, body, meta)
 }
 
+// SendChatMention sends a strongly-typed notification for @user, @role, or @everyone chat mentions.
+func (s *Service) SendChatMention(
+	ctx context.Context,
+	userID, festID string,
+	meta ChatMentionMetadata,
+) (*Notification, error) {
+	if userID == "" {
+		return nil, nil
+	}
+	var fID *string
+	if festID != "" {
+		fID = &festID
+	}
+	author := meta.AuthorName
+	if author == "" {
+		author = "Someone"
+	}
+	title := fmt.Sprintf("Mention in #%s", meta.ChannelName)
+	body := fmt.Sprintf("%s mentioned you in #%s", author, meta.ChannelName)
+	if meta.MentionKind == "everyone" {
+		body = fmt.Sprintf("%s mentioned @everyone in #%s", author, meta.ChannelName)
+	} else if meta.MentionKind == "role" {
+		body = fmt.Sprintf("%s mentioned your role in #%s", author, meta.ChannelName)
+	}
+	if meta.Snippet != "" {
+		body += ": " + meta.Snippet
+	}
+	return s.Send(ctx, userID, fID, TypeChatMention, title, body, meta)
+}
+
 func (s *Service) List(ctx context.Context, userID string, unreadOnly bool, limit, offset int) (*NotificationsListResponse, error) {
 	items, unread, err := s.repo.ListByUser(ctx, userID, unreadOnly, limit, offset)
 	if err != nil {

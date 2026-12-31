@@ -3,6 +3,7 @@ package bootstrap
 import (
 	"context"
 	"crypto/subtle"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 	"devclubxnst.com/cadence/internal/media"
 	auditMod "devclubxnst.com/cadence/internal/modules/audit"
 	"devclubxnst.com/cadence/internal/modules/auth"
+	"devclubxnst.com/cadence/internal/modules/chat"
 	"devclubxnst.com/cadence/internal/modules/events"
 	"devclubxnst.com/cadence/internal/modules/fests"
 	"devclubxnst.com/cadence/internal/modules/notifications"
@@ -31,6 +33,7 @@ import (
 	"devclubxnst.com/cadence/internal/ratelimit"
 	"devclubxnst.com/cadence/internal/realtime"
 	"devclubxnst.com/cadence/internal/storage"
+	"devclubxnst.com/cadence/pkg/amqpqueue"
 	pkgAudit "devclubxnst.com/cadence/pkg/audit"
 	"devclubxnst.com/cadence/pkg/logger"
 	"devclubxnst.com/cadence/pkg/utils"
@@ -309,6 +312,8 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	}, wsBroker)
 	wsHub.StartBroker(ctx)
 
+	chatRepo := chat.NewRepository(dbPool, redisClient)
+
 	wsAuthorizer := func(authCtx context.Context, userID, topic string) error {
 		prefix, id, ok := realtime.ParseTopic(topic)
 		if !ok {
@@ -350,6 +355,15 @@ func NewApplication(ctx context.Context) (*Application, error) {
 			`, id, userID).Scan(&isMember)
 			if err != nil || !isMember {
 				return fmt.Errorf("forbidden event topic")
+			}
+			return nil
+		case "chat":
+			if _, err := uuid.Parse(id); err != nil {
+				return fmt.Errorf("invalid chat topic id")
+			}
+			canRead, err := chatRepo.CanReadChannel(authCtx, id, userID)
+			if err != nil || !canRead {
+				return fmt.Errorf("forbidden chat topic")
 			}
 			return nil
 		default:
@@ -449,6 +463,62 @@ func NewApplication(ctx context.Context) (*Application, error) {
 		}
 	})
 
+	// Mini-Discord Chat module (Postgres source of truth, Redis perm cache/PubSub, RabbitMQ mention fan-out)
+	chatService := chat.NewService(chatRepo, festsService, mediaStore, limiter, wsHub, appLogger)
+	var chatNotifBroker amqpqueue.Broker
+	if cfg.RabbitMQURL != "" {
+		if b, bErr := amqpqueue.NewAMQPBroker(amqpqueue.Config{
+			URL:            cfg.RabbitMQURL,
+			QueueName:      chat.NotificationQueueName,
+			DLQName:        chat.NotificationDLQName,
+			ConsumerPrefix: "api-chat-pub",
+			Prefetch:       1,
+			MaxRetries:     amqpqueue.DefaultMaxRetries,
+			PublishTimeout: 5 * time.Second,
+			Logger:         appLogger.With(slog.String("component", "chat_notif_amqp")),
+		}); bErr != nil {
+			appLogger.Warn("chat notification AMQP publisher unavailable; falling back to async in-process fan-out", slog.Any("error", bErr))
+		} else {
+			chatNotifBroker = b
+		}
+	}
+	chatService.WithNotificationEnqueuer(func(enqCtx context.Context, job chat.NotificationJob) error {
+		if chatNotifBroker != nil && chatNotifBroker.IsHealthy() {
+			payload, mErr := json.Marshal(job)
+			if mErr != nil {
+				return mErr
+			}
+			return chatNotifBroker.Publish(enqCtx, payload)
+		}
+		go func() {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			recipients, rErr := chatRepo.ResolveMentionRecipients(bgCtx, job)
+			if rErr != nil {
+				appLogger.Warn("chat mention fallback resolution failed", slog.String("channel_id", job.ChannelID), slog.Any("error", rErr))
+				return
+			}
+			for _, rec := range recipients {
+				if rec.UserID == "" || rec.UserID == job.AuthorID {
+					continue
+				}
+				_, _ = notifService.SendChatMention(bgCtx, rec.UserID, job.FestID, notifications.ChatMentionMetadata{
+					ChannelID:   job.ChannelID,
+					ChannelName: job.ChannelName,
+					MessageID:   job.MessageID,
+					FestSlug:    job.FestSlug,
+					FestName:    job.FestName,
+					AuthorID:    job.AuthorID,
+					AuthorName:  job.AuthorName,
+					MentionKind: rec.Kind,
+					Snippet:     job.Snippet,
+				})
+			}
+		}()
+		return nil
+	})
+	chatHandler := chat.NewHandler(chatService)
+
 	router.Route("/api/v3", func(r chi.Router) {
 		r.Get("/health", healthHandlerWithState(cfg, dbPool, redisClient, mailQueue, dbState, appLogger))
 		r.Group(func(r chi.Router) {
@@ -462,6 +532,7 @@ func NewApplication(ctx context.Context) (*Application, error) {
 			events.RegisterRoutes(r, eventsHandler, authMiddleware)
 			tasks.RegisterRoutes(r, tasksHandler, authMiddleware)
 			pnl.RegisterRoutes(r, pnlHandler, authMiddleware)
+			chat.RegisterRoutes(r, chatHandler, authMiddleware)
 		})
 	})
 

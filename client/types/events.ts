@@ -286,4 +286,81 @@ export interface BulkApproveTeamsResponse {
   results: BulkApproveTeamResult[];
 }
 
+/* --- Fest-wide Unified Timeline & Conflict Detection --- */
+
+export type TimelineEntryKind = "event" | "timeline_item" | "task";
+export type TimelineConflictType = "venue" | "time";
+
+export interface FestTimelineEntry {
+  kind: TimelineEntryKind;
+  id: string;
+  title: string;
+  description?: string;
+  venue?: string;
+  start_time?: string | null;
+  end_time?: string | null;
+  status?: string;
+  priority?: string;
+  event_id?: string;
+  event_slug?: string;
+  event_name?: string;
+  linked_type?: string | null;
+  linked_id?: string | null;
+  sort_order?: number;
+  has_venue_conflict?: boolean;
+  has_time_overlap?: boolean;
+}
+
+export interface TimelineConflictRef {
+  kind: TimelineEntryKind;
+  id: string;
+  title: string;
+  venue?: string;
+  event_id?: string;
+  event_slug?: string;
+  event_name?: string;
+  start_time: string;
+  end_time: string;
+}
+
+export interface TimelineConflict {
+  id: string;
+  type: TimelineConflictType;
+  venue?: string;
+  overlap_start: string;
+  overlap_end: string;
+  entries: TimelineConflictRef[];
+}
+
+export interface FestTimelineSummary {
+  total_events: number;
+  total_timeline_items: number;
+  total_tasks: number;
+  venue_conflict_count: number;
+  time_overlap_count: number;
+  venues: string[];
+}
+
+export interface FestTimelineResponse {
+  fest_id: string;
+  fest_slug: string;
+  fest_name: string;
+  start_date: string | null;
+  end_date: string | null;
+  items: FestTimelineEntry[];
+  unscheduled_tasks?: FestTimelineEntry[];
+  conflicts: TimelineConflict[];
+  summary: FestTimelineSummary;
+}
+
+export interface FestTimelineParams {
+  from?: string;
+  to?: string;
+  types?: string;
+  venue?: string;
+  conflicts_only?: boolean;
+  include_unscheduled?: boolean;
+}
+
+
 

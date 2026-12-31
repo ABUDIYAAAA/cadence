@@ -19,6 +19,9 @@ const (
 	TimelineKindEvent        = "event"
 	TimelineKindTimelineItem = "timeline_item"
 	TimelineKindTask         = "task"
+
+	TimelineConflictVenue = "venue"
+	TimelineConflictTime  = "time"
 )
 
 var (
@@ -48,21 +51,53 @@ type FestTasksProvider func(
 ) ([]FestTimelineTask, error)
 
 type FestTimelineEntry struct {
-	Kind        string     `json:"kind"`
-	ID          string     `json:"id"`
-	Title       string     `json:"title"`
-	Description string     `json:"description,omitempty"`
-	Venue       string     `json:"venue,omitempty"`
-	StartTime   *time.Time `json:"start_time,omitempty"`
-	EndTime     *time.Time `json:"end_time,omitempty"`
-	Status      string     `json:"status,omitempty"`
-	Priority    string     `json:"priority,omitempty"`
-	EventID     string     `json:"event_id,omitempty"`
-	EventSlug   string     `json:"event_slug,omitempty"`
-	EventName   string     `json:"event_name,omitempty"`
-	LinkedType  *string    `json:"linked_type,omitempty"`
-	LinkedID    *string    `json:"linked_id,omitempty"`
-	SortOrder   int        `json:"sort_order,omitempty"`
+	Kind             string     `json:"kind"`
+	ID               string     `json:"id"`
+	Title            string     `json:"title"`
+	Description      string     `json:"description,omitempty"`
+	Venue            string     `json:"venue,omitempty"`
+	StartTime        *time.Time `json:"start_time,omitempty"`
+	EndTime          *time.Time `json:"end_time,omitempty"`
+	Status           string     `json:"status,omitempty"`
+	Priority         string     `json:"priority,omitempty"`
+	EventID          string     `json:"event_id,omitempty"`
+	EventSlug        string     `json:"event_slug,omitempty"`
+	EventName        string     `json:"event_name,omitempty"`
+	LinkedType       *string    `json:"linked_type,omitempty"`
+	LinkedID         *string    `json:"linked_id,omitempty"`
+	SortOrder        int        `json:"sort_order,omitempty"`
+	HasVenueConflict bool       `json:"has_venue_conflict,omitempty"`
+	HasTimeOverlap   bool       `json:"has_time_overlap,omitempty"`
+}
+
+type TimelineConflictRef struct {
+	Kind      string    `json:"kind"`
+	ID        string    `json:"id"`
+	Title     string    `json:"title"`
+	Venue     string    `json:"venue,omitempty"`
+	EventID   string    `json:"event_id,omitempty"`
+	EventSlug string    `json:"event_slug,omitempty"`
+	EventName string    `json:"event_name,omitempty"`
+	StartTime time.Time `json:"start_time"`
+	EndTime   time.Time `json:"end_time"`
+}
+
+type TimelineConflict struct {
+	ID           string                `json:"id"`
+	Type         string                `json:"type"` // "venue" | "time"
+	Venue        string                `json:"venue,omitempty"`
+	OverlapStart time.Time             `json:"overlap_start"`
+	OverlapEnd   time.Time             `json:"overlap_end"`
+	Entries      []TimelineConflictRef `json:"entries"`
+}
+
+type FestTimelineSummary struct {
+	TotalEvents        int      `json:"total_events"`
+	TotalTimelineItems int      `json:"total_timeline_items"`
+	TotalTasks         int      `json:"total_tasks"`
+	VenueConflictCount int      `json:"venue_conflict_count"`
+	TimeOverlapCount   int      `json:"time_overlap_count"`
+	Venues             []string `json:"venues"`
 }
 
 type FestTimelineResponse struct {
@@ -73,6 +108,8 @@ type FestTimelineResponse struct {
 	EndDate          *time.Time          `json:"end_date"`
 	Items            []FestTimelineEntry `json:"items"`
 	UnscheduledTasks []FestTimelineEntry `json:"unscheduled_tasks,omitempty"`
+	Conflicts        []TimelineConflict  `json:"conflicts"`
+	Summary          FestTimelineSummary `json:"summary"`
 }
 
 type FestTimelineFilter struct {
@@ -82,6 +119,8 @@ type FestTimelineFilter struct {
 	IncludeItems       bool
 	IncludeTasks       bool
 	IncludeUnscheduled bool
+	Venue              string
+	ConflictsOnly      bool
 }
 
 // --- Repository helpers ---
@@ -403,6 +442,24 @@ func (s *Service) GetFestTimeline(ctx context.Context, festSlug, userID, userEma
 		return a.Title < b.Title
 	})
 
+	conflicts, summary := detectTimelineConflicts(entries)
+
+	// Apply optional venue / conflicts_only display filters while keeping full conflict summary intact.
+	venueFilter := strings.ToLower(strings.TrimSpace(filter.Venue))
+	if venueFilter != "" || filter.ConflictsOnly {
+		filtered := make([]FestTimelineEntry, 0, len(entries))
+		for _, e := range entries {
+			if venueFilter != "" && strings.ToLower(strings.TrimSpace(e.Venue)) != venueFilter {
+				continue
+			}
+			if filter.ConflictsOnly && !e.HasVenueConflict && !e.HasTimeOverlap {
+				continue
+			}
+			filtered = append(filtered, e)
+		}
+		entries = filtered
+	}
+
 	return &FestTimelineResponse{
 		FestID:           fest.ID,
 		FestSlug:         fest.Slug,
@@ -411,7 +468,137 @@ func (s *Service) GetFestTimeline(ctx context.Context, festSlug, userID, userEma
 		EndDate:          fest.EndDate,
 		Items:            entries,
 		UnscheduledTasks: unscheduledTasks,
+		Conflicts:        conflicts,
+		Summary:          summary,
 	}, nil
+}
+
+// detectTimelineConflicts flags overlapping events (time overlaps) and overlapping events/steps
+// sharing the same normalized venue (venue conflicts). A timeline_item inside its own parent event
+// is excluded from conflicting with that parent event.
+func detectTimelineConflicts(entries []FestTimelineEntry) ([]TimelineConflict, FestTimelineSummary) {
+	conflicts := make([]TimelineConflict, 0)
+	summary := FestTimelineSummary{Venues: make([]string, 0)}
+	venueSeen := make(map[string]string)
+
+	for i := range entries {
+		e := &entries[i]
+		switch e.Kind {
+		case TimelineKindEvent:
+			summary.TotalEvents++
+		case TimelineKindTimelineItem:
+			summary.TotalTimelineItems++
+		case TimelineKindTask:
+			summary.TotalTasks++
+		}
+		if v := strings.TrimSpace(e.Venue); v != "" {
+			norm := strings.ToLower(v)
+			if _, ok := venueSeen[norm]; !ok {
+				venueSeen[norm] = v
+			}
+		}
+	}
+	for _, v := range venueSeen {
+		summary.Venues = append(summary.Venues, v)
+	}
+	sort.Strings(summary.Venues)
+
+	for i := 0; i < len(entries); i++ {
+		a := &entries[i]
+		if a.Kind != TimelineKindEvent && a.Kind != TimelineKindTimelineItem {
+			continue
+		}
+		if a.StartTime == nil || a.EndTime == nil || !a.EndTime.After(*a.StartTime) {
+			continue
+		}
+		normVenueA := strings.ToLower(strings.TrimSpace(a.Venue))
+
+		for j := i + 1; j < len(entries); j++ {
+			b := &entries[j]
+			if b.Kind != TimelineKindEvent && b.Kind != TimelineKindTimelineItem {
+				continue
+			}
+			if b.StartTime == nil || b.EndTime == nil || !b.EndTime.After(*b.StartTime) {
+				continue
+			}
+			// Do not flag a timeline item against its own parent event.
+			if a.Kind != b.Kind && a.EventID != "" && a.EventID == b.EventID {
+				continue
+			}
+			// Strict interval overlap: a.Start < b.End && b.Start < a.End.
+			if !a.StartTime.Before(*b.EndTime) || !b.StartTime.Before(*a.EndTime) {
+				continue
+			}
+
+			overlapStart := *a.StartTime
+			if b.StartTime.After(overlapStart) {
+				overlapStart = *b.StartTime
+			}
+			overlapEnd := *a.EndTime
+			if b.EndTime.Before(overlapEnd) {
+				overlapEnd = *b.EndTime
+			}
+
+			normVenueB := strings.ToLower(strings.TrimSpace(b.Venue))
+			sameVenue := normVenueA != "" && normVenueA == normVenueB
+
+			refA := TimelineConflictRef{
+				Kind:      a.Kind,
+				ID:        a.ID,
+				Title:     a.Title,
+				Venue:     a.Venue,
+				EventID:   a.EventID,
+				EventSlug: a.EventSlug,
+				EventName: a.EventName,
+				StartTime: *a.StartTime,
+				EndTime:   *a.EndTime,
+			}
+			refB := TimelineConflictRef{
+				Kind:      b.Kind,
+				ID:        b.ID,
+				Title:     b.Title,
+				Venue:     b.Venue,
+				EventID:   b.EventID,
+				EventSlug: b.EventSlug,
+				EventName: b.EventName,
+				StartTime: *b.StartTime,
+				EndTime:   *b.EndTime,
+			}
+
+			if sameVenue {
+				a.HasVenueConflict = true
+				b.HasVenueConflict = true
+				summary.VenueConflictCount++
+				conflicts = append(conflicts, TimelineConflict{
+					ID:           fmt.Sprintf("venue:%s:%s:%s", a.ID, b.ID, normVenueA),
+					Type:         TimelineConflictVenue,
+					Venue:        venueSeen[normVenueA],
+					OverlapStart: overlapStart,
+					OverlapEnd:   overlapEnd,
+					Entries:      []TimelineConflictRef{refA, refB},
+				})
+			} else if a.Kind == TimelineKindEvent && b.Kind == TimelineKindEvent {
+				a.HasTimeOverlap = true
+				b.HasTimeOverlap = true
+				summary.TimeOverlapCount++
+				conflicts = append(conflicts, TimelineConflict{
+					ID:           fmt.Sprintf("time:%s:%s", a.ID, b.ID),
+					Type:         TimelineConflictTime,
+					OverlapStart: overlapStart,
+					OverlapEnd:   overlapEnd,
+					Entries:      []TimelineConflictRef{refA, refB},
+				})
+			}
+		}
+	}
+
+	sort.SliceStable(conflicts, func(i, j int) bool {
+		if conflicts[i].Type != conflicts[j].Type {
+			return conflicts[i].Type == TimelineConflictVenue
+		}
+		return conflicts[i].OverlapStart.Before(conflicts[j].OverlapStart)
+	})
+	return conflicts, summary
 }
 
 func kindRank(kind string) int {
@@ -462,6 +649,8 @@ func (h *Handler) HandleGetFestTimeline(w http.ResponseWriter, r *http.Request) 
 		IncludeItems:       true,
 		IncludeTasks:       true,
 		IncludeUnscheduled: strings.EqualFold(strings.TrimSpace(q.Get("include_unscheduled")), "true"),
+		Venue:              strings.TrimSpace(q.Get("venue")),
+		ConflictsOnly:      strings.EqualFold(strings.TrimSpace(q.Get("conflicts_only")), "true"),
 	}
 	if rawTypes := strings.TrimSpace(q.Get("types")); rawTypes != "" {
 		filter.IncludeEvents = false

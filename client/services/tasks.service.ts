@@ -18,6 +18,8 @@ export const tasksService = {
       priority?: string;
       linked_type?: string;
       linked_id?: string;
+      assignee_member_id?: string;
+      mine?: boolean;
       limit?: number;
       offset?: number;
     }

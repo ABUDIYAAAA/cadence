@@ -6,6 +6,7 @@ import { usePathname } from "next/navigation";
 import {
   Calendar,
   CalendarDays,
+  CheckSquare,
   ChevronDown,
   ChevronUp,
   FileText,
@@ -456,6 +457,11 @@ export function WorkspaceSidebar() {
         icon: CalendarDays,
       });
     }
+    items.push({
+      label: "Tasks",
+      href: `${baseHref}/tasks`,
+      icon: CheckSquare,
+    });
     if (canReadAuditLogs) {
       items.push({
         label: "Audit Logs",

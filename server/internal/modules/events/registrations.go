@@ -978,12 +978,50 @@ func (s *Service) CancelRegistration(ctx context.Context, festSlug, eventSlug, r
 	return s.repo.CancelRegistration(ctx, fest, ev, regID, callerID, isOrganiser)
 }
 
+func (r *Repository) ResolveRegistrationRecipientUserIDs(ctx context.Context, reg *Registration) ([]string, error) {
+	if reg == nil {
+		return nil, nil
+	}
+	if reg.TeamID != nil && *reg.TeamID != "" {
+		rows, err := r.db.Query(ctx, `
+			SELECT user_id
+			FROM event_team_members
+			WHERE team_id = $1
+		`, *reg.TeamID)
+		if err != nil {
+			return nil, fmt.Errorf("list team member user ids for notification: %w", err)
+		}
+		defer rows.Close()
+		var out []string
+		for rows.Next() {
+			var uid string
+			if err := rows.Scan(&uid); err == nil && uid != "" {
+				out = append(out, uid)
+			}
+		}
+		return out, rows.Err()
+	}
+	if reg.UserID != nil && *reg.UserID != "" {
+		return []string{*reg.UserID}, nil
+	}
+	return nil, nil
+}
+
 func (s *Service) PromoteRegistration(ctx context.Context, festSlug, eventSlug, regID, organiserID string) (*Registration, error) {
 	fest, ev, err := s.authorizeEventManager(ctx, festSlug, eventSlug, organiserID, fests.PermFestRegistrationsManage)
 	if err != nil {
 		return nil, err
 	}
-	return s.repo.PromoteRegistration(ctx, fest, ev, regID)
+	reg, err := s.repo.PromoteRegistration(ctx, fest, ev, regID)
+	if err != nil {
+		return nil, err
+	}
+	if s.regStatusNotifier != nil {
+		if userIDs, uErr := s.repo.ResolveRegistrationRecipientUserIDs(ctx, reg); uErr == nil && len(userIDs) > 0 {
+			s.regStatusNotifier(ctx, fest, ev, reg, "promoted", nil, userIDs)
+		}
+	}
+	return reg, nil
 }
 
 func (s *Service) ReviewRegistration(ctx context.Context, festSlug, eventSlug, regID, reviewerID string, req ReviewRegistrationRequest) (*Registration, error) {
@@ -995,7 +1033,20 @@ func (s *Service) ReviewRegistration(ctx context.Context, festSlug, eventSlug, r
 	if decision != "approved" && decision != "rejected" && decision != "waitlisted" {
 		return nil, ErrInvalidReviewStatus
 	}
-	return s.repo.ReviewRegistration(ctx, fest, ev, regID, reviewerID, decision, req.RejectionReason)
+	reg, err := s.repo.ReviewRegistration(ctx, fest, ev, regID, reviewerID, decision, req.RejectionReason)
+	if err != nil {
+		return nil, err
+	}
+	if s.regStatusNotifier != nil {
+		if userIDs, uErr := s.repo.ResolveRegistrationRecipientUserIDs(ctx, reg); uErr == nil && len(userIDs) > 0 {
+			notifStatus := decision
+			if reg.Status == RegStatusWaitlisted {
+				notifStatus = "waitlisted"
+			}
+			s.regStatusNotifier(ctx, fest, ev, reg, notifStatus, reg.RejectionReason, userIDs)
+		}
+	}
+	return reg, nil
 }
 
 func checkRegistrationOpen(ev *Event, now time.Time) error {

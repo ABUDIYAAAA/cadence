@@ -313,6 +313,9 @@ func (s *Service) AddEventUser(ctx context.Context, festSlug, eventSlug, userID 
 			}
 		}
 	}
+	if s.eventAccessNotifier != nil && imp.AddedCount > 0 && userResp != nil && userResp.UserID != nil && *userResp.UserID != "" {
+		s.eventAccessNotifier(ctx, fest, ev, []string{*userResp.UserID})
+	}
 	return &AddEventUserResponse{
 		AddedToFest: imp.FestAddedCount > 0,
 		User:        userResp,
@@ -327,7 +330,32 @@ func (s *Service) ImportEventUsers(ctx context.Context, festSlug, eventSlug, use
 	if len(req.Users) == 0 {
 		return nil, ErrInvalidImportPayload
 	}
-	return s.repo.ImportEventUsers(ctx, fest, ev, req.Users, req.ConfirmAddToFest)
+	imp, err := s.repo.ImportEventUsers(ctx, fest, ev, req.Users, req.ConfirmAddToFest)
+	if err != nil {
+		return nil, err
+	}
+	if s.eventAccessNotifier != nil && !imp.RequiresConfirmation && imp.AddedCount > 0 {
+		addedEmails := make(map[string]struct{}, imp.AddedCount)
+		for _, res := range imp.Results {
+			if res.Status == "added" && res.Email != "" {
+				addedEmails[strings.ToLower(strings.TrimSpace(res.Email))] = struct{}{}
+			}
+		}
+		if len(addedEmails) > 0 {
+			if list, listErr := s.repo.ListEventUsers(ctx, fest.ID, ev.ID); listErr == nil {
+				var addedUserIDs []string
+				for _, item := range list {
+					if _, ok := addedEmails[strings.ToLower(strings.TrimSpace(item.Email))]; ok && item.UserID != nil && *item.UserID != "" {
+						addedUserIDs = append(addedUserIDs, *item.UserID)
+					}
+				}
+				if len(addedUserIDs) > 0 {
+					s.eventAccessNotifier(ctx, fest, ev, addedUserIDs)
+				}
+			}
+		}
+	}
+	return imp, nil
 }
 
 func (s *Service) RemoveEventUser(ctx context.Context, festSlug, eventSlug, userID, allowID string) error {

@@ -37,12 +37,22 @@ var (
 	ErrInvalidWaitlistMode    = errors.New("waitlist_promotion_mode must be manual or auto_fifo")
 )
 
+// RegistrationStatusNotifier is wired in bootstrap to notify solo/team participants
+// when their registration is approved, promoted, waitlisted, or rejected.
+type RegistrationStatusNotifier func(ctx context.Context, fest *fests.Fest, ev *Event, reg *Registration, status string, reason *string, targetUserIDs []string)
+
+// EventAccessNotifier is wired in bootstrap to notify users added to an event's allowlist
+// (including hidden/restricted events).
+type EventAccessNotifier func(ctx context.Context, fest *fests.Fest, ev *Event, addedUserIDs []string)
+
 type Service struct {
 	repo                 *Repository
 	festsSvc             *fests.Service
 	store                storage.ObjectStore
 	tasksProvider        FestTasksProvider
 	announcementNotifier AnnouncementNotifier
+	regStatusNotifier    RegistrationStatusNotifier
+	eventAccessNotifier  EventAccessNotifier
 }
 
 func NewService(repo *Repository, festsSvc *fests.Service, store storage.ObjectStore) *Service {
@@ -64,6 +74,19 @@ func (s *Service) WithFestTasksProvider(fn FestTasksProvider) *Service {
 // so all confirmed participants receive a notification without events importing notifications.
 func (s *Service) WithAnnouncementNotifier(fn AnnouncementNotifier) *Service {
 	s.announcementNotifier = fn
+	return s
+}
+
+// WithRegistrationStatusNotifier wires a callback invoked when a registration (solo or team)
+// is approved, promoted from the waitlist, waitlisted, or rejected.
+func (s *Service) WithRegistrationStatusNotifier(fn RegistrationStatusNotifier) *Service {
+	s.regStatusNotifier = fn
+	return s
+}
+
+// WithEventAccessNotifier wires a callback invoked when users are added to an event's allowlist.
+func (s *Service) WithEventAccessNotifier(fn EventAccessNotifier) *Service {
+	s.eventAccessNotifier = fn
 	return s
 }
 

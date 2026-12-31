@@ -248,6 +248,71 @@ func (s *Service) UpdatePreferences(ctx context.Context, userID string, req Upda
 	return s.repo.UpsertPreferences(ctx, userID, req)
 }
 
+// SendEventRegistrationStatus notifies a user (or team member) when their registration
+// is approved, promoted from the waitlist, waitlisted, or rejected.
+func (s *Service) SendEventRegistrationStatus(
+	ctx context.Context,
+	userID, festID string,
+	meta EventRegistrationStatusMetadata,
+) (*Notification, error) {
+	if userID == "" {
+		return nil, nil
+	}
+	var fID *string
+	if festID != "" {
+		fID = &festID
+	}
+
+	subject := "Your registration"
+	if meta.TeamName != "" {
+		subject = fmt.Sprintf("Team %q", meta.TeamName)
+	}
+
+	var title, body string
+	switch meta.Status {
+	case "approved", "confirmed":
+		title = fmt.Sprintf("%s approved", meta.EventName)
+		body = fmt.Sprintf("%s has been approved for %s.", subject, meta.EventName)
+	case "promoted":
+		title = fmt.Sprintf("Promoted from waitlist: %s", meta.EventName)
+		body = fmt.Sprintf("%s has been moved off the waitlist and confirmed for %s.", subject, meta.EventName)
+	case "waitlisted":
+		title = fmt.Sprintf("Waitlisted: %s", meta.EventName)
+		body = fmt.Sprintf("%s has been placed on the waitlist for %s.", subject, meta.EventName)
+	case "rejected":
+		title = fmt.Sprintf("Registration update: %s", meta.EventName)
+		body = fmt.Sprintf("%s was not approved for %s.", subject, meta.EventName)
+	default:
+		title = fmt.Sprintf("Registration update: %s", meta.EventName)
+		body = fmt.Sprintf("%s status for %s is now %s.", subject, meta.EventName, meta.Status)
+	}
+	if meta.Reason != "" {
+		body = fmt.Sprintf("%s Reason: %s", body, meta.Reason)
+	}
+	return s.Send(ctx, userID, fID, TypeEventRegistrationStatus, title, body, meta)
+}
+
+// SendEventAccessGranted notifies a user when they are added to an event (e.g. a hidden/restricted event).
+func (s *Service) SendEventAccessGranted(
+	ctx context.Context,
+	userID, festID string,
+	meta EventAccessGrantedMetadata,
+) (*Notification, error) {
+	if userID == "" {
+		return nil, nil
+	}
+	var fID *string
+	if festID != "" {
+		fID = &festID
+	}
+	title := fmt.Sprintf("Added to %s", meta.EventName)
+	body := fmt.Sprintf("You have been added to %s.", meta.EventName)
+	if meta.FestName != "" {
+		body = fmt.Sprintf("You have been added to %s in %s.", meta.EventName, meta.FestName)
+	}
+	return s.Send(ctx, userID, fID, TypeEventAccessGranted, title, body, meta)
+}
+
 // RunDeadlineRemindersOnce finds tasks due within 24h and sends idempotent reminders.
 func (s *Service) RunDeadlineRemindersOnce(ctx context.Context) error {
 	due, err := s.repo.ClaimDueTaskDeadlineReminders(ctx)

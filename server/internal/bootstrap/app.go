@@ -451,6 +451,75 @@ func NewApplication(ctx context.Context) (*Application, error) {
 		}
 	})
 
+	eventsService.WithRegistrationStatusNotifier(func(
+		notifyCtx context.Context,
+		fest *fests.Fest,
+		ev *events.Event,
+		reg *events.Registration,
+		status string,
+		reason *string,
+		targetUserIDs []string,
+	) {
+		teamID := ""
+		if reg.TeamID != nil {
+			teamID = *reg.TeamID
+		}
+		teamName := ""
+		if reg.TeamName != nil {
+			teamName = *reg.TeamName
+		}
+		reasonStr := ""
+		if reason != nil {
+			reasonStr = *reason
+		}
+		meta := notifications.EventRegistrationStatusMetadata{
+			RegistrationID: reg.ID,
+			EventID:        ev.ID,
+			EventSlug:      ev.Slug,
+			EventName:      ev.Name,
+			FestSlug:       fest.Slug,
+			FestName:       fest.Name,
+			TeamID:         teamID,
+			TeamName:       teamName,
+			Status:         status,
+			Reason:         reasonStr,
+		}
+		for _, targetUserID := range targetUserIDs {
+			if _, err := notifService.SendEventRegistrationStatus(notifyCtx, targetUserID, fest.ID, meta); err != nil {
+				appLogger.Warn("failed to send registration status notification",
+					slog.String("user_id", targetUserID),
+					slog.String("registration_id", reg.ID),
+					slog.Any("error", err),
+				)
+			}
+		}
+	})
+
+	eventsService.WithEventAccessNotifier(func(
+		notifyCtx context.Context,
+		fest *fests.Fest,
+		ev *events.Event,
+		addedUserIDs []string,
+	) {
+		meta := notifications.EventAccessGrantedMetadata{
+			EventID:    ev.ID,
+			EventSlug:  ev.Slug,
+			EventName:  ev.Name,
+			FestSlug:   fest.Slug,
+			FestName:   fest.Name,
+			Visibility: ev.Visibility,
+		}
+		for _, targetUserID := range addedUserIDs {
+			if _, err := notifService.SendEventAccessGranted(notifyCtx, targetUserID, fest.ID, meta); err != nil {
+				appLogger.Warn("failed to send event access granted notification",
+					slog.String("user_id", targetUserID),
+					slog.String("event_id", ev.ID),
+					slog.Any("error", err),
+				)
+			}
+		}
+	})
+
 	// Profit & Loss sheet module (strictly scoped via fest.pnl.* permissions, owner-only by default)
 	pnlRepo := pnl.NewRepository(dbPool)
 	pnlService := pnl.NewService(pnlRepo, festsService)

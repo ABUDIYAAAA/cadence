@@ -14,8 +14,10 @@ const (
 	TypeTaskDeadlineReminder NotificationType = "task.deadline_reminder"
 	TypeTaskCommentMention   NotificationType = "task.comment_mention"
 	TypeChatMention          NotificationType = "chat.mention"
-	TypeEventAnnouncement    NotificationType = "event.announcement"
-	TypeFestAnnouncement     NotificationType = "fest.announcement"
+	TypeEventAnnouncement       NotificationType = "event.announcement"
+	TypeEventRegistrationStatus NotificationType = "event.registration_status"
+	TypeEventAccessGranted      NotificationType = "event.access_granted"
+	TypeFestAnnouncement        NotificationType = "fest.announcement"
 )
 
 var (
@@ -77,6 +79,30 @@ type EventAnnouncementMetadata struct {
 	FestName       string `json:"fest_name,omitempty"`
 	Category       string `json:"category"`
 	Title          string `json:"title"`
+}
+
+// EventRegistrationStatusMetadata is the strongly-typed payload for TypeEventRegistrationStatus.
+type EventRegistrationStatusMetadata struct {
+	RegistrationID string `json:"registration_id"`
+	EventID        string `json:"event_id"`
+	EventSlug      string `json:"event_slug"`
+	EventName      string `json:"event_name"`
+	FestSlug       string `json:"fest_slug"`
+	FestName       string `json:"fest_name,omitempty"`
+	TeamID         string `json:"team_id,omitempty"`
+	TeamName       string `json:"team_name,omitempty"`
+	Status         string `json:"status"` // "approved" | "waitlisted" | "rejected" | "promoted"
+	Reason         string `json:"reason,omitempty"`
+}
+
+// EventAccessGrantedMetadata is the strongly-typed payload for TypeEventAccessGranted.
+type EventAccessGrantedMetadata struct {
+	EventID    string `json:"event_id"`
+	EventSlug  string `json:"event_slug"`
+	EventName  string `json:"event_name"`
+	FestSlug   string `json:"fest_slug"`
+	FestName   string `json:"fest_name,omitempty"`
+	Visibility string `json:"visibility,omitempty"`
 }
 
 // FestAnnouncementMetadata is the strongly-typed payload for TypeFestAnnouncement.

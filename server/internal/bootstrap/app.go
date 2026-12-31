@@ -22,6 +22,7 @@ import (
 	"devclubxnst.com/cadence/internal/media"
 	auditMod "devclubxnst.com/cadence/internal/modules/audit"
 	"devclubxnst.com/cadence/internal/modules/auth"
+	"devclubxnst.com/cadence/internal/modules/canvasflow"
 	"devclubxnst.com/cadence/internal/modules/chat"
 	"devclubxnst.com/cadence/internal/modules/events"
 	"devclubxnst.com/cadence/internal/modules/fests"
@@ -288,6 +289,7 @@ func NewApplication(ctx context.Context) (*Application, error) {
 		AddOnUserAuthenticated("claim_event_allowlist", eventsService.ClaimPendingAllowlist)
 	authHandler := auth.NewHandler(authService, cookieManager, cfg)
 	authMiddleware := auth.AuthMiddleware(cfg, cookieManager)
+	optionalAuthMiddleware := auth.OptionalAuthMiddleware(cfg, cookieManager)
 
 	// Scheduled PostgreSQL backups to Cloudflare R2 (disabled when BACKUP_DISABLED=true or R2_* unset)
 	backupService, err := backup.New(cfg, appLogger, auditRecorder)
@@ -453,6 +455,62 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	chatService := chat.NewService(chatRepo, festsService, mediaStore, limiter, wsHub, appLogger)
 	chatHandler := chat.NewHandler(chatService)
 
+	// CanvasFlow first-class forms integration (OAuth PKCE, AES-256-GCM tokens, fill links, webhooks)
+	cfRepo := canvasflow.NewRepository(dbPool, outboxWriter)
+	var cfClient *canvasflow.Client
+	var cfTokens *canvasflow.TokenManager
+	var cfCipher *canvasflow.TokenCipher
+	if cfg.CanvasFlowEnabled() {
+		var cErr error
+		cfCipher, cErr = canvasflow.NewTokenCipher(cfg.CanvasFlowTokenEncryptionKey())
+		if cErr != nil {
+			appLogger.Warn("canvasflow disabled: invalid token encryption key", slog.Any("error", cErr))
+		} else {
+			cfClient = canvasflow.NewClient(cfg.GetCanvasFlowAPIOrigin(), cfg.CanvasFlowClientID, cfg.CanvasFlowClientSecret)
+			cfTokens = canvasflow.NewTokenManager(dbPool, cfClient, cfCipher)
+		}
+	}
+	cfService := canvasflow.NewService(
+		cfRepo,
+		cfClient,
+		cfTokens,
+		cfCipher,
+		festsService,
+		redisClient,
+		cfg.GetCanvasFlowRedirectURI(),
+		cfg.FrontendURL,
+		cfg.CanvasFlowWebhookSecretList(),
+		appLogger,
+	).WithAutoSyncHooks(canvasflow.AutoSyncHooks{
+		FestSlugByID: func(hookCtx context.Context, festID string) (string, error) {
+			var slug string
+			if err := dbPool.QueryRow(hookCtx, `SELECT slug FROM fests WHERE id = $1::uuid`, festID).Scan(&slug); err != nil {
+				return "", err
+			}
+			return slug, nil
+		},
+		AddFestMember: func(hookCtx context.Context, festSlug, actorUserID, email, name, roleID string) (*string, error) {
+			groupIDs := []string{}
+			if roleID != "" {
+				groupIDs = []string{roleID}
+			}
+			nameCopy := name
+			m, err := festsService.AddMember(hookCtx, festSlug, actorUserID, fests.AddMemberRequest{
+				Email:    email,
+				Name:     &nameCopy,
+				GroupIDs: groupIDs,
+			})
+			if err != nil {
+				if err == fests.ErrMemberAlreadyExists {
+					return nil, nil
+				}
+				return nil, err
+			}
+			return m.UserID, nil
+		},
+	})
+	cfHandler := canvasflow.NewHandler(cfService, cfg.FrontendURL)
+
 	router.Route("/api/v3", func(r chi.Router) {
 		r.Get("/health", healthHandlerWithState(cfg, dbPool, redisClient, mailQueue, dbState, appLogger))
 		r.Group(func(r chi.Router) {
@@ -467,6 +525,7 @@ func NewApplication(ctx context.Context) (*Application, error) {
 			tasks.RegisterRoutes(r, tasksHandler, authMiddleware)
 			pnl.RegisterRoutes(r, pnlHandler, authMiddleware)
 			chat.RegisterRoutes(r, chatHandler, authMiddleware)
+			canvasflow.RegisterRoutes(r, cfHandler, authMiddleware, optionalAuthMiddleware)
 		})
 	})
 

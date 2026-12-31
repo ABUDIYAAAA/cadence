@@ -1,6 +1,9 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"strings"
 	"time"
@@ -96,6 +99,14 @@ type Config struct {
 	BackupInterval    time.Duration `env:"BACKUP_INTERVAL" envDefault:"30m"`
 	BackupPrefix      string        `env:"BACKUP_PREFIX" envDefault:"db-backups"`
 	BackupRetention   time.Duration `env:"BACKUP_RETENTION"`
+
+	// CanvasFlow OAuth App & Forms Integration (optional; disabled if CLIENT_ID/SECRET unset)
+	CanvasFlowAPIOrigin      string `env:"CANVASFLOW_API_ORIGIN" envDefault:"https://api.canvasflow.devclubxnst.com"`
+	CanvasFlowClientID       string `env:"CANVASFLOW_CLIENT_ID"`
+	CanvasFlowClientSecret   string `env:"CANVASFLOW_CLIENT_SECRET"`
+	CanvasFlowRedirectURI    string `env:"CANVASFLOW_REDIRECT_URI"`
+	CanvasFlowWebhookSecrets string `env:"CANVASFLOW_WEBHOOK_SECRETS"`
+	CanvasFlowTokenEncKey    string `env:"CANVASFLOW_TOKEN_ENC_KEY"`
 }
 
 func (c *Config) IsProduction() bool {
@@ -183,6 +194,56 @@ func (c *Config) GetFrontendOAuthRedirectURL() string {
 		return c.FrontendOAuthRedirectURL
 	}
 	return c.FrontendURL
+}
+
+// CanvasFlowEnabled reports whether CanvasFlow OAuth credentials and redirect URI are configured.
+func (c *Config) CanvasFlowEnabled() bool {
+	return strings.TrimSpace(c.CanvasFlowClientID) != "" &&
+		strings.TrimSpace(c.CanvasFlowClientSecret) != "" &&
+		strings.TrimSpace(c.CanvasFlowRedirectURI) != ""
+}
+
+// GetCanvasFlowAPIOrigin returns the CanvasFlow API origin without a trailing slash.
+func (c *Config) GetCanvasFlowAPIOrigin() string {
+	origin := strings.TrimRight(strings.TrimSpace(c.CanvasFlowAPIOrigin), "/")
+	if origin != "" {
+		return origin
+	}
+	return "https://api.canvasflow.devclubxnst.com"
+}
+
+// GetCanvasFlowRedirectURI returns the exact OAuth callback URL registered with CanvasFlow.
+func (c *Config) GetCanvasFlowRedirectURI() string {
+	return strings.TrimSpace(c.CanvasFlowRedirectURI)
+}
+
+// CanvasFlowWebhookSecretList parses comma-separated webhook signing secrets for rotation support.
+func (c *Config) CanvasFlowWebhookSecretList() []string {
+	var out []string
+	for _, part := range strings.Split(c.CanvasFlowWebhookSecrets, ",") {
+		if s := strings.TrimSpace(part); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// CanvasFlowTokenEncryptionKey returns a 32-byte AES-256 key derived from CANVASFLOW_TOKEN_ENC_KEY
+// (raw 32-byte hex/base64 or hashed passphrase), falling back to SHA-256(COOKIE_SECRET) in dev.
+func (c *Config) CanvasFlowTokenEncryptionKey() []byte {
+	raw := strings.TrimSpace(c.CanvasFlowTokenEncKey)
+	if raw != "" {
+		if b, err := hex.DecodeString(raw); err == nil && len(b) == 32 {
+			return b
+		}
+		if b, err := base64.StdEncoding.DecodeString(raw); err == nil && len(b) == 32 {
+			return b
+		}
+		sum := sha256.Sum256([]byte(raw))
+		return sum[:]
+	}
+	sum := sha256.Sum256([]byte("canvasflow:" + c.CookieSecret))
+	return sum[:]
 }
 
 func NewConfig() (*Config, error) {

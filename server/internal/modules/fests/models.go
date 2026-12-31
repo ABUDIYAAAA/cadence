@@ -51,6 +51,8 @@ const (
 	PermFestPnLUpdate           = "fest.pnl.update"
 	PermFestPnLDelete           = "fest.pnl.delete"
 	PermFestChatManage          = "fest.chat.manage"
+	PermFestFormsRead           = "fest.forms.read"
+	PermFestFormsManage         = "fest.forms.manage"
 )
 
 // FestPreferences holds per-fest visibility and behavior settings.

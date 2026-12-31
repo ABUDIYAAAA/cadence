@@ -50,6 +50,28 @@ func AuthMiddleware(cfg *config.Config, cookieManager *utils.CookieManager) func
 	}
 }
 
+// OptionalAuthMiddleware attaches verified Cadence access claims to context when present,
+// and allows unauthenticated requests to proceed without returning 401 (used by public forms).
+func OptionalAuthMiddleware(cfg *config.Config, cookieManager *utils.CookieManager) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			deviceID := ratelimit.GetDeviceID(r.Context())
+			if ratelimit.IsDeviceIDVerified(r.Context()) && deviceID != "" && deviceID != "anonymous" {
+				if tokenString := utils.ExtractAccessToken(r, cookieManager); tokenString != "" {
+					if claims, err := utils.ValidateAccessToken(tokenString, cfg.JWTAccessSecret); err == nil &&
+						claims.DeviceID != "" &&
+						subtle.ConstantTimeCompare([]byte(claims.DeviceID), []byte(deviceID)) == 1 {
+						ctx := context.WithValue(r.Context(), userClaimsKey, claims)
+						ctx = pkgAudit.EnrichActor(ctx, claims.UserID, claims.Email)
+						r = r.WithContext(ctx)
+					}
+				}
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
 // WithUserClaims stores verified Cadence access claims in context.
 func WithUserClaims(ctx context.Context, claims *utils.AccessTokenClaims) context.Context {
 	return context.WithValue(ctx, userClaimsKey, claims)

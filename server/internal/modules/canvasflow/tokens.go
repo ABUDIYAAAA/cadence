@@ -1,0 +1,145 @@
+package canvasflow
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+const tokenRefreshSkew = 5 * time.Minute
+
+// TokenManager provides multi-replica safe access-token retrieval and rotation.
+// It uses a PostgreSQL row lock (SELECT ... FOR UPDATE) on canvasflow_connections so two
+// concurrent callers across API or worker replicas never spend the same rotating refresh token twice.
+type TokenManager struct {
+	db     *pgxpool.Pool
+	client *Client
+	cipher *TokenCipher
+}
+
+func NewTokenManager(db *pgxpool.Pool, client *Client, cipher *TokenCipher) *TokenManager {
+	return &TokenManager{db: db, client: client, cipher: cipher}
+}
+
+// AccessToken returns a valid plaintext access token for connectionID, refreshing if it expires
+// within 5 minutes (or if forceRefresh is true).
+func (tm *TokenManager) AccessToken(ctx context.Context, connectionID string, forceRefresh bool) (string, error) {
+	if !forceRefresh {
+		var (
+			status    string
+			accessEnc []byte
+			expiresAt time.Time
+		)
+		err := tm.db.QueryRow(ctx, `
+			SELECT status, access_token_enc, expires_at
+			FROM canvasflow_connections
+			WHERE id = $1::uuid
+		`, connectionID).Scan(&status, &accessEnc, &expiresAt)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return "", ErrConnectionNotFound
+			}
+			return "", fmt.Errorf("load canvasflow token: %w", err)
+		}
+		if status != ConnectionStatusActive {
+			return "", ErrNeedsReconnect
+		}
+		if expiresAt.After(time.Now().UTC().Add(tokenRefreshSkew)) {
+			return tm.cipher.Decrypt(accessEnc)
+		}
+	}
+
+	return tm.refreshWithLock(ctx, connectionID, forceRefresh)
+}
+
+func (tm *TokenManager) refreshWithLock(ctx context.Context, connectionID string, forceRefresh bool) (string, error) {
+	tx, err := tm.db.Begin(ctx)
+	if err != nil {
+		return "", fmt.Errorf("begin canvasflow refresh tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var (
+		status     string
+		accessEnc  []byte
+		refreshEnc []byte
+		expiresAt  time.Time
+	)
+	err = tx.QueryRow(ctx, `
+		SELECT status, access_token_enc, refresh_token_enc, expires_at
+		FROM canvasflow_connections
+		WHERE id = $1::uuid
+		FOR UPDATE
+	`, connectionID).Scan(&status, &accessEnc, &refreshEnc, &expiresAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", ErrConnectionNotFound
+		}
+		return "", fmt.Errorf("lock canvasflow connection: %w", err)
+	}
+	if status != ConnectionStatusActive {
+		return "", ErrNeedsReconnect
+	}
+
+	// Double-check after acquiring lock: another replica may have already rotated the pair.
+	if !forceRefresh && expiresAt.After(time.Now().UTC().Add(tokenRefreshSkew)) {
+		if err := tx.Commit(ctx); err != nil {
+			return "", err
+		}
+		return tm.cipher.Decrypt(accessEnc)
+	}
+
+	refreshToken, err := tm.cipher.Decrypt(refreshEnc)
+	if err != nil {
+		return "", fmt.Errorf("decrypt refresh token: %w", err)
+	}
+
+	pair, refreshErr := tm.client.RefreshToken(ctx, refreshToken)
+	if refreshErr != nil {
+		var apiErr *APIError
+		if errors.As(refreshErr, &apiErr) && !apiErr.Reconnect {
+			// 429 or 5xx: refresh was not processed; keep existing tokens intact.
+			return "", refreshErr
+		}
+		// Lost response or invalid_grant: mark connection as needs_reconnect so caller prompts user.
+		_, _ = tx.Exec(ctx, `
+			UPDATE canvasflow_connections
+			SET status = 'needs_reconnect', updated_at = CURRENT_TIMESTAMP
+			WHERE id = $1::uuid
+		`, connectionID)
+		_ = tx.Commit(ctx)
+		return "", ErrNeedsReconnect
+	}
+
+	newAccessEnc, err := tm.cipher.Encrypt(pair.AccessToken)
+	if err != nil {
+		return "", err
+	}
+	newRefreshEnc, err := tm.cipher.Encrypt(pair.RefreshToken)
+	if err != nil {
+		return "", err
+	}
+	newExpiresAt := time.Now().UTC().Add(time.Duration(pair.ExpiresIn) * time.Second)
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE canvasflow_connections
+		SET access_token_enc = $2,
+		    refresh_token_enc = $3,
+		    expires_at = $4,
+		    last_refreshed_at = CURRENT_TIMESTAMP,
+		    status = 'active',
+		    updated_at = CURRENT_TIMESTAMP
+		WHERE id = $1::uuid
+	`, connectionID, newAccessEnc, newRefreshEnc, newExpiresAt); err != nil {
+		return "", fmt.Errorf("save rotated canvasflow tokens: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return "", fmt.Errorf("commit rotated canvasflow tokens: %w", err)
+	}
+	return pair.AccessToken, nil
+}

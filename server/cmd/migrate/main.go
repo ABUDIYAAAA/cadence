@@ -4,6 +4,7 @@ import (
 	"errors"
 	"log"
 	"os"
+	"strconv"
 
 	"github.com/golang-migrate/migrate/v4"
 	_ "github.com/golang-migrate/migrate/v4/database/postgres"
@@ -26,9 +27,36 @@ func main() {
 		log.Fatal(err)
 	}
 
-	if err := m.Up(); err != nil && !errors.Is(err, migrate.ErrNoChange) {
-		log.Fatal(err)
+	cmd := "up"
+	if len(os.Args) > 1 {
+		cmd = os.Args[1]
 	}
 
-	log.Println("Migrations applied successfully")
+	switch cmd {
+	case "up":
+		if err := m.Up(); err != nil && !errors.Is(err, migrate.ErrNoChange) {
+			log.Fatal(err)
+		}
+		log.Println("Migrations applied successfully")
+	case "force":
+		if len(os.Args) < 3 {
+			log.Fatal("usage: migrate force <version>")
+		}
+		v, err := strconv.Atoi(os.Args[2])
+		if err != nil {
+			log.Fatalf("invalid version %q: %v", os.Args[2], err)
+		}
+		if err := m.Force(v); err != nil {
+			log.Fatal(err)
+		}
+		log.Printf("Forced migration version to %d", v)
+	case "version":
+		v, dirty, err := m.Version()
+		if err != nil {
+			log.Fatal(err)
+		}
+		log.Printf("version=%d dirty=%v", v, dirty)
+	default:
+		log.Fatalf("unknown command %q (supported: up, force <version>, version)", cmd)
+	}
 }

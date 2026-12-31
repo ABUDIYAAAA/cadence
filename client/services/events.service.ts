@@ -1,6 +1,10 @@
 import { apiClient } from "@/lib/api-client";
 import type {
+  AddEventUserRequest,
+  AddEventUserResponse,
+  ApproveTeamIdentifier,
   BannerUploadResponse,
+  BulkApproveTeamsResponse,
   CreateEventRequest,
   CreateTimelineItemRequest,
   EventOrganiserResponse,
@@ -8,6 +12,9 @@ import type {
   EventResponse,
   EventsResponse,
   EventTimelineResponse,
+  EventUsersResponse,
+  ImportEventUsersRequest,
+  ImportEventUsersResponse,
   TimelineItemResponse,
   UpdateEventRequest,
   UpdateTimelineItemRequest,
@@ -174,5 +181,65 @@ export const eventsService = {
       `${festEventsPath(festSlug)}/${encodeURIComponent(eventSlug)}/timeline/visibility`,
       { timeline_public: timelinePublic }
     );
+  },
+
+  /* --- Event Users (Allowlist) --- */
+
+  async listUsers(
+    festSlug: string,
+    eventSlug: string
+  ): Promise<EventUsersResponse> {
+    const { data } = await apiClient.get<EventUsersResponse>(
+      `${festEventsPath(festSlug)}/${encodeURIComponent(eventSlug)}/users`
+    );
+    return data;
+  },
+
+  async addUser(
+    festSlug: string,
+    eventSlug: string,
+    payload: AddEventUserRequest
+  ): Promise<AddEventUserResponse> {
+    const { data } = await apiClient.post<AddEventUserResponse>(
+      `${festEventsPath(festSlug)}/${encodeURIComponent(eventSlug)}/users`,
+      payload
+    );
+    return data;
+  },
+
+  async importUsers(
+    festSlug: string,
+    eventSlug: string,
+    payload: ImportEventUsersRequest
+  ): Promise<ImportEventUsersResponse> {
+    const { data } = await apiClient.post<ImportEventUsersResponse>(
+      `${festEventsPath(festSlug)}/${encodeURIComponent(eventSlug)}/users/import`,
+      payload
+    );
+    return data;
+  },
+
+  async removeUser(
+    festSlug: string,
+    eventSlug: string,
+    allowId: string
+  ): Promise<void> {
+    await apiClient.delete(
+      `${festEventsPath(festSlug)}/${encodeURIComponent(eventSlug)}/users/${encodeURIComponent(allowId)}`
+    );
+  },
+
+  /* --- Bulk Team Approval --- */
+
+  async bulkApproveTeams(
+    festSlug: string,
+    eventSlug: string,
+    identifiers: ApproveTeamIdentifier[]
+  ): Promise<BulkApproveTeamsResponse> {
+    const { data } = await apiClient.post<BulkApproveTeamsResponse>(
+      `${festEventsPath(festSlug)}/${encodeURIComponent(eventSlug)}/teams/approve-import`,
+      { identifiers }
+    );
+    return data;
   },
 };

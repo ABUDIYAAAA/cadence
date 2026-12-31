@@ -31,6 +31,11 @@ var (
 
 // --- DTOs ---
 
+type MissingFestMember struct {
+	Email string `json:"email"`
+	Name  string `json:"name,omitempty"`
+}
+
 type ImportTeamMemberInput struct {
 	Email    string `json:"email"`
 	Name     string `json:"name,omitempty"`
@@ -43,8 +48,9 @@ type ImportTeamInput struct {
 }
 
 type ImportTeamsRequest struct {
-	AutoRegister *bool             `json:"auto_register,omitempty"`
-	Teams        []ImportTeamInput `json:"teams"`
+	AutoRegister     *bool             `json:"auto_register,omitempty"`
+	ConfirmAddToFest bool              `json:"confirm_add_to_fest,omitempty"`
+	Teams            []ImportTeamInput `json:"teams"`
 }
 
 type ImportTeamResult struct {
@@ -59,10 +65,13 @@ type ImportTeamResult struct {
 }
 
 type ImportTeamsResponse struct {
-	CreatedCount int                `json:"created_count"`
-	SkippedCount int                `json:"skipped_count"`
-	ErrorCount   int                `json:"error_count"`
-	Results      []ImportTeamResult `json:"results"`
+	RequiresConfirmation bool                `json:"requires_confirmation,omitempty"`
+	Warning              string              `json:"warning,omitempty"`
+	MissingFestMembers   []MissingFestMember `json:"missing_fest_members,omitempty"`
+	CreatedCount         int                 `json:"created_count"`
+	SkippedCount         int                 `json:"skipped_count"`
+	ErrorCount           int                 `json:"error_count"`
+	Results              []ImportTeamResult  `json:"results"`
 }
 
 type ImportSoloParticipantInput struct {
@@ -71,7 +80,8 @@ type ImportSoloParticipantInput struct {
 }
 
 type ImportSoloRegistrationsRequest struct {
-	Participants []ImportSoloParticipantInput `json:"participants"`
+	ConfirmAddToFest bool                         `json:"confirm_add_to_fest,omitempty"`
+	Participants     []ImportSoloParticipantInput `json:"participants"`
 }
 
 type ImportSoloResult struct {
@@ -83,13 +93,76 @@ type ImportSoloResult struct {
 }
 
 type ImportSoloRegistrationsResponse struct {
-	CreatedCount int                `json:"created_count"`
-	SkippedCount int                `json:"skipped_count"`
-	ErrorCount   int                `json:"error_count"`
-	Results      []ImportSoloResult `json:"results"`
+	RequiresConfirmation bool                `json:"requires_confirmation,omitempty"`
+	Warning              string              `json:"warning,omitempty"`
+	MissingFestMembers   []MissingFestMember `json:"missing_fest_members,omitempty"`
+	CreatedCount         int                 `json:"created_count"`
+	SkippedCount         int                 `json:"skipped_count"`
+	ErrorCount           int                 `json:"error_count"`
+	Results              []ImportSoloResult  `json:"results"`
 }
 
 // --- Repository ---
+
+// findMissingFestMembers returns the subset of candidates whose normalized email is not yet in fest_members.
+func (r *Repository) findMissingFestMembers(ctx context.Context, festID string, candidates []MissingFestMember) ([]MissingFestMember, error) {
+	seen := make(map[string]MissingFestMember, len(candidates))
+	order := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		email, err := normalizeImportEmail(c.Email)
+		if err != nil {
+			continue
+		}
+		if _, exists := seen[email]; !exists {
+			seen[email] = MissingFestMember{Email: email, Name: strings.TrimSpace(c.Name)}
+			order = append(order, email)
+		} else if seen[email].Name == "" && strings.TrimSpace(c.Name) != "" {
+			seen[email] = MissingFestMember{Email: email, Name: strings.TrimSpace(c.Name)}
+		}
+	}
+	if len(order) == 0 {
+		return nil, nil
+	}
+
+	rows, err := r.db.Query(ctx, `
+		SELECT LOWER(COALESCE(u.email, fm.email))
+		FROM fest_members fm
+		LEFT JOIN users u ON u.id = fm.user_id
+		WHERE fm.fest_id = $1
+		  AND LOWER(COALESCE(u.email, fm.email)) = ANY($2::text[])
+	`, festID, order)
+	if err != nil {
+		return nil, fmt.Errorf("check existing fest members: %w", err)
+	}
+	defer rows.Close()
+
+	existing := make(map[string]struct{}, len(order))
+	for rows.Next() {
+		var em string
+		if err := rows.Scan(&em); err != nil {
+			return nil, fmt.Errorf("scan existing fest member email: %w", err)
+		}
+		existing[em] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	missing := make([]MissingFestMember, 0)
+	for _, em := range order {
+		if _, ok := existing[em]; !ok {
+			missing = append(missing, seen[em])
+		}
+	}
+	return missing, nil
+}
+
+func missingFestMembersWarning(count int) string {
+	if count == 1 {
+		return "1 user is not yet a member of this fest and will be added as a participant. Are you sure you want to continue?"
+	}
+	return fmt.Sprintf("%d users are not yet members of this fest and will be added as participants. Are you sure you want to continue?", count)
+}
 
 func (r *Repository) ImportTeams(
 	ctx context.Context,
@@ -98,7 +171,29 @@ func (r *Repository) ImportTeams(
 	callerID string,
 	teams []ImportTeamInput,
 	autoRegister bool,
+	confirmAddToFest bool,
 ) (*ImportTeamsResponse, error) {
+	if !confirmAddToFest {
+		var candidates []MissingFestMember
+		for _, t := range teams {
+			for _, m := range t.Members {
+				candidates = append(candidates, MissingFestMember{Email: m.Email, Name: m.Name})
+			}
+		}
+		missing, err := r.findMissingFestMembers(ctx, fest.ID, candidates)
+		if err != nil {
+			return nil, err
+		}
+		if len(missing) > 0 {
+			return &ImportTeamsResponse{
+				RequiresConfirmation: true,
+				Warning:              missingFestMembersWarning(len(missing)),
+				MissingFestMembers:   missing,
+				Results:              []ImportTeamResult{},
+			}, nil
+		}
+	}
+
 	resp := &ImportTeamsResponse{
 		Results: make([]ImportTeamResult, 0, len(teams)),
 	}
@@ -338,7 +433,27 @@ func (r *Repository) ImportSoloRegistrations(
 	ev *Event,
 	callerID string,
 	participants []ImportSoloParticipantInput,
+	confirmAddToFest bool,
 ) (*ImportSoloRegistrationsResponse, error) {
+	if !confirmAddToFest {
+		candidates := make([]MissingFestMember, 0, len(participants))
+		for _, p := range participants {
+			candidates = append(candidates, MissingFestMember{Email: p.Email, Name: p.Name})
+		}
+		missing, err := r.findMissingFestMembers(ctx, fest.ID, candidates)
+		if err != nil {
+			return nil, err
+		}
+		if len(missing) > 0 {
+			return &ImportSoloRegistrationsResponse{
+				RequiresConfirmation: true,
+				Warning:              missingFestMembersWarning(len(missing)),
+				MissingFestMembers:   missing,
+				Results:              []ImportSoloResult{},
+			}, nil
+		}
+	}
+
 	resp := &ImportSoloRegistrationsResponse{
 		Results: make([]ImportSoloResult, 0, len(participants)),
 	}
@@ -515,7 +630,7 @@ func ensureFestParticipantTx(ctx context.Context, tx pgx.Tx, festID, participant
 // --- Service ---
 
 // ImportTeams allows fest.teams.manage holders or Event Organisers to bulk-import teams (even on draft/hidden/restricted events).
-func (s *Service) ImportTeams(ctx context.Context, festSlug, eventSlug, callerID string, teams []ImportTeamInput, autoRegister bool) (*ImportTeamsResponse, error) {
+func (s *Service) ImportTeams(ctx context.Context, festSlug, eventSlug, callerID string, teams []ImportTeamInput, autoRegister, confirmAddToFest bool) (*ImportTeamsResponse, error) {
 	fest, ev, err := s.authorizeEventManager(ctx, festSlug, eventSlug, callerID, fests.PermFestTeamsManage)
 	if err != nil {
 		return nil, err
@@ -526,11 +641,11 @@ func (s *Service) ImportTeams(ctx context.Context, festSlug, eventSlug, callerID
 	if len(teams) == 0 {
 		return nil, ErrInvalidImportPayload
 	}
-	return s.repo.ImportTeams(ctx, fest, ev, callerID, teams, autoRegister)
+	return s.repo.ImportTeams(ctx, fest, ev, callerID, teams, autoRegister, confirmAddToFest)
 }
 
 // ImportSoloRegistrations allows fest.registrations.manage holders or Event Organisers to bulk-import solo registrations (even on draft/hidden/restricted events).
-func (s *Service) ImportSoloRegistrations(ctx context.Context, festSlug, eventSlug, callerID string, participants []ImportSoloParticipantInput) (*ImportSoloRegistrationsResponse, error) {
+func (s *Service) ImportSoloRegistrations(ctx context.Context, festSlug, eventSlug, callerID string, participants []ImportSoloParticipantInput, confirmAddToFest bool) (*ImportSoloRegistrationsResponse, error) {
 	fest, ev, err := s.authorizeEventManager(ctx, festSlug, eventSlug, callerID, fests.PermFestRegistrationsManage)
 	if err != nil {
 		return nil, err
@@ -541,7 +656,7 @@ func (s *Service) ImportSoloRegistrations(ctx context.Context, festSlug, eventSl
 	if len(participants) == 0 {
 		return nil, ErrInvalidImportPayload
 	}
-	return s.repo.ImportSoloRegistrations(ctx, fest, ev, callerID, participants)
+	return s.repo.ImportSoloRegistrations(ctx, fest, ev, callerID, participants, confirmAddToFest)
 }
 
 // --- Handlers ---
@@ -554,6 +669,7 @@ func (h *Handler) HandleImportTeams(w http.ResponseWriter, r *http.Request) {
 	}
 
 	autoRegister := !strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("auto_register")), "false")
+	confirmAddToFest := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("confirm_add_to_fest")), "true")
 	ct := strings.ToLower(r.Header.Get("Content-Type"))
 
 	var teams []ImportTeamInput
@@ -566,6 +682,9 @@ func (h *Handler) HandleImportTeams(w http.ResponseWriter, r *http.Request) {
 		}
 		if autoRegForm != "" {
 			autoRegister = !strings.EqualFold(strings.TrimSpace(autoRegForm), "false")
+		}
+		if strings.EqualFold(strings.TrimSpace(r.FormValue("confirm_add_to_fest")), "true") {
+			confirmAddToFest = true
 		}
 		teams, err = parseTeamsCSV(rawCSV)
 		if err != nil {
@@ -592,10 +711,13 @@ func (h *Handler) HandleImportTeams(w http.ResponseWriter, r *http.Request) {
 		if req.AutoRegister != nil {
 			autoRegister = *req.AutoRegister
 		}
+		if req.ConfirmAddToFest {
+			confirmAddToFest = true
+		}
 		teams = req.Teams
 	}
 
-	resp, err := h.service.ImportTeams(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "eventSlug"), userID, teams, autoRegister)
+	resp, err := h.service.ImportTeams(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "eventSlug"), userID, teams, autoRegister, confirmAddToFest)
 	if err != nil {
 		writeServiceError(w, err)
 		return
@@ -610,6 +732,7 @@ func (h *Handler) HandleImportSoloRegistrations(w http.ResponseWriter, r *http.R
 		return
 	}
 
+	confirmAddToFest := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("confirm_add_to_fest")), "true")
 	ct := strings.ToLower(r.Header.Get("Content-Type"))
 	var participants []ImportSoloParticipantInput
 
@@ -619,6 +742,9 @@ func (h *Handler) HandleImportSoloRegistrations(w http.ResponseWriter, r *http.R
 		if err != nil {
 			utils.ErrorJSON(w, http.StatusBadRequest, err.Error())
 			return
+		}
+		if strings.EqualFold(strings.TrimSpace(r.FormValue("confirm_add_to_fest")), "true") {
+			confirmAddToFest = true
 		}
 		participants, err = parseSoloCSV(rawCSV)
 		if err != nil {
@@ -642,10 +768,13 @@ func (h *Handler) HandleImportSoloRegistrations(w http.ResponseWriter, r *http.R
 			utils.ErrorJSON(w, http.StatusBadRequest, "invalid JSON payload")
 			return
 		}
+		if req.ConfirmAddToFest {
+			confirmAddToFest = true
+		}
 		participants = req.Participants
 	}
 
-	resp, err := h.service.ImportSoloRegistrations(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "eventSlug"), userID, participants)
+	resp, err := h.service.ImportSoloRegistrations(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "eventSlug"), userID, participants, confirmAddToFest)
 	if err != nil {
 		writeServiceError(w, err)
 		return

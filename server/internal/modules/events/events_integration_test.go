@@ -1658,7 +1658,7 @@ func TestEventsSponsorsTeams_FullStackWithTestcontainers(t *testing.T) {
 			_, _ = fw.Write([]byte(csvData))
 			_ = mw.Close()
 
-			req := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+fest.Slug+"/events/"+hiddenTeamEv.Slug+"/teams/import", &body)
+			req := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+fest.Slug+"/events/"+hiddenTeamEv.Slug+"/teams/import?confirm_add_to_fest=true", &body)
 			req.Header.Set("Content-Type", mw.FormDataContentType())
 			authOrg(req)
 			rec := httptest.NewRecorder()
@@ -1747,7 +1747,7 @@ func TestEventsSponsorsTeams_FullStackWithTestcontainers(t *testing.T) {
 		_ = json.Unmarshal(csRec.Body.Bytes(), &hiddenSoloEv)
 
 		soloCSV := "email,name\np1@example.com,Player One\nnewsolo@example.com,New Solo\n"
-		soloImpReq := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+fest.Slug+"/events/"+hiddenSoloEv.Slug+"/registrations/import", strings.NewReader(soloCSV))
+		soloImpReq := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+fest.Slug+"/events/"+hiddenSoloEv.Slug+"/registrations/import?confirm_add_to_fest=true", strings.NewReader(soloCSV))
 		soloImpReq.Header.Set("Content-Type", "text/csv")
 		authOrg(soloImpReq)
 		soloImpRec := httptest.NewRecorder()

@@ -201,3 +201,88 @@ export interface UpdateTimelineItemRequest {
   sort_order?: number;
 }
 
+/* --- Event Users (Allowlist) & Backfill Confirmation --- */
+
+export interface MissingFestMember {
+  email: string;
+  name?: string;
+}
+
+export interface EventUserResponse {
+  id: string;
+  user_id?: string | null;
+  email: string;
+  name?: string | null;
+  pending: boolean;
+  in_fest: boolean;
+}
+
+export interface EventUsersResponse {
+  users: EventUserResponse[];
+}
+
+export interface AddEventUserRequest {
+  email: string;
+  name?: string;
+  confirm_add_to_fest?: boolean;
+}
+
+export interface AddEventUserResponse {
+  requires_confirmation?: boolean;
+  warning?: string;
+  missing_fest_members?: MissingFestMember[];
+  added_to_fest?: boolean;
+  user?: EventUserResponse;
+}
+
+export interface ImportEventUsersRequest {
+  confirm_add_to_fest?: boolean;
+  users: Array<{ email: string; name?: string }>;
+}
+
+export interface ImportEventUserResult {
+  email: string;
+  status: "added" | "skipped" | "error";
+  added_to_fest?: boolean;
+  pending?: boolean;
+  error?: string;
+}
+
+export interface ImportEventUsersResponse {
+  requires_confirmation?: boolean;
+  warning?: string;
+  missing_fest_members?: MissingFestMember[];
+  added_count: number;
+  skipped_count: number;
+  error_count: number;
+  fest_added_count: number;
+  results: ImportEventUserResult[];
+}
+
+/* --- Bulk Team Approval --- */
+
+export interface ApproveTeamIdentifier {
+  team_name?: string;
+  leader_email?: string;
+  email?: string;
+}
+
+export interface BulkApproveTeamResult {
+  identifier: string;
+  team_id?: string;
+  team_name?: string;
+  registration_id?: string;
+  status: "approved" | "waitlisted" | "skipped" | "not_found" | "error";
+  error?: string;
+}
+
+export interface BulkApproveTeamsResponse {
+  approved_count: number;
+  waitlisted_count: number;
+  skipped_count: number;
+  not_found_count: number;
+  error_count: number;
+  results: BulkApproveTeamResult[];
+}
+
+

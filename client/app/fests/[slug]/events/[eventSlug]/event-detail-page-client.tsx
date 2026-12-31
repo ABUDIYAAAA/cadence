@@ -9,10 +9,12 @@ import {
   Clock,
   ImagePlus,
   Settings,
+  ShieldCheck,
   Trash2,
   Trophy,
   Upload,
   UserCog,
+  Users,
 } from "lucide-react";
 import { useFestWorkspace } from "@/providers/fest-workspace-provider";
 import { useToast } from "@/providers/toast-provider";
@@ -42,8 +44,16 @@ import { Textarea } from "@/components/ui/textarea";
 import { EventOrganisersTab } from "@/components/events/event-organisers-tab";
 import { EventTimelineTab } from "@/components/events/event-timeline-tab";
 import { EventTasksTab } from "@/components/events/event-tasks-tab";
+import { EventUsersTab } from "@/components/events/event-users-tab";
+import { EventTeamsApprovalTab } from "@/components/events/event-teams-approval-tab";
 
-type EventTab = "details" | "organisers" | "timeline" | "tasks";
+type EventTab =
+  | "details"
+  | "users"
+  | "organisers"
+  | "timeline"
+  | "tasks"
+  | "team-approvals";
 
 const STATUS_OPTIONS = [
   { value: "draft", label: "Draft" },
@@ -332,9 +342,19 @@ function EventDetailEditor({
     icon: React.ComponentType<{ className?: string }>;
   }> = [
     { key: "details", label: "Details", icon: Settings },
+    { key: "users", label: "Users", icon: Users },
     { key: "organisers", label: "Organisers", icon: UserCog },
     { key: "timeline", label: "Timeline", icon: Clock },
     { key: "tasks", label: "Tasks", icon: CheckSquare },
+    ...(event.participation_mode === "team"
+      ? [
+          {
+            key: "team-approvals" as const,
+            label: "Team Approvals",
+            icon: ShieldCheck,
+          },
+        ]
+      : []),
   ];
 
   return (
@@ -414,6 +434,24 @@ function EventDetailEditor({
           );
         })}
       </nav>
+
+      {activeTab === "users" && (
+        <EventUsersTab
+          festSlug={festSlug}
+          eventSlug={event.slug}
+          visibility={event.visibility}
+          canManage={canEdit}
+        />
+      )}
+
+      {activeTab === "team-approvals" && event.participation_mode === "team" && (
+        <EventTeamsApprovalTab
+          festSlug={festSlug}
+          eventSlug={event.slug}
+          teamsRequireApproval={event.teams_require_approval}
+          canManage={canEdit}
+        />
+      )}
 
       {activeTab === "organisers" && (
         <EventOrganisersTab

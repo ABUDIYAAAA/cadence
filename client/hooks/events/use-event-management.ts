@@ -5,9 +5,16 @@ import { eventsService } from "@/services/events.service";
 import { tasksService } from "@/services/tasks.service";
 import type { ApiError } from "@/types/api";
 import type {
+  AddEventUserRequest,
+  AddEventUserResponse,
+  ApproveTeamIdentifier,
+  BulkApproveTeamsResponse,
   CreateTimelineItemRequest,
   EventOrganiserResponse,
   EventTimelineResponse,
+  EventUserResponse,
+  ImportEventUsersRequest,
+  ImportEventUsersResponse,
   TimelineItemResponse,
   UpdateTimelineItemRequest,
 } from "@/types/events";
@@ -226,6 +233,89 @@ export function useDeleteEventTask(festSlug: string, eventId: string) {
     onSuccess: () => {
       queryClient.invalidateQueries({
         queryKey: eventTasksKey(festSlug, eventId),
+      });
+    },
+  });
+}
+
+/* --- Event Users (Allowlist) --- */
+
+const eventUsersKey = (festSlug: string, eventSlug: string) =>
+  ["fests", festSlug, "events", "users", eventSlug] as const;
+
+export function useEventUsers(
+  festSlug: string,
+  eventSlug: string,
+  options?: { enabled?: boolean }
+) {
+  return useQuery<EventUserResponse[], ApiError>({
+    queryKey: eventUsersKey(festSlug, eventSlug),
+    queryFn: async () => {
+      const res = await eventsService.listUsers(festSlug, eventSlug);
+      return res.users ?? [];
+    },
+    enabled:
+      Boolean(festSlug) && Boolean(eventSlug) && (options?.enabled ?? true),
+  });
+}
+
+export function useAddEventUser(festSlug: string, eventSlug: string) {
+  const queryClient = useQueryClient();
+  return useMutation<AddEventUserResponse, ApiError, AddEventUserRequest>({
+    mutationFn: (payload) => eventsService.addUser(festSlug, eventSlug, payload),
+    onSuccess: (res) => {
+      if (!res.requires_confirmation) {
+        queryClient.invalidateQueries({
+          queryKey: eventUsersKey(festSlug, eventSlug),
+        });
+        queryClient.invalidateQueries({
+          queryKey: ["fests", festSlug, "members"],
+        });
+      }
+    },
+  });
+}
+
+export function useImportEventUsers(festSlug: string, eventSlug: string) {
+  const queryClient = useQueryClient();
+  return useMutation<ImportEventUsersResponse, ApiError, ImportEventUsersRequest>({
+    mutationFn: (payload) =>
+      eventsService.importUsers(festSlug, eventSlug, payload),
+    onSuccess: (res) => {
+      if (!res.requires_confirmation) {
+        queryClient.invalidateQueries({
+          queryKey: eventUsersKey(festSlug, eventSlug),
+        });
+        queryClient.invalidateQueries({
+          queryKey: ["fests", festSlug, "members"],
+        });
+      }
+    },
+  });
+}
+
+export function useRemoveEventUser(festSlug: string, eventSlug: string) {
+  const queryClient = useQueryClient();
+  return useMutation<void, ApiError, string>({
+    mutationFn: (allowId) => eventsService.removeUser(festSlug, eventSlug, allowId),
+    onSuccess: () => {
+      queryClient.invalidateQueries({
+        queryKey: eventUsersKey(festSlug, eventSlug),
+      });
+    },
+  });
+}
+
+/* --- Bulk Team Approval --- */
+
+export function useBulkApproveTeams(festSlug: string, eventSlug: string) {
+  const queryClient = useQueryClient();
+  return useMutation<BulkApproveTeamsResponse, ApiError, ApproveTeamIdentifier[]>({
+    mutationFn: (identifiers) =>
+      eventsService.bulkApproveTeams(festSlug, eventSlug, identifiers),
+    onSuccess: () => {
+      queryClient.invalidateQueries({
+        queryKey: eventKeys.detail(festSlug, eventSlug),
       });
     },
   });

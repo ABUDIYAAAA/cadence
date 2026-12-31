@@ -30,6 +30,13 @@ func RegisterRoutes(r chi.Router, h *Handler, authMiddleware func(http.Handler) 
 				r.Delete("/{memberId}", h.HandleRemoveEventOrganiser)
 			})
 
+			r.Route("/users", func(r chi.Router) {
+				r.Get("/", h.HandleListEventUsers)
+				r.Post("/", h.HandleAddEventUser)
+				r.Post("/import", h.HandleImportEventUsers)
+				r.Delete("/{allowId}", h.HandleRemoveEventUser)
+			})
+
 			r.Route("/links", func(r chi.Router) {
 				r.Get("/", h.HandleListEventLinks)
 				r.Post("/", h.HandleCreateEventLink)
@@ -70,6 +77,7 @@ func RegisterRoutes(r chi.Router, h *Handler, authMiddleware func(http.Handler) 
 				r.Post("/", h.HandleCreateTeam)
 				r.Post("/join", h.HandleJoinTeam)
 				r.Post("/import", h.HandleImportTeams)
+				r.Post("/approve-import", h.HandleBulkApproveTeams)
 
 				r.Route("/{teamId}", func(r chi.Router) {
 					r.Get("/", h.HandleGetTeam)

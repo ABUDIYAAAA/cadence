@@ -15,11 +15,15 @@ func RegisterRoutes(r chi.Router, h *Handler, authMiddleware func(http.Handler) 
 
 		r.Get("/", h.HandleListEvents)
 		r.Post("/", h.HandleCreateEvent)
+		r.Get("/pending-approvals", h.HandleListPendingApprovals)
 
 		r.Route("/{eventSlug}", func(r chi.Router) {
 			r.Get("/", h.HandleGetEvent)
 			r.Patch("/", h.HandleUpdateEvent)
 			r.Delete("/", h.HandleDeleteEvent)
+			r.Post("/request-publish", h.HandleRequestPublish)
+			r.Post("/approve-publish", h.HandleApprovePublish)
+			r.Post("/reject-publish", h.HandleRejectPublish)
 			r.Post("/banner", h.HandleUploadBanner)
 			r.Get("/preferences", h.HandleGetEventPreferences)
 			r.Patch("/preferences", h.HandleUpdateEventPreferences)

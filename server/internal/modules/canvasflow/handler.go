@@ -553,7 +553,7 @@ func writeError(w http.ResponseWriter, err error) {
 		utils.ErrorJSON(w, http.StatusForbidden, err.Error())
 	case errors.Is(err, ErrSignInRequired):
 		utils.ErrorJSON(w, http.StatusUnauthorized, err.Error())
-	case errors.Is(err, ErrNeedsReconnect), errors.Is(err, ErrAlreadyConnected), errors.Is(err, ErrFormInactive):
+	case errors.Is(err, ErrNeedsReconnect), errors.Is(err, ErrAlreadyConnected), errors.Is(err, ErrFormInactive), errors.Is(err, ErrFormClosed):
 		utils.ErrorJSON(w, http.StatusConflict, err.Error())
 	case errors.Is(err, ErrInvalidScope),
 		errors.Is(err, ErrInvalidPurpose),

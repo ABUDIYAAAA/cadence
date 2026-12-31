@@ -167,19 +167,19 @@ func (r *Repository) CreateForm(ctx context.Context, f Form) (*Form, error) {
 	err = r.db.QueryRow(ctx, `
 		INSERT INTO canvasflow_forms (
 			fest_id, event_id, connection_id, remote_form_id, title, builder_url,
-			purpose, access_mode, is_active, schema_json, schema_synced_at,
+			purpose, access_mode, is_active, deadline, schema_json, schema_synced_at,
 			auto_sync_action, field_mappings_json, created_by
 		)
-		VALUES ($1::uuid, $2, $3::uuid, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+		VALUES ($1::uuid, $2, $3::uuid, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
 		RETURNING id, fest_id, event_id, connection_id, remote_form_id, title, builder_url,
-		          purpose, access_mode, is_active, schema_json, schema_synced_at,
+		          purpose, access_mode, is_active, deadline, schema_json, schema_synced_at,
 		          auto_sync_action, field_mappings_json, created_by, created_at, updated_at
 	`, f.FestID, f.EventID, f.ConnectionID, f.RemoteFormID, f.Title, f.BuilderURL,
-		f.Purpose, f.AccessMode, f.IsActive, schemaRaw, f.SchemaSyncedAt,
+		f.Purpose, f.AccessMode, f.IsActive, f.Deadline, schemaRaw, f.SchemaSyncedAt,
 		f.AutoSyncAction, mappingsRaw, f.CreatedBy,
 	).Scan(
 		&out.ID, &out.FestID, &out.EventID, &out.ConnectionID, &out.RemoteFormID, &out.Title, &out.BuilderURL,
-		&out.Purpose, &out.AccessMode, &out.IsActive, &out.SchemaJSON, &out.SchemaSyncedAt,
+		&out.Purpose, &out.AccessMode, &out.IsActive, &out.Deadline, &out.SchemaJSON, &out.SchemaSyncedAt,
 		&out.AutoSyncAction, &outMappings, &out.CreatedBy, &out.CreatedAt, &out.UpdatedAt,
 	)
 	if err != nil {
@@ -192,7 +192,7 @@ func (r *Repository) CreateForm(ctx context.Context, f Form) (*Form, error) {
 func (r *Repository) ListFormsByFest(ctx context.Context, festID string, eventID *string) ([]Form, error) {
 	rows, err := r.db.Query(ctx, `
 		SELECT id, fest_id, event_id, connection_id, remote_form_id, title, builder_url,
-		       purpose, access_mode, is_active, schema_json, schema_synced_at,
+		       purpose, access_mode, is_active, deadline, schema_json, schema_synced_at,
 		       auto_sync_action, field_mappings_json, created_by, created_at, updated_at
 		FROM canvasflow_forms
 		WHERE fest_id = $1::uuid
@@ -210,7 +210,7 @@ func (r *Repository) ListFormsByFest(ctx context.Context, festID string, eventID
 		var mappingsRaw []byte
 		if err := rows.Scan(
 			&f.ID, &f.FestID, &f.EventID, &f.ConnectionID, &f.RemoteFormID, &f.Title, &f.BuilderURL,
-			&f.Purpose, &f.AccessMode, &f.IsActive, &f.SchemaJSON, &f.SchemaSyncedAt,
+			&f.Purpose, &f.AccessMode, &f.IsActive, &f.Deadline, &f.SchemaJSON, &f.SchemaSyncedAt,
 			&f.AutoSyncAction, &mappingsRaw, &f.CreatedBy, &f.CreatedAt, &f.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan canvasflow form: %w", err)
@@ -226,13 +226,13 @@ func (r *Repository) GetFormByID(ctx context.Context, festID, formID string) (*F
 	var mappingsRaw []byte
 	err := r.db.QueryRow(ctx, `
 		SELECT id, fest_id, event_id, connection_id, remote_form_id, title, builder_url,
-		       purpose, access_mode, is_active, schema_json, schema_synced_at,
+		       purpose, access_mode, is_active, deadline, schema_json, schema_synced_at,
 		       auto_sync_action, field_mappings_json, created_by, created_at, updated_at
 		FROM canvasflow_forms
 		WHERE fest_id = $1::uuid AND id = $2::uuid
 	`, festID, formID).Scan(
 		&f.ID, &f.FestID, &f.EventID, &f.ConnectionID, &f.RemoteFormID, &f.Title, &f.BuilderURL,
-		&f.Purpose, &f.AccessMode, &f.IsActive, &f.SchemaJSON, &f.SchemaSyncedAt,
+		&f.Purpose, &f.AccessMode, &f.IsActive, &f.Deadline, &f.SchemaJSON, &f.SchemaSyncedAt,
 		&f.AutoSyncAction, &mappingsRaw, &f.CreatedBy, &f.CreatedAt, &f.UpdatedAt,
 	)
 	if err != nil {
@@ -318,16 +318,16 @@ func (r *Repository) UpdateForm(ctx context.Context, f Form) (*Form, error) {
 	err = r.db.QueryRow(ctx, `
 		UPDATE canvasflow_forms
 		SET title = $3, event_id = $4, purpose = $5, access_mode = $6, is_active = $7,
-		    auto_sync_action = $8, field_mappings_json = $9, updated_at = CURRENT_TIMESTAMP
+		    deadline = $8, auto_sync_action = $9, field_mappings_json = $10, updated_at = CURRENT_TIMESTAMP
 		WHERE fest_id = $1::uuid AND id = $2::uuid
 		RETURNING id, fest_id, event_id, connection_id, remote_form_id, title, builder_url,
-		          purpose, access_mode, is_active, schema_json, schema_synced_at,
+		          purpose, access_mode, is_active, deadline, schema_json, schema_synced_at,
 		          auto_sync_action, field_mappings_json, created_by, created_at, updated_at
 	`, f.FestID, f.ID, f.Title, f.EventID, f.Purpose, f.AccessMode, f.IsActive,
-		f.AutoSyncAction, mappingsRaw,
+		f.Deadline, f.AutoSyncAction, mappingsRaw,
 	).Scan(
 		&out.ID, &out.FestID, &out.EventID, &out.ConnectionID, &out.RemoteFormID, &out.Title, &out.BuilderURL,
-		&out.Purpose, &out.AccessMode, &out.IsActive, &out.SchemaJSON, &out.SchemaSyncedAt,
+		&out.Purpose, &out.AccessMode, &out.IsActive, &out.Deadline, &out.SchemaJSON, &out.SchemaSyncedAt,
 		&out.AutoSyncAction, &outMappings, &out.CreatedBy, &out.CreatedAt, &out.UpdatedAt,
 	)
 	if err != nil {

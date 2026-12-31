@@ -282,8 +282,14 @@ func (s *Service) UpdateEvent(ctx context.Context, festSlug, eventSlug, userID s
 	}
 	if req.Status != nil {
 		st := strings.ToLower(strings.TrimSpace(*req.Status))
-		if st != StatusDraft && st != StatusPublished && st != StatusArchived {
+		if st != StatusDraft && st != StatusPendingApproval && st != StatusPublished && st != StatusArchived {
 			return nil, ErrInvalidStatus
+		}
+		// Users below full fest organiser cannot publish directly; route to the approval queue.
+		if st == StatusPublished {
+			if _, _, permErr := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestEventsUpdate); permErr != nil {
+				st = StatusPendingApproval
+			}
 		}
 		updated.Status = st
 	}

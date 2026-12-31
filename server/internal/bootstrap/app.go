@@ -543,6 +543,9 @@ func NewApplication(ctx context.Context) (*Application, error) {
 			}
 			return resolvedUID, nil
 		},
+		SyncEventRegEnd: func(hookCtx context.Context, festID, eventID string, regEnd *time.Time) error {
+			return eventsRepo.SyncEventRegEnd(hookCtx, festID, eventID, regEnd)
+		},
 	})
 	cfHandler := canvasflow.NewHandler(cfService, cfg.FrontendURL)
 

@@ -58,6 +58,7 @@ var (
 	ErrInvalidShortlist   = errors.New("shortlist_status must be pending, shortlisted, waitlisted, or rejected")
 	ErrInvalidOAuthState  = errors.New("invalid or expired canvasflow oauth state")
 	ErrFormInactive       = errors.New("this form is currently inactive")
+	ErrFormClosed         = errors.New("this form has passed its deadline and is now closed")
 	ErrSignInRequired     = errors.New("sign in is required to fill this form")
 	ErrTeamRequired       = errors.New("an event team is required to fill this form")
 	ErrAlreadyConnected   = errors.New("an active canvasflow connection already exists; disconnect first")
@@ -100,6 +101,8 @@ type Form struct {
 	Purpose        string          `json:"purpose"`
 	AccessMode     string          `json:"access_mode"`
 	IsActive       bool            `json:"is_active"`
+	Deadline       *time.Time      `json:"deadline,omitempty"`
+	IsClosed       bool            `json:"is_closed"`
 	SchemaJSON     json.RawMessage `json:"schema_json"`
 	SchemaSyncedAt *time.Time      `json:"schema_synced_at,omitempty"`
 	AutoSyncAction string          `json:"auto_sync_action"`
@@ -119,8 +122,10 @@ type PublicFormResponse struct {
 	Title      string  `json:"title"`
 	Purpose    string  `json:"purpose"`
 	AccessMode string  `json:"access_mode"`
-	IsActive   bool    `json:"is_active"`
-	ShareURL   string  `json:"share_url"`
+	IsActive   bool       `json:"is_active"`
+	Deadline   *time.Time `json:"deadline,omitempty"`
+	IsClosed   bool       `json:"is_closed"`
+	ShareURL   string     `json:"share_url"`
 }
 
 type ResponseRecord struct {
@@ -151,6 +156,7 @@ type CreateOrAttachFormRequest struct {
 	Title          string        `json:"title"`
 	Purpose        string        `json:"purpose"`
 	AccessMode     string        `json:"access_mode"`
+	Deadline       *time.Time    `json:"deadline,omitempty"`
 	AutoSyncAction string        `json:"auto_sync_action,omitempty"`
 	FieldMappings  FieldMappings `json:"field_mappings,omitempty"`
 	ReturnURL      string        `json:"return_url,omitempty"`
@@ -162,6 +168,7 @@ type UpdateFormRequest struct {
 	Purpose        *string        `json:"purpose,omitempty"`
 	AccessMode     *string        `json:"access_mode,omitempty"`
 	IsActive       *bool          `json:"is_active,omitempty"`
+	Deadline       *time.Time     `json:"deadline,omitempty"`
 	AutoSyncAction *string        `json:"auto_sync_action,omitempty"`
 	FieldMappings  *FieldMappings `json:"field_mappings,omitempty"`
 }

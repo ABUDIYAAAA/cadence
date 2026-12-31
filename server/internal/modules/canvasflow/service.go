@@ -40,6 +40,7 @@ type AutoSyncHooks struct {
 	IsEventOrganiser     func(ctx context.Context, festID, eventID, userID string) (bool, error)
 	GetEventCapacity     func(ctx context.Context, festID, eventID string) (*EventCapacitySnapshot, error)
 	RegisterSoloWithMode func(ctx context.Context, festID, eventID, actorUserID, email, name, status string) (resolvedUserID *string, err error)
+	SyncEventRegEnd      func(ctx context.Context, festID, eventID string, regEnd *time.Time) error
 }
 
 type Service struct {
@@ -368,6 +369,18 @@ func (s *Service) authorizeEventFormAccess(ctx context.Context, festSlug, formID
 	return nil, nil, ErrForbidden
 }
 
+func isFormClosed(f *Form, now time.Time) bool {
+	if !f.IsActive {
+		return true
+	}
+	return f.Deadline != nil && now.After(*f.Deadline)
+}
+
+func (s *Service) decorateForm(festSlug string, f *Form) {
+	f.ShareURL = s.shareURLFor(festSlug, f.ID)
+	f.IsClosed = isFormClosed(f, time.Now().UTC())
+}
+
 // GetPublicForm returns safe metadata for a shareable Cadence form URL (no auth required for public forms).
 func (s *Service) GetPublicForm(ctx context.Context, festSlug, formID, userID string) (*PublicFormResponse, error) {
 	fest, err := s.festsSvc.GetFest(ctx, festSlug, userID)
@@ -387,6 +400,8 @@ func (s *Service) GetPublicForm(ctx context.Context, festSlug, formID, userID st
 		Purpose:    form.Purpose,
 		AccessMode: form.AccessMode,
 		IsActive:   form.IsActive,
+		Deadline:   form.Deadline,
+		IsClosed:   isFormClosed(form, time.Now().UTC()),
 		ShareURL:   s.shareURLFor(fest.Slug, form.ID),
 	}, nil
 }
@@ -414,7 +429,7 @@ func (s *Service) ListForms(ctx context.Context, festSlug, userID string, eventI
 		return nil, err
 	}
 	for i := range forms {
-		forms[i].ShareURL = s.shareURLFor(fest.Slug, forms[i].ID)
+		s.decorateForm(fest.Slug, &forms[i])
 	}
 	return forms, nil
 }
@@ -496,7 +511,7 @@ func (s *Service) CreateOrAttachForm(ctx context.Context, festSlug, userID strin
 	}
 
 	createdBy := userID
-	return s.repo.CreateForm(ctx, Form{
+	saved, err := s.repo.CreateForm(ctx, Form{
 		FestID:         fest.ID,
 		EventID:        req.EventID,
 		ConnectionID:   conn.ID,
@@ -506,12 +521,21 @@ func (s *Service) CreateOrAttachForm(ctx context.Context, festSlug, userID strin
 		Purpose:        purpose,
 		AccessMode:     accessMode,
 		IsActive:       true,
+		Deadline:       req.Deadline,
 		SchemaJSON:     schemaJSON,
 		SchemaSyncedAt: syncedAt,
 		AutoSyncAction: autoSync,
 		FieldMappings:  req.FieldMappings,
 		CreatedBy:      &createdBy,
 	})
+	if err != nil {
+		return nil, err
+	}
+	if saved.EventID != nil && *saved.EventID != "" && saved.Deadline != nil && s.hooks.SyncEventRegEnd != nil {
+		_ = s.hooks.SyncEventRegEnd(ctx, fest.ID, *saved.EventID, saved.Deadline)
+	}
+	s.decorateForm(fest.Slug, saved)
+	return saved, nil
 }
 
 func (s *Service) UpdateForm(ctx context.Context, festSlug, formID, userID string, req UpdateFormRequest) (*Form, error) {
@@ -548,6 +572,9 @@ func (s *Service) UpdateForm(ctx context.Context, festSlug, formID, userID strin
 	if req.IsActive != nil {
 		existing.IsActive = *req.IsActive
 	}
+	if req.Deadline != nil {
+		existing.Deadline = req.Deadline
+	}
 	if req.AutoSyncAction != nil {
 		if err := validateFormConfig("", "", *req.AutoSyncAction); err != nil {
 			return nil, err
@@ -557,7 +584,15 @@ func (s *Service) UpdateForm(ctx context.Context, festSlug, formID, userID strin
 	if req.FieldMappings != nil {
 		existing.FieldMappings = *req.FieldMappings
 	}
-	return s.repo.UpdateForm(ctx, *existing)
+	updated, err := s.repo.UpdateForm(ctx, *existing)
+	if err != nil {
+		return nil, err
+	}
+	if req.Deadline != nil && updated.EventID != nil && *updated.EventID != "" && s.hooks.SyncEventRegEnd != nil {
+		_ = s.hooks.SyncEventRegEnd(ctx, fest.ID, *updated.EventID, updated.Deadline)
+	}
+	s.decorateForm(fest.Slug, updated)
+	return updated, nil
 }
 
 func (s *Service) SyncFormSchema(ctx context.Context, festSlug, formID, userID string) (*Form, error) {
@@ -602,6 +637,9 @@ func (s *Service) CreateFillLink(ctx context.Context, festSlug, formID, userID, 
 	}
 	if !form.IsActive {
 		return nil, ErrFormInactive
+	}
+	if form.Deadline != nil && time.Now().UTC().After(*form.Deadline) {
+		return nil, ErrFormClosed
 	}
 
 	var externalID string
@@ -977,6 +1015,9 @@ func (s *Service) ConfirmSubmission(ctx context.Context, festSlug, formID, userI
 	}
 	if !form.IsActive {
 		return nil, ErrFormInactive
+	}
+	if form.Deadline != nil && time.Now().UTC().After(*form.Deadline) {
+		return nil, ErrFormClosed
 	}
 	if (form.AccessMode == AccessModeSignedIn || form.AccessMode == AccessModeTeam) && userID == "" {
 		return nil, ErrSignInRequired

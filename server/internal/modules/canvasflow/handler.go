@@ -445,6 +445,52 @@ func (h *Handler) HandleImportResponsesAsMembers(w http.ResponseWriter, r *http.
 	utils.JSON(w, http.StatusOK, res)
 }
 
+// HandleGetPublicForm returns safe metadata for a shareable Cadence form link.
+func (h *Handler) HandleGetPublicForm(w http.ResponseWriter, r *http.Request) {
+	formID := chi.URLParam(r, "formId")
+	if _, err := uuid.Parse(formID); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid form id")
+		return
+	}
+	userID, _ := auth.GetUserID(r.Context())
+	pub, err := h.service.GetPublicForm(r.Context(), chi.URLParam(r, "slug"), formID, userID)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, pub)
+}
+
+// HandleImportResponsesToEvent imports selected CanvasFlow responses into the linked Event,
+// returning requires_waitlist_selection=true if a solo import exceeds remaining capacity.
+func (h *Handler) HandleImportResponsesToEvent(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.GetUserID(r.Context())
+	if !ok || userID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	formID := chi.URLParam(r, "formId")
+	if _, err := uuid.Parse(formID); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid form id")
+		return
+	}
+	var req ImportEventResponsesRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	if len(req.ResponseIDs) == 0 && !req.OnlyShortlisted {
+		utils.ErrorJSON(w, http.StatusBadRequest, "provide response_ids or set only_shortlisted=true")
+		return
+	}
+	res, err := h.service.ImportResponsesToEvent(r.Context(), chi.URLParam(r, "slug"), formID, userID, req)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, res)
+}
+
 // --- Webhook Receiver (Raw Body HMAC-SHA256 + One-Time Challenge) ---
 
 func (h *Handler) HandleWebhook(w http.ResponseWriter, r *http.Request) {

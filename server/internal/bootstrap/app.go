@@ -509,6 +509,40 @@ func NewApplication(ctx context.Context) (*Application, error) {
 			}
 			return m.UserID, nil
 		},
+		IsEventOrganiser: func(hookCtx context.Context, festID, eventID, userID string) (bool, error) {
+			return eventsRepo.IsEventOrganiser(hookCtx, festID, eventID, userID)
+		},
+		GetEventCapacity: func(hookCtx context.Context, festID, eventID string) (*canvasflow.EventCapacitySnapshot, error) {
+			info, err := eventsRepo.GetEventCapacityInfo(hookCtx, festID, eventID)
+			if err != nil {
+				return nil, err
+			}
+			return &canvasflow.EventCapacitySnapshot{
+				EventID:           info.EventID,
+				EventSlug:         info.EventSlug,
+				ParticipationMode: info.ParticipationMode,
+				MaxCapacity:       info.MaxCapacity,
+				ConfirmedCount:    info.ConfirmedCount,
+			}, nil
+		},
+		RegisterSoloWithMode: func(hookCtx context.Context, festID, eventID, actorUserID, email, name, status string) (*string, error) {
+			var slug string
+			if err := dbPool.QueryRow(hookCtx, `SELECT slug FROM fests WHERE id = $1::uuid`, festID).Scan(&slug); err != nil {
+				return nil, err
+			}
+			nameCopy := name
+			var resolvedUID *string
+			if m, mErr := festsService.AddMember(hookCtx, slug, actorUserID, fests.AddMemberRequest{
+				Email: email,
+				Name:  &nameCopy,
+			}); mErr == nil && m != nil {
+				resolvedUID = m.UserID
+			}
+			if err := eventsRepo.UpsertSoloRegistrationFromImport(hookCtx, eventID, resolvedUID, email, status); err != nil {
+				return nil, err
+			}
+			return resolvedUID, nil
+		},
 	})
 	cfHandler := canvasflow.NewHandler(cfService, cfg.FrontendURL)
 

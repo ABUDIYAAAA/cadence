@@ -1,15 +1,15 @@
 -- Fest departments, department heads, and optional task department tagging for analytics & mentions.
 
-INSERT INTO fest_permissions (key, category, description) VALUES
-    ('fest.departments.read',   'departments', 'View fest departments, members, heads, and department analytics'),
-    ('fest.departments.manage', 'departments', 'Create/update/delete departments, assign members, and designate department heads')
+INSERT INTO permissions (key, category, description, default_roles) VALUES
+    ('fest.departments.read',   'departments', 'View fest departments, members, heads, and department analytics', ARRAY['owner', 'organiser', 'volunteer']),
+    ('fest.departments.manage', 'departments', 'Create/update/delete departments, assign members, and designate department heads', ARRAY['owner', 'organiser'])
 ON CONFLICT (key) DO NOTHING;
 
 INSERT INTO fest_group_permissions (group_id, permission_key)
 SELECT g.id, p.key
 FROM fest_permission_groups g
 CROSS JOIN (VALUES ('fest.departments.read')) AS p(key)
-WHERE g.name IN ('owner', 'organiser', 'volunteer', 'participant')
+WHERE g.name IN ('owner', 'organiser', 'volunteer')
 ON CONFLICT (group_id, permission_key) DO NOTHING;
 
 INSERT INTO fest_group_permissions (group_id, permission_key)

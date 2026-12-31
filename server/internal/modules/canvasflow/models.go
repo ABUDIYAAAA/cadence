@@ -104,9 +104,23 @@ type Form struct {
 	SchemaSyncedAt *time.Time      `json:"schema_synced_at,omitempty"`
 	AutoSyncAction string          `json:"auto_sync_action"`
 	FieldMappings  FieldMappings   `json:"field_mappings"`
+	ShareURL       string          `json:"share_url,omitempty"`
 	CreatedBy      *string         `json:"created_by,omitempty"`
 	CreatedAt      time.Time       `json:"created_at"`
 	UpdatedAt      time.Time       `json:"updated_at"`
+}
+
+// PublicFormResponse contains only safe public metadata for shareable Cadence form links.
+type PublicFormResponse struct {
+	ID         string  `json:"id"`
+	FestSlug   string  `json:"fest_slug"`
+	FestName   string  `json:"fest_name"`
+	EventID    *string `json:"event_id,omitempty"`
+	Title      string  `json:"title"`
+	Purpose    string  `json:"purpose"`
+	AccessMode string  `json:"access_mode"`
+	IsActive   bool    `json:"is_active"`
+	ShareURL   string  `json:"share_url"`
 }
 
 type ResponseRecord struct {
@@ -178,6 +192,34 @@ type ImportResponsesAsMembersResponse struct {
 	Skipped       int                    `json:"skipped"`
 	Failed        int                    `json:"failed"`
 	Errors        []ImportResponsesError `json:"errors,omitempty"`
+}
+
+type ImportEventResponsesRequest struct {
+	ResponseIDs         []string `json:"response_ids,omitempty"`
+	OnlyShortlisted     bool     `json:"only_shortlisted,omitempty"`
+	EmailFieldID        string   `json:"email_field_id,omitempty"`
+	NameFieldID         string   `json:"name_field_id,omitempty"`
+	WaitlistResponseIDs []string `json:"waitlist_response_ids,omitempty"`
+}
+
+type EventImportCandidate struct {
+	ResponseID string `json:"response_id"`
+	Email      string `json:"email"`
+	Name       string `json:"name"`
+}
+
+type ImportEventResponsesResponse struct {
+	RequiresWaitlistSelection bool                   `json:"requires_waitlist_selection,omitempty"`
+	ParticipationMode         string                 `json:"participation_mode"`
+	MaxCapacity               *int                   `json:"max_capacity,omitempty"`
+	ConfirmedCount            int                    `json:"confirmed_count"`
+	RemainingCapacity         *int                   `json:"remaining_capacity,omitempty"`
+	OverBy                    int                    `json:"over_by,omitempty"`
+	Candidates                []EventImportCandidate `json:"candidates,omitempty"`
+	ImportedConfirmed         int                    `json:"imported_confirmed"`
+	ImportedWaitlisted        int                    `json:"imported_waitlisted"`
+	Failed                    int                    `json:"failed"`
+	Errors                    []ImportResponsesError `json:"errors,omitempty"`
 }
 
 type FillLinkResponse struct {

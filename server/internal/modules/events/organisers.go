@@ -273,12 +273,10 @@ func (s *Service) ListEventOrganisers(ctx context.Context, festSlug, eventSlug, 
 }
 
 // AddEventOrganiser is strictly gated by fest-level fest.events.update (event organisers cannot add others).
+// AddEventOrganiser allows fest-level event managers OR existing event organisers (e.g. department heads
+// assigned to the event) to add more organisers to that event.
 func (s *Service) AddEventOrganiser(ctx context.Context, festSlug, eventSlug, callerID, memberID string) (*EventOrganiser, error) {
-	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, callerID, fests.PermFestEventsUpdate)
-	if err != nil {
-		return nil, mapFestErr(err)
-	}
-	ev, err := s.repo.GetEventBySlug(ctx, fest.ID, fests.NormalizeSlug(eventSlug), false)
+	fest, ev, err := s.authorizeEventManager(ctx, festSlug, eventSlug, callerID, fests.PermFestEventsUpdate)
 	if err != nil {
 		return nil, err
 	}

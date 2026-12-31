@@ -28,7 +28,8 @@ func RegisterRoutes(
 
 	// Fest-scoped forms & responses.
 	r.Route("/fests/{slug}/forms", func(r chi.Router) {
-		// Fill link & post-submit confirm support both public and signed-in/team respondents.
+		// Shareable form metadata, fill link & post-submit confirm support public + signed-in/team respondents.
+		r.With(optionalAuthMiddleware).Get("/{formId}/public", h.HandleGetPublicForm)
 		r.With(optionalAuthMiddleware).Post("/{formId}/fill-link", h.HandleCreateFillLink)
 		r.With(optionalAuthMiddleware).Post("/{formId}/responses/confirm", h.HandleConfirmSubmission)
 
@@ -43,6 +44,7 @@ func RegisterRoutes(
 
 			r.Get("/{formId}/responses", h.HandleListResponses)
 			r.Post("/{formId}/responses/import-members", h.HandleImportResponsesAsMembers)
+			r.Post("/{formId}/responses/import-event", h.HandleImportResponsesToEvent)
 			r.Patch("/{formId}/responses/{responseId}", h.HandleUpdateResponseShortlist)
 			r.Post("/{formId}/responses/{responseId}/retry-sync", h.HandleRetryResponseSync)
 		})

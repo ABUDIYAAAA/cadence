@@ -1,8 +1,8 @@
 -- CanvasFlow OAuth connections, first-class forms, webhook idempotency log, and normalized responses.
 
-INSERT INTO fest_permissions (key, category, description) VALUES
-    ('fest.forms.read',   'forms', 'View CanvasFlow forms and responses within the fest'),
-    ('fest.forms.manage', 'forms', 'Connect CanvasFlow accounts, create/link forms, configure auto-sync, and shortlist responses')
+INSERT INTO permissions (key, category, description, default_roles) VALUES
+    ('fest.forms.read',   'forms', 'View CanvasFlow forms and responses within the fest', ARRAY['owner', 'organiser']),
+    ('fest.forms.manage', 'forms', 'Connect CanvasFlow accounts, create/link forms, configure auto-sync, and shortlist responses', ARRAY['owner', 'organiser'])
 ON CONFLICT (key) DO NOTHING;
 
 INSERT INTO fest_group_permissions (group_id, permission_key)

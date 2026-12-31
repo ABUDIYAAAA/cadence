@@ -21,13 +21,25 @@ const (
 	fillLinkPrefix   = "cf:filllink:"
 )
 
+// EventCapacitySnapshot is the narrow event capacity projection returned via AutoSyncHooks.
+type EventCapacitySnapshot struct {
+	EventID           string
+	EventSlug         string
+	ParticipationMode string
+	MaxCapacity       *int
+	ConfirmedCount    int
+}
+
 // AutoSyncHooks are injected from bootstrap/worker so canvasflow mutates fests/events
 // strictly through their own services (never raw SQL against their tables).
 type AutoSyncHooks struct {
-	AddFestMember func(ctx context.Context, festSlug, actorUserID, email, name, roleID string) (resolvedUserID *string, err error)
-	AddEventUser  func(ctx context.Context, festID, eventID, actorUserID, email, name string) (resolvedUserID *string, err error)
-	RegisterEvent func(ctx context.Context, festID, eventID, actorUserID, email, name string) (resolvedUserID *string, err error)
-	FestSlugByID  func(ctx context.Context, festID string) (string, error)
+	AddFestMember        func(ctx context.Context, festSlug, actorUserID, email, name, roleID string) (resolvedUserID *string, err error)
+	AddEventUser         func(ctx context.Context, festID, eventID, actorUserID, email, name string) (resolvedUserID *string, err error)
+	RegisterEvent        func(ctx context.Context, festID, eventID, actorUserID, email, name string) (resolvedUserID *string, err error)
+	FestSlugByID         func(ctx context.Context, festID string) (string, error)
+	IsEventOrganiser     func(ctx context.Context, festID, eventID, userID string) (bool, error)
+	GetEventCapacity     func(ctx context.Context, festID, eventID string) (*EventCapacitySnapshot, error)
+	RegisterSoloWithMode func(ctx context.Context, festID, eventID, actorUserID, email, name, status string) (resolvedUserID *string, err error)
 }
 
 type Service struct {
@@ -327,12 +339,84 @@ func (s *Service) ListRemoteForms(ctx context.Context, festSlug, userID, connect
 	return out, err
 }
 
-func (s *Service) ListForms(ctx context.Context, festSlug, userID string, eventID *string) ([]Form, error) {
-	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestFormsRead)
+func (s *Service) shareURLFor(festSlug, formID string) string {
+	return fmt.Sprintf("%s/fests/%s/forms/%s", s.websiteOrigin, url.PathEscape(festSlug), url.PathEscape(formID))
+}
+
+func (s *Service) authorizeEventFormAccess(ctx context.Context, festSlug, formID, userID, festPerm string) (*fests.Fest, *Form, error) {
+	fest, access, err := s.festsSvc.GetFestWithAccess(ctx, festSlug, userID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if access == nil {
+		return nil, nil, ErrForbidden
+	}
+	form, err := s.repo.GetFormByID(ctx, fest.ID, formID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if access.HasPermission(festPerm) {
+		form.ShareURL = s.shareURLFor(fest.Slug, form.ID)
+		return fest, form, nil
+	}
+	if form.EventID != nil && *form.EventID != "" && s.hooks.IsEventOrganiser != nil {
+		if ok, oErr := s.hooks.IsEventOrganiser(ctx, fest.ID, *form.EventID, userID); oErr == nil && ok {
+			form.ShareURL = s.shareURLFor(fest.Slug, form.ID)
+			return fest, form, nil
+		}
+	}
+	return nil, nil, ErrForbidden
+}
+
+// GetPublicForm returns safe metadata for a shareable Cadence form URL (no auth required for public forms).
+func (s *Service) GetPublicForm(ctx context.Context, festSlug, formID, userID string) (*PublicFormResponse, error) {
+	fest, err := s.festsSvc.GetFest(ctx, festSlug, userID)
 	if err != nil {
 		return nil, err
 	}
-	return s.repo.ListFormsByFest(ctx, fest.ID, eventID)
+	form, err := s.repo.GetFormByID(ctx, fest.ID, formID)
+	if err != nil {
+		return nil, err
+	}
+	return &PublicFormResponse{
+		ID:         form.ID,
+		FestSlug:   fest.Slug,
+		FestName:   fest.Name,
+		EventID:    form.EventID,
+		Title:      form.Title,
+		Purpose:    form.Purpose,
+		AccessMode: form.AccessMode,
+		IsActive:   form.IsActive,
+		ShareURL:   s.shareURLFor(fest.Slug, form.ID),
+	}, nil
+}
+
+func (s *Service) ListForms(ctx context.Context, festSlug, userID string, eventID *string) ([]Form, error) {
+	fest, access, err := s.festsSvc.GetFestWithAccess(ctx, festSlug, userID)
+	if err != nil {
+		return nil, err
+	}
+	if access == nil {
+		return nil, ErrForbidden
+	}
+	if !access.HasPermission(fests.PermFestFormsRead) {
+		// Allow event organisers to list forms attached to their own event.
+		if eventID == nil || *eventID == "" || s.hooks.IsEventOrganiser == nil {
+			return nil, ErrForbidden
+		}
+		isOrg, oErr := s.hooks.IsEventOrganiser(ctx, fest.ID, *eventID, userID)
+		if oErr != nil || !isOrg {
+			return nil, ErrForbidden
+		}
+	}
+	forms, err := s.repo.ListFormsByFest(ctx, fest.ID, eventID)
+	if err != nil {
+		return nil, err
+	}
+	for i := range forms {
+		forms[i].ShareURL = s.shareURLFor(fest.Slug, forms[i].ID)
+	}
+	return forms, nil
 }
 
 func (s *Service) CreateOrAttachForm(ctx context.Context, festSlug, userID string, req CreateOrAttachFormRequest) (*Form, error) {
@@ -584,11 +668,11 @@ func (s *Service) CreateFillLink(ctx context.Context, festSlug, formID, userID, 
 // --- Responses & Shortlisting ---
 
 func (s *Service) ListResponses(ctx context.Context, festSlug, formID, userID, shortlistFilter, syncFilter string, limit, offset int) ([]ResponseRecord, error) {
-	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestFormsRead)
+	fest, form, err := s.authorizeEventFormAccess(ctx, festSlug, formID, userID, fests.PermFestFormsRead)
 	if err != nil {
 		return nil, err
 	}
-	return s.repo.ListResponses(ctx, fest.ID, formID, shortlistFilter, syncFilter, limit, offset)
+	return s.repo.ListResponses(ctx, fest.ID, form.ID, shortlistFilter, syncFilter, limit, offset)
 }
 
 func (s *Service) UpdateResponseShortlist(ctx context.Context, festSlug, formID, responseID, userID string, req UpdateResponseShortlistRequest) (*ResponseRecord, error) {
@@ -737,6 +821,139 @@ func resolveImportRole(responseID, defaultRoleID string, overrides map[string]st
 		}
 	}
 	return strings.TrimSpace(defaultRoleID)
+}
+
+// ImportResponsesToEvent imports selected (or shortlisted) CanvasFlow responses into the form's
+// linked Event. For solo events with max_capacity, if importing would exceed remaining capacity
+// and the caller hasn't selected enough waitlist_response_ids, it returns
+// requires_waitlist_selection=true without mutating registrations so the organiser decides who
+// gets waitlisted.
+func (s *Service) ImportResponsesToEvent(ctx context.Context, festSlug, formID, userID string, req ImportEventResponsesRequest) (*ImportEventResponsesResponse, error) {
+	fest, form, err := s.authorizeEventFormAccess(ctx, festSlug, formID, userID, fests.PermFestFormsManage)
+	if err != nil {
+		return nil, err
+	}
+	if form.EventID == nil || *form.EventID == "" {
+		return nil, errors.New("form is not linked to an event")
+	}
+	if s.hooks.GetEventCapacity == nil {
+		return nil, ErrNotConfigured
+	}
+
+	capInfo, err := s.hooks.GetEventCapacity(ctx, fest.ID, *form.EventID)
+	if err != nil {
+		return nil, err
+	}
+
+	recs, err := s.repo.ListResponsesForImport(ctx, fest.ID, form.ID, req.ResponseIDs, req.OnlyShortlisted)
+	if err != nil {
+		return nil, err
+	}
+
+	emailField := strings.TrimSpace(req.EmailFieldID)
+	if emailField == "" {
+		emailField = form.FieldMappings.EmailFieldID
+	}
+	nameField := strings.TrimSpace(req.NameFieldID)
+	if nameField == "" {
+		nameField = form.FieldMappings.NameFieldID
+	}
+	mappings := FieldMappings{EmailFieldID: emailField, NameFieldID: nameField}
+
+	candidates := make([]EventImportCandidate, 0, len(recs))
+	out := &ImportEventResponsesResponse{
+		ParticipationMode: capInfo.ParticipationMode,
+		MaxCapacity:       capInfo.MaxCapacity,
+		ConfirmedCount:    capInfo.ConfirmedCount,
+	}
+
+	for _, rec := range recs {
+		var answers []RemoteAnswer
+		_ = json.Unmarshal(rec.AnswersJSON, &answers)
+		email, name := ExtractMappedIdentity(answers, mappings)
+		if email == "" {
+			msg := "mapped email field is empty or missing"
+			_ = s.repo.UpdateResponseSyncStatus(ctx, rec.ID, SyncStatusFailed, &msg, nil)
+			out.Failed++
+			out.Errors = append(out.Errors, ImportResponsesError{ResponseID: rec.ID, Reason: msg})
+			continue
+		}
+		if name == "" {
+			name = strings.Split(email, "@")[0]
+		}
+		candidates = append(candidates, EventImportCandidate{
+			ResponseID: rec.ID,
+			Email:      email,
+			Name:       name,
+		})
+	}
+
+	if len(candidates) == 0 {
+		return out, nil
+	}
+
+	waitlistSet := make(map[string]struct{}, len(req.WaitlistResponseIDs))
+	for _, id := range req.WaitlistResponseIDs {
+		waitlistSet[strings.TrimSpace(id)] = struct{}{}
+	}
+
+	// Capacity check for solo events: ask organiser which users to place in waitlist if over cap.
+	if capInfo.ParticipationMode != "team" && capInfo.MaxCapacity != nil {
+		remaining := *capInfo.MaxCapacity - capInfo.ConfirmedCount
+		if remaining < 0 {
+			remaining = 0
+		}
+		out.RemainingCapacity = &remaining
+
+		plannedConfirmed := 0
+		for _, c := range candidates {
+			if _, wl := waitlistSet[c.ResponseID]; !wl {
+				plannedConfirmed++
+			}
+		}
+		if plannedConfirmed > remaining {
+			out.RequiresWaitlistSelection = true
+			out.OverBy = plannedConfirmed - remaining
+			out.Candidates = candidates
+			return out, nil
+		}
+	}
+
+	for _, c := range candidates {
+		_, isWaitlisted := waitlistSet[c.ResponseID]
+		var (
+			resolvedUID *string
+			impErr      error
+		)
+		if capInfo.ParticipationMode == "team" {
+			// Team events: add to event allowlist so participants can form teams under event preferences.
+			if s.hooks.AddEventUser != nil {
+				resolvedUID, impErr = s.hooks.AddEventUser(ctx, fest.ID, *form.EventID, userID, c.Email, c.Name)
+			}
+		} else {
+			status := "confirmed"
+			if isWaitlisted {
+				status = "waitlisted"
+			}
+			if s.hooks.RegisterSoloWithMode != nil {
+				resolvedUID, impErr = s.hooks.RegisterSoloWithMode(ctx, fest.ID, *form.EventID, userID, c.Email, c.Name, status)
+			}
+		}
+		if impErr != nil {
+			msg := impErr.Error()
+			_ = s.repo.UpdateResponseSyncStatus(ctx, c.ResponseID, SyncStatusFailed, &msg, nil)
+			out.Failed++
+			out.Errors = append(out.Errors, ImportResponsesError{ResponseID: c.ResponseID, Email: c.Email, Reason: msg})
+			continue
+		}
+		_ = s.repo.UpdateResponseSyncStatus(ctx, c.ResponseID, SyncStatusSynced, nil, resolvedUID)
+		if isWaitlisted {
+			out.ImportedWaitlisted++
+		} else {
+			out.ImportedConfirmed++
+		}
+	}
+	return out, nil
 }
 
 // ConfirmSubmission is the instant no-webhook sync path: the browser supplies only the

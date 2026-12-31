@@ -142,6 +142,7 @@ func main() {
 		},
 	))
 	reg.Register(audit.NewWorker(auditBroker, audit.NewRepository(dbPool), concurrency, appLogger))
+	reg.Register(fests.NewAutoArchiveWorker(fests.NewRepository(dbPool, nil, nil), time.Hour, appLogger))
 
 	if cfg.CanvasFlowEnabled() && cfSyncBroker != nil {
 		cfCipher, cErr := canvasflow.NewTokenCipher(cfg.CanvasFlowTokenEncryptionKey())

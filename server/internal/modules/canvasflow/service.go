@@ -454,6 +454,15 @@ func (s *Service) CreateOrAttachForm(ctx context.Context, festSlug, userID strin
 	accessMode := normalizeOrDefault(req.AccessMode, AccessModeSignedIn)
 	autoSync := normalizeOrDefault(req.AutoSyncAction, AutoSyncNone)
 
+	// Post-event feedback forms can only be created once the fest has been archived.
+	if purpose == PurposeFeedback && fest.Status != fests.StatusArchived {
+		return nil, &APIError{
+			Status:  409,
+			Code:    "fest_not_archived",
+			Message: "post-event feedback forms can only be created after the fest is archived",
+		}
+	}
+
 	var (
 		remoteFormID = strings.TrimSpace(req.RemoteFormID)
 		title        = strings.TrimSpace(req.Title)

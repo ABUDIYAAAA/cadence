@@ -621,6 +621,7 @@ func NewApplication(ctx context.Context) (*Application, error) {
 		r.Get("/health", healthHandlerWithState(cfg, dbPool, redisClient, mailQueue, dbState, appLogger))
 		r.Group(func(r chi.Router) {
 			r.Use(RequireDBMiddleware(dbState))
+			r.Use(fests.ArchivedFreezeMiddleware(dbPool))
 			r.With(authMiddleware).Post("/ws/ticket", wsHandler.HandleIssueTicket)
 			r.Get("/ws", wsHandler.HandleConnect)
 			notifications.RegisterRoutes(r, notifHandler, authMiddleware)

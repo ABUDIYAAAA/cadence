@@ -34,6 +34,10 @@ interface FestWorkspaceContextType {
   canCreateEvents: boolean;
   canUpdateEvents: boolean;
   canDeleteEvents: boolean;
+  canReadSponsors: boolean;
+  canCreateSponsors: boolean;
+  canUpdateSponsors: boolean;
+  canDeleteSponsors: boolean;
   canReadAuditLogs: boolean;
 }
 
@@ -110,6 +114,10 @@ export function FestWorkspaceProvider({
   const canCreateEvents = hasPermission("fest.events.create");
   const canUpdateEvents = hasPermission("fest.events.update");
   const canDeleteEvents = hasPermission("fest.events.delete");
+  const canReadSponsors = hasPermission("fest.sponsors.read");
+  const canCreateSponsors = hasPermission("fest.sponsors.create");
+  const canUpdateSponsors = hasPermission("fest.sponsors.update");
+  const canDeleteSponsors = hasPermission("fest.sponsors.delete");
   const canReadAuditLogs = hasPermission("fest.audit.read");
 
   const value = useMemo<FestWorkspaceContextType>(
@@ -135,6 +143,10 @@ export function FestWorkspaceProvider({
       canCreateEvents,
       canUpdateEvents,
       canDeleteEvents,
+      canReadSponsors,
+      canCreateSponsors,
+      canUpdateSponsors,
+      canDeleteSponsors,
       canReadAuditLogs,
     }),
     [
@@ -160,6 +172,10 @@ export function FestWorkspaceProvider({
       canCreateEvents,
       canUpdateEvents,
       canDeleteEvents,
+      canReadSponsors,
+      canCreateSponsors,
+      canUpdateSponsors,
+      canDeleteSponsors,
       canReadAuditLogs,
     ]
   );

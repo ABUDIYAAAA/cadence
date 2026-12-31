@@ -10,6 +10,7 @@ import {
   ChevronDown,
   ChevronUp,
   FileText,
+  Handshake,
   LayoutDashboard,
   LogOut,
   Shield,
@@ -384,6 +385,7 @@ export function WorkspaceSidebar() {
     canReadMembers,
     canReadRoles,
     canReadEvents,
+    canReadSponsors,
     canReadAuditLogs,
   } = useFestWorkspace();
 
@@ -462,6 +464,13 @@ export function WorkspaceSidebar() {
       href: `${baseHref}/tasks`,
       icon: CheckSquare,
     });
+    if (canReadSponsors) {
+      items.push({
+        label: "Sponsors",
+        href: `${baseHref}/sponsors`,
+        icon: Handshake,
+      });
+    }
     if (canReadAuditLogs) {
       items.push({
         label: "Audit Logs",
@@ -470,7 +479,7 @@ export function WorkspaceSidebar() {
       });
     }
     return items;
-  }, [baseHref, canReadEvents, canReadAuditLogs]);
+  }, [baseHref, canReadEvents, canReadSponsors, canReadAuditLogs]);
 
   const activeHref = useMemo(() => {
     const allItems = [

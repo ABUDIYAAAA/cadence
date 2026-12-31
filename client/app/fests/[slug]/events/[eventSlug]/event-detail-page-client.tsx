@@ -5,8 +5,10 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   ArrowLeft,
+  Check,
   CheckSquare,
   Clock,
+  Handshake,
   ImagePlus,
   Settings,
   ShieldCheck,
@@ -24,6 +26,7 @@ import {
   useUpdateEvent,
   useUploadEventBanner,
 } from "@/hooks/events/use-events";
+import { useFestSponsors } from "@/hooks/fests/use-sponsors";
 import { resolveMediaUrl } from "@/lib/api-client";
 import { apiErrorMessage } from "@/lib/utils";
 import type {
@@ -142,6 +145,7 @@ interface EventFormState {
   secondPrize: string;
   thirdPrize: string;
   timelinePublic: boolean;
+  sponsorIds: string[];
 }
 
 function eventToForm(ev: EventResponse): EventFormState {
@@ -171,6 +175,7 @@ function eventToForm(ev: EventResponse): EventFormState {
     secondPrize: ev.second_prize ?? "",
     thirdPrize: ev.third_prize ?? "",
     timelinePublic: ev.timeline_public,
+    sponsorIds: (ev.sponsors ?? []).map((s) => s.id),
   };
 }
 
@@ -180,12 +185,14 @@ function EventDetailEditor({
   canEdit,
   canDelete,
   canReadMembers,
+  canReadSponsors,
 }: {
   festSlug: string;
   event: EventResponse;
   canEdit: boolean;
   canDelete: boolean;
   canReadMembers: boolean;
+  canReadSponsors: boolean;
 }) {
   const router = useRouter();
   const toast = useToast();
@@ -194,6 +201,9 @@ function EventDetailEditor({
   const updateEvent = useUpdateEvent(festSlug, event.slug);
   const deleteEvent = useDeleteEvent(festSlug);
   const uploadBanner = useUploadEventBanner(festSlug, event.slug);
+  const { data: festSponsors = [] } = useFestSponsors(festSlug, {
+    enabled: canReadSponsors,
+  });
 
   const initialForm = useMemo(() => eventToForm(event), [event]);
   const [activeTab, setActiveTab] = useState<EventTab>("details");
@@ -305,6 +315,7 @@ function EventDetailEditor({
         second_prize: form.secondPrize.trim() || null,
         third_prize: form.thirdPrize.trim() || null,
         timeline_public: form.timelinePublic,
+        sponsor_ids: form.sponsorIds,
         preferences: {
           waitlist_promotion_mode: form.waitlistMode,
           allow_reregister: form.allowReregister,
@@ -904,6 +915,89 @@ function EventDetailEditor({
         </div>
       </section>
 
+      {/* Sponsors */}
+      {canReadSponsors && (
+        <section className="rounded-[16px] border border-[var(--card-line)] bg-[var(--card-solid)] p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold text-[var(--ink-primary)] flex items-center gap-2">
+              <Handshake className="h-4 w-4 text-[var(--ink-secondary)]" />
+              <span>Sponsors</span>
+            </h2>
+            <Link
+              href={`/fests/${encodeURIComponent(festSlug)}/sponsors`}
+              className="text-xs font-medium text-[var(--color-blue)] hover:underline"
+            >
+              Manage sponsors
+            </Link>
+          </div>
+
+          {festSponsors.length === 0 ? (
+            <p className="text-xs text-[var(--ink-tertiary)]">
+              No sponsors added to this fest yet. Add them on the Sponsors page
+              to link them here.
+            </p>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              {festSponsors.map((sp) => {
+                const selected = form.sponsorIds.includes(sp.id);
+                const logoSrc = resolveMediaUrl(sp.logo_url);
+                return (
+                  <button
+                    key={sp.id}
+                    type="button"
+                    disabled={disabled}
+                    onClick={() => {
+                      setForm((prev) => ({
+                        ...prev,
+                        sponsorIds: prev.sponsorIds.includes(sp.id)
+                          ? prev.sponsorIds.filter((id) => id !== sp.id)
+                          : [...prev.sponsorIds, sp.id],
+                      }));
+                      if (saveError) setSaveError(null);
+                    }}
+                    className={`flex items-center gap-3 rounded-[10px] border p-3 text-left transition-colors cursor-pointer disabled:opacity-70 ${
+                      selected
+                        ? "border-[var(--color-blue)] bg-[var(--color-blue)]/[0.06]"
+                        : "border-[var(--card-line)] bg-[var(--card-solid-subtle)]/40 hover:border-[var(--ink-tertiary)]/50"
+                    }`}
+                  >
+                    <div className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-[8px] border border-[var(--card-line)] bg-[var(--card-solid)] text-[10px] font-bold text-[var(--ink-primary)]">
+                      {logoSrc ? (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img
+                          src={logoSrc}
+                          alt={`${sp.name} logo`}
+                          className="h-full w-full object-contain p-0.5"
+                        />
+                      ) : (
+                        <span>{sp.name.slice(0, 2).toUpperCase()}</span>
+                      )}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-semibold text-[var(--ink-primary)] truncate">
+                        {sp.name}
+                      </p>
+                      <p className="text-[11px] text-[var(--ink-secondary)] truncate">
+                        {sp.title}
+                      </p>
+                    </div>
+                    <span
+                      className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-[4px] border ${
+                        selected
+                          ? "border-[var(--color-blue)] bg-[var(--color-blue)] text-white"
+                          : "border-[var(--card-line)] bg-[var(--card-solid)]"
+                      }`}
+                    >
+                      {selected && <Check className="h-3 w-3" />}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
       {/* Danger Zone */}
       {canDelete && (
         <section className="rounded-[16px] border border-[var(--color-coral-border)] bg-[var(--card-solid)] p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -1033,6 +1127,7 @@ export default function EventDetailPageClient({
     canUpdateEvents,
     canDeleteEvents,
     canReadMembers,
+    canReadSponsors,
   } = useFestWorkspace();
 
   useEffect(() => {
@@ -1092,6 +1187,7 @@ export default function EventDetailPageClient({
       canEdit={canUpdateEvents}
       canDelete={canDeleteEvents}
       canReadMembers={canReadMembers}
+      canReadSponsors={canReadSponsors}
     />
   );
 }

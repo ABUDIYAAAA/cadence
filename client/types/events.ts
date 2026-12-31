@@ -141,6 +141,7 @@ export interface UpdateEventRequest {
   teams_require_approval?: boolean;
   allow_multiple_teams?: boolean;
   preferences?: EventPreferencesRequest;
+  sponsor_ids?: string[];
 }
 
 export interface BannerUploadResponse {

@@ -19,6 +19,10 @@ export type FestPermission =
   | "fest.events.create"
   | "fest.events.update"
   | "fest.events.delete"
+  | "fest.sponsors.read"
+  | "fest.sponsors.create"
+  | "fest.sponsors.update"
+  | "fest.sponsors.delete"
   | "fest.audit.read"
   | (string & {});
 

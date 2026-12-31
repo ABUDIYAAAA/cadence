@@ -53,6 +53,8 @@ const (
 	PermFestChatManage          = "fest.chat.manage"
 	PermFestFormsRead           = "fest.forms.read"
 	PermFestFormsManage         = "fest.forms.manage"
+	PermFestDepartmentsRead     = "fest.departments.read"
+	PermFestDepartmentsManage   = "fest.departments.manage"
 )
 
 // FestPreferences holds per-fest visibility and behavior settings.

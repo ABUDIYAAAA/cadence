@@ -24,6 +24,7 @@ import (
 	"devclubxnst.com/cadence/internal/modules/auth"
 	"devclubxnst.com/cadence/internal/modules/canvasflow"
 	"devclubxnst.com/cadence/internal/modules/chat"
+	"devclubxnst.com/cadence/internal/modules/departments"
 	"devclubxnst.com/cadence/internal/modules/events"
 	"devclubxnst.com/cadence/internal/modules/fests"
 	"devclubxnst.com/cadence/internal/modules/notifications"
@@ -511,6 +512,11 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	})
 	cfHandler := canvasflow.NewHandler(cfService, cfg.FrontendURL)
 
+	// Fest departments, department heads & task/member analytics
+	deptRepo := departments.NewRepository(dbPool)
+	deptService := departments.NewService(deptRepo, festsService)
+	deptHandler := departments.NewHandler(deptService)
+
 	router.Route("/api/v3", func(r chi.Router) {
 		r.Get("/health", healthHandlerWithState(cfg, dbPool, redisClient, mailQueue, dbState, appLogger))
 		r.Group(func(r chi.Router) {
@@ -526,6 +532,7 @@ func NewApplication(ctx context.Context) (*Application, error) {
 			pnl.RegisterRoutes(r, pnlHandler, authMiddleware)
 			chat.RegisterRoutes(r, chatHandler, authMiddleware)
 			canvasflow.RegisterRoutes(r, cfHandler, authMiddleware, optionalAuthMiddleware)
+			departments.RegisterRoutes(r, deptHandler, authMiddleware)
 		})
 	})
 

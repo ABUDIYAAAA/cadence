@@ -40,3 +40,35 @@ func TestIsAllowedWhenArchived(t *testing.T) {
 		}
 	}
 }
+
+func TestCanViewFest_VisibilityByStatus(t *testing.T) {
+	owner := &MemberAccess{IsOwner: true}
+	festOrg := &MemberAccess{IsOrganiser: true, Permissions: map[string]bool{PermFestEventsUpdate: true}}
+	volunteer := &MemberAccess{IsOrganiser: true, Permissions: map[string]bool{PermFestRead: true}}
+	participant := &MemberAccess{IsOrganiser: false}
+
+	draft := &Fest{Status: StatusDraft}
+	active := &Fest{Status: StatusActive}
+	archived := &Fest{Status: StatusArchived}
+
+	// Draft: volunteers and up can view; participants cannot.
+	if !CanViewFest(draft, owner) || !CanViewFest(draft, festOrg) || !CanViewFest(draft, volunteer) {
+		t.Fatal("expected owner, fest organiser, and volunteer to view draft fest")
+	}
+	if CanViewFest(draft, participant) {
+		t.Fatal("expected participant NOT to view draft fest")
+	}
+
+	// Active/published: everyone added to the fest can view.
+	if !CanViewFest(active, owner) || !CanViewFest(active, festOrg) || !CanViewFest(active, volunteer) || !CanViewFest(active, participant) {
+		t.Fatal("expected all fest members to view active fest")
+	}
+
+	// Archived: strictly fest-level organisers and up.
+	if !CanViewFest(archived, owner) || !CanViewFest(archived, festOrg) {
+		t.Fatal("expected owner and fest organiser to view archived fest")
+	}
+	if CanViewFest(archived, volunteer) || CanViewFest(archived, participant) {
+		t.Fatal("expected volunteer and participant NOT to view archived fest")
+	}
+}

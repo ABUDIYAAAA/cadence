@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS task_budget_items (
     created_by     UUID REFERENCES users(id) ON DELETE SET NULL,
     reviewed_by    UUID REFERENCES users(id) ON DELETE SET NULL,
     reviewed_at    TIMESTAMPTZ,
-    pnl_entry_id   UUID REFERENCES pnl_entries(id) ON DELETE SET NULL,
+    pnl_entry_id   UUID REFERENCES fest_pnl_entries(id) ON DELETE SET NULL,
     created_at     TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at     TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );

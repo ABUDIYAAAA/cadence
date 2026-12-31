@@ -383,7 +383,7 @@ func (s *Service) decorateForm(festSlug string, f *Form) {
 
 // GetPublicForm returns safe metadata for a shareable Cadence form URL (no auth required for public forms).
 func (s *Service) GetPublicForm(ctx context.Context, festSlug, formID, userID string) (*PublicFormResponse, error) {
-	fest, err := s.festsSvc.GetFest(ctx, festSlug, userID)
+	fest, err := s.festsSvc.GetFestPublicBySlug(ctx, festSlug)
 	if err != nil {
 		return nil, err
 	}
@@ -636,7 +636,7 @@ func (s *Service) CreateFillLink(ctx context.Context, festSlug, formID, userID, 
 	if !s.IsConfigured() {
 		return nil, ErrNotConfigured
 	}
-	fest, err := s.festsSvc.GetFest(ctx, festSlug, userID)
+	fest, err := s.festsSvc.GetFestPublicBySlug(ctx, festSlug)
 	if err != nil {
 		return nil, err
 	}
@@ -1014,7 +1014,7 @@ func (s *Service) ConfirmSubmission(ctx context.Context, festSlug, formID, userI
 	if remoteResponseID == "" {
 		return nil, ErrResponseNotFound
 	}
-	fest, err := s.festsSvc.GetFest(ctx, festSlug, userID)
+	fest, err := s.festsSvc.GetFestPublicBySlug(ctx, festSlug)
 	if err != nil {
 		return nil, err
 	}

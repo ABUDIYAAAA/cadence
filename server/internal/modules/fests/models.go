@@ -140,16 +140,20 @@ func CanViewFest(fest *Fest, access *MemberAccess) bool {
 	if fest == nil || access == nil {
 		return false
 	}
-	if access.IsOwner || access.IsOrganiser {
+	if access.IsOwner {
 		return true
 	}
-	if fest.Status == StatusDraft && !fest.Preferences.ShowInDraftToNonOrganisers {
-		return false
+	switch fest.Status {
+	case StatusDraft:
+		// Draft fests are visible to all organising-flag users (volunteers and up).
+		return access.IsOrganiser || fest.Preferences.ShowInDraftToNonOrganisers
+	case StatusArchived:
+		// Archived fests are visible only to fest-level organisers and up (not volunteers/participants).
+		return access.HasPermission(PermFestUpdate) || access.HasPermission(PermFestEventsUpdate)
+	default:
+		// Published/active fests are visible to all added fest members.
+		return true
 	}
-	if fest.Status == StatusArchived && !fest.Preferences.ShowInArchivedToNonOrganisers {
-		return false
-	}
-	return true
 }
 
 // MyFestItem pairs a fest with the caller's effective role and permissions.

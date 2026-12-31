@@ -152,6 +152,12 @@ func (s *Service) ListMyFests(ctx context.Context, userID string) ([]MyFestItem,
 	return s.repo.ListMyFests(ctx, userID)
 }
 
+// GetFestPublicBySlug loads minimal fest identity without membership/status visibility gating.
+// Used strictly by publicly shareable CanvasFlow form links (including post-event feedback on archived fests).
+func (s *Service) GetFestPublicBySlug(ctx context.Context, slug string) (*Fest, error) {
+	return s.repo.GetFestBySlug(ctx, NormalizeSlug(slug))
+}
+
 // GetFest returns fest details if the caller has fest.read (or is owner).
 func (s *Service) GetFest(ctx context.Context, slug, userID string) (*Fest, error) {
 	fest, _, err := s.authorize(ctx, slug, userID, PermFestRead)

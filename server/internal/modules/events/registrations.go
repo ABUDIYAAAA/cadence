@@ -781,6 +781,13 @@ func (r *Repository) ReviewRegistration(
 		if err != nil {
 			return nil, err
 		}
+	} else if decision == "waitlisted" {
+		newStatus = RegStatusWaitlisted
+		if rejectionReason != nil {
+			if trimmed := strings.TrimSpace(*rejectionReason); trimmed != "" {
+				rej = &trimmed
+			}
+		}
 	} else {
 		newStatus = RegStatusRejected
 		if rejectionReason != nil {
@@ -985,7 +992,7 @@ func (s *Service) ReviewRegistration(ctx context.Context, festSlug, eventSlug, r
 		return nil, err
 	}
 	decision := strings.ToLower(strings.TrimSpace(req.Status))
-	if decision != "approved" && decision != "rejected" {
+	if decision != "approved" && decision != "rejected" && decision != "waitlisted" {
 		return nil, ErrInvalidReviewStatus
 	}
 	return s.repo.ReviewRegistration(ctx, fest, ev, regID, reviewerID, decision, req.RejectionReason)

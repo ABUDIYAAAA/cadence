@@ -31,7 +31,7 @@ var (
 	ErrInvalidTeamName        = errors.New("team name must be between 2 and 120 characters")
 	ErrTeamsDisabled          = errors.New("team formation is not enabled for this event")
 	ErrEventNotPublished      = errors.New("teams can only be created or joined for published events")
-	ErrInvalidReviewStatus    = errors.New("review status must be approved, rejected, or pending")
+	ErrInvalidReviewStatus    = errors.New("review status must be approved, rejected, or waitlisted")
 	ErrInvalidRegWindow       = errors.New("reg_end must be on or after reg_start and on or before event end_time")
 	ErrInvalidMaxCapacity     = errors.New("max_capacity must be >= 1")
 	ErrInvalidWaitlistMode    = errors.New("waitlist_promotion_mode must be manual or auto_fifo")

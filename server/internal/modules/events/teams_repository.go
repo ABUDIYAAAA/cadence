@@ -109,19 +109,31 @@ func (r *Repository) JoinTeamByCode(ctx context.Context, fest *fests.Fest, ev *E
 	}
 
 	var t Team
+	var isLocked bool
 	err = tx.QueryRow(ctx, `
-		SELECT id, event_id, name, join_code, COALESCE(leader_id::text, ''), leader_email, created_at, updated_at
+		SELECT id, event_id, name, join_code, COALESCE(leader_id::text, ''), leader_email, is_locked, created_at, updated_at
 		FROM event_teams
 		WHERE event_id = $1 AND UPPER(join_code) = UPPER($2)
 		FOR UPDATE
 	`, ev.ID, strings.TrimSpace(joinCode)).Scan(
-		&t.ID, &t.EventID, &t.Name, &t.JoinCode, &t.LeaderID, &t.LeaderEmail, &t.CreatedAt, &t.UpdatedAt,
+		&t.ID, &t.EventID, &t.Name, &t.JoinCode, &t.LeaderID, &t.LeaderEmail, &isLocked, &t.CreatedAt, &t.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrInvalidJoinCode
 		}
 		return nil, fmt.Errorf("lock team by join code: %w", err)
+	}
+
+	if isLocked {
+		return nil, ErrTeamLocked
+	}
+	var isBanned bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM event_team_bans WHERE team_id = $1 AND user_id = $2::uuid)`, t.ID, userID).Scan(&isBanned); err != nil {
+		return nil, fmt.Errorf("check team ban: %w", err)
+	}
+	if isBanned {
+		return nil, ErrBannedFromTeam
 	}
 
 	if activeRegID, _, err := findActiveTeamRegistrationTx(ctx, tx, t.ID); err != nil {

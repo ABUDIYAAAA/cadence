@@ -30,10 +30,14 @@ var (
 	ErrInvalidSponsorTitle = errors.New("sponsor title must be between 2 and 120 characters")
 )
 
+// ApprovalNotifier is invoked when an item (such as a fest announcement) enters pending_approval.
+type ApprovalNotifier func(ctx context.Context, fest *Fest, kind, entityID, title, requestedBy string)
+
 type Service struct {
 	repo                 *Repository
 	store                storage.ObjectStore
 	announcementNotifier AnnouncementNotifier
+	approvalNotifier     ApprovalNotifier
 }
 
 func NewService(repo *Repository, store storage.ObjectStore) *Service {
@@ -48,6 +52,17 @@ func NewService(repo *Repository, store storage.ObjectStore) *Service {
 func (s *Service) WithAnnouncementNotifier(fn AnnouncementNotifier) *Service {
 	s.announcementNotifier = fn
 	return s
+}
+
+// WithApprovalNotifier wires a callback invoked when a fest item enters the approval queue.
+func (s *Service) WithApprovalNotifier(fn ApprovalNotifier) *Service {
+	s.approvalNotifier = fn
+	return s
+}
+
+// ListOwnerAndOrganiserUserIDs returns the user IDs of the fest owner and all fest-level organisers.
+func (s *Service) ListOwnerAndOrganiserUserIDs(ctx context.Context, festID string) ([]string, error) {
+	return s.repo.ListOwnerAndOrganiserUserIDs(ctx, festID)
 }
 
 // CheckSlug validates format and checks availability, returning a UUID-chunked suggestion if taken.

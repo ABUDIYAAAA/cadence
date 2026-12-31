@@ -10,6 +10,36 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// ListOwnerAndOrganiserUserIDs returns distinct user IDs for the fest owner and all fest-level organisers.
+func (r *Repository) ListOwnerAndOrganiserUserIDs(ctx context.Context, festID string) ([]string, error) {
+	rows, err := r.db.Query(ctx, `
+		SELECT DISTINCT fm.user_id::text
+		FROM fest_members fm
+		JOIN fest_member_groups mg ON mg.member_id = fm.id
+		JOIN fest_permission_groups g ON g.id = mg.group_id
+		WHERE fm.fest_id = $1::uuid
+		  AND fm.user_id IS NOT NULL
+		  AND g.is_system = TRUE
+		  AND g.name IN ($2, $3)
+	`, festID, SystemGroupOwner, SystemGroupOrganiser)
+	if err != nil {
+		return nil, fmt.Errorf("list owner and organiser user ids: %w", err)
+	}
+	defer rows.Close()
+
+	var out []string
+	for rows.Next() {
+		var uid string
+		if err := rows.Scan(&uid); err != nil {
+			return nil, err
+		}
+		if uid != "" {
+			out = append(out, uid)
+		}
+	}
+	return out, rows.Err()
+}
+
 func (r *Repository) ListMembers(ctx context.Context, festID string, limit, offset int) ([]Member, error) {
 	limit, offset = clampPage(limit, offset)
 	const q = `

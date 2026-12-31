@@ -313,6 +313,41 @@ func (s *Service) SendEventAccessGranted(
 	return s.Send(ctx, userID, fID, TypeEventAccessGranted, title, body, meta)
 }
 
+// SendApprovalRequested notifies the fest owner and fest organisers when an item enters an approval queue.
+func (s *Service) SendApprovalRequested(
+	ctx context.Context,
+	userID, festID string,
+	meta ApprovalRequestedMetadata,
+) (*Notification, error) {
+	if userID == "" {
+		return nil, nil
+	}
+	var fID *string
+	if festID != "" {
+		fID = &festID
+	}
+
+	var title, body string
+	switch meta.Kind {
+	case "event_publish":
+		title = "Event publish approval needed"
+		body = fmt.Sprintf("%q is waiting for approval to be published.", meta.Title)
+	case "event_announcement":
+		title = "Event announcement approval needed"
+		body = fmt.Sprintf("Announcement %q for %s is waiting for approval.", meta.Title, meta.EventName)
+	case "fest_announcement":
+		title = "Fest announcement approval needed"
+		body = fmt.Sprintf("Fest announcement %q is waiting for approval.", meta.Title)
+	case "budget_item":
+		title = "Budget item approval needed"
+		body = fmt.Sprintf("Budget item %q (%.2f) is waiting for approval.", meta.Title, meta.Amount)
+	default:
+		title = "Approval needed"
+		body = fmt.Sprintf("%q is waiting for approval.", meta.Title)
+	}
+	return s.Send(ctx, userID, fID, TypeApprovalRequested, title, body, meta)
+}
+
 // RunDeadlineRemindersOnce finds tasks due within 24h and sends idempotent reminders.
 func (s *Service) RunDeadlineRemindersOnce(ctx context.Context) error {
 	due, err := s.repo.ClaimDueTaskDeadlineReminders(ctx)

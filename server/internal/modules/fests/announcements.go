@@ -353,6 +353,8 @@ func (s *Service) CreateFestAnnouncement(ctx context.Context, festSlug, userID s
 	}
 	if created.Status == AnnouncementStatusPublished {
 		s.notifyFestAnnouncementPublished(ctx, fest, created)
+	} else if created.Status == AnnouncementStatusPendingApproval && s.approvalNotifier != nil {
+		s.approvalNotifier(ctx, fest, "fest_announcement", created.ID, created.Title, userID)
 	}
 	return created, nil
 }

@@ -230,7 +230,14 @@ func (s *Service) RequestPublish(ctx context.Context, festSlug, eventSlug, userI
 	// Check whether caller holds full fest-level publish/update permission.
 	_, _, festPermErr := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestEventsUpdate)
 	directPublish := festPermErr == nil
-	return s.repo.RequestEventPublish(ctx, fest.ID, ev.ID, userID, directPublish)
+	status, err := s.repo.RequestEventPublish(ctx, fest.ID, ev.ID, userID, directPublish)
+	if err != nil {
+		return "", err
+	}
+	if status == StatusPendingApproval && s.approvalNotifier != nil {
+		s.approvalNotifier(ctx, fest, ev, "event_publish", ev.ID, ev.Name, userID)
+	}
+	return status, nil
 }
 
 func (s *Service) ApprovePublish(ctx context.Context, festSlug, eventSlug, userID string) error {

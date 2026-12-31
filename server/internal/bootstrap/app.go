@@ -495,6 +495,68 @@ func NewApplication(ctx context.Context) (*Application, error) {
 		}
 	})
 
+	notifyApprovers := func(notifyCtx context.Context, fest *fests.Fest, meta notifications.ApprovalRequestedMetadata) {
+		userIDs, err := festsService.ListOwnerAndOrganiserUserIDs(notifyCtx, fest.ID)
+		if err != nil {
+			appLogger.Warn("failed to resolve fest approvers for notification",
+				slog.String("fest_id", fest.ID),
+				slog.String("kind", meta.Kind),
+				slog.Any("error", err),
+			)
+			return
+		}
+		for _, targetUserID := range userIDs {
+			if targetUserID == meta.RequestedBy {
+				continue
+			}
+			if _, err := notifService.SendApprovalRequested(notifyCtx, targetUserID, fest.ID, meta); err != nil {
+				appLogger.Warn("failed to send approval requested notification",
+					slog.String("user_id", targetUserID),
+					slog.String("kind", meta.Kind),
+					slog.String("entity_id", meta.EntityID),
+					slog.Any("error", err),
+				)
+			}
+		}
+	}
+
+	festsService.WithApprovalNotifier(func(notifyCtx context.Context, fest *fests.Fest, kind, entityID, title, requestedBy string) {
+		notifyApprovers(notifyCtx, fest, notifications.ApprovalRequestedMetadata{
+			Kind:        kind,
+			EntityID:    entityID,
+			Title:       title,
+			FestSlug:    fest.Slug,
+			FestName:    fest.Name,
+			RequestedBy: requestedBy,
+		})
+	})
+
+	eventsService.WithApprovalNotifier(func(notifyCtx context.Context, fest *fests.Fest, ev *events.Event, kind, entityID, title, requestedBy string) {
+		notifyApprovers(notifyCtx, fest, notifications.ApprovalRequestedMetadata{
+			Kind:        kind,
+			EntityID:    entityID,
+			Title:       title,
+			FestSlug:    fest.Slug,
+			FestName:    fest.Name,
+			EventSlug:   ev.Slug,
+			EventName:   ev.Name,
+			RequestedBy: requestedBy,
+		})
+	})
+
+	tasksService.WithApprovalNotifier(func(notifyCtx context.Context, fest *fests.Fest, taskID, itemID, title string, amount float64, requestedBy string) {
+		notifyApprovers(notifyCtx, fest, notifications.ApprovalRequestedMetadata{
+			Kind:        "budget_item",
+			EntityID:    itemID,
+			Title:       title,
+			FestSlug:    fest.Slug,
+			FestName:    fest.Name,
+			TaskID:      taskID,
+			Amount:      amount,
+			RequestedBy: requestedBy,
+		})
+	})
+
 	eventsService.WithEventAccessNotifier(func(
 		notifyCtx context.Context,
 		fest *fests.Fest,

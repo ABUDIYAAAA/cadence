@@ -35,6 +35,9 @@ type TaskFinanceSyncFunc func(ctx context.Context, fest *fests.Fest, task *Task,
 // BudgetPnLMergerFunc merges an approved task budget item into the central P&L sheet and returns the created pnl_entry_id.
 type BudgetPnLMergerFunc func(ctx context.Context, festID, taskID, entryType, title string, amount float64, reason string, proofURL *string, actorID string) (string, error)
 
+// ApprovalNotifier is invoked when a task budget item enters pending_approval.
+type ApprovalNotifier func(ctx context.Context, fest *fests.Fest, taskID, itemID, title string, amount float64, requestedBy string)
+
 type Service struct {
 	repo                   *Repository
 	festsSvc               *fests.Service
@@ -43,6 +46,7 @@ type Service struct {
 	commentMentionNotifier CommentMentionNotifier
 	taskFinanceSync        TaskFinanceSyncFunc
 	budgetPnLMerger        BudgetPnLMergerFunc
+	approvalNotifier       ApprovalNotifier
 }
 
 func NewService(repo *Repository, festsSvc *fests.Service) *Service {
@@ -56,6 +60,12 @@ func NewService(repo *Repository, festsSvc *fests.Service) *Service {
 // to tasks linked to their event or any of its timeline items without fest-wide task perms.
 func (s *Service) WithEventOrganiserChecker(fn EventOrganiserChecker) *Service {
 	s.eventOrganiserChecker = fn
+	return s
+}
+
+// WithApprovalNotifier wires a callback invoked when a task budget item enters the approval queue.
+func (s *Service) WithApprovalNotifier(fn ApprovalNotifier) *Service {
+	s.approvalNotifier = fn
 	return s
 }
 

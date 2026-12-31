@@ -347,6 +347,8 @@ func (s *Service) CreateAnnouncement(ctx context.Context, festSlug, eventSlug, u
 	}
 	if created.Status == AnnouncementStatusPublished {
 		s.notifyAnnouncementPublished(ctx, fest, ev, created)
+	} else if created.Status == AnnouncementStatusPendingApproval && s.approvalNotifier != nil {
+		s.approvalNotifier(ctx, fest, ev, "event_announcement", created.ID, created.Title, userID)
 	}
 	return created, nil
 }
@@ -412,6 +414,8 @@ func (s *Service) UpdateAnnouncement(ctx context.Context, festSlug, eventSlug, a
 	}
 	if !wasPublished && updated.Status == AnnouncementStatusPublished {
 		s.notifyAnnouncementPublished(ctx, fest, ev, updated)
+	} else if updated.Status == AnnouncementStatusPendingApproval && s.approvalNotifier != nil {
+		s.approvalNotifier(ctx, fest, ev, "event_announcement", updated.ID, updated.Title, userID)
 	}
 	return updated, nil
 }

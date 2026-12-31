@@ -285,7 +285,14 @@ func (s *Service) CreateBudgetItem(ctx context.Context, festSlug, taskID, userID
 			b.PnLEntryID = &pnlID
 		}
 	}
-	return s.repo.CreateBudgetItem(ctx, b)
+	created, err := s.repo.CreateBudgetItem(ctx, b)
+	if err != nil {
+		return nil, err
+	}
+	if created.Status == BudgetStatusPendingApproval && s.approvalNotifier != nil {
+		s.approvalNotifier(ctx, fest, taskID, created.ID, created.Title, created.Amount, userID)
+	}
+	return created, nil
 }
 
 func (s *Service) UpdateBudgetItem(ctx context.Context, festSlug, taskID, itemID, userID string, req UpdateBudgetItemRequest) (*BudgetItem, error) {
@@ -336,7 +343,14 @@ func (s *Service) UpdateBudgetItem(ctx context.Context, festSlug, taskID, itemID
 
 	// Editing a needs_revision/rejected item automatically resubmits it for approval.
 	existing.Status = BudgetStatusPendingApproval
-	return s.repo.UpdateBudgetItem(ctx, *existing)
+	updated, err := s.repo.UpdateBudgetItem(ctx, *existing)
+	if err != nil {
+		return nil, err
+	}
+	if s.approvalNotifier != nil {
+		s.approvalNotifier(ctx, fest, taskID, updated.ID, updated.Title, updated.Amount, userID)
+	}
+	return updated, nil
 }
 
 func (s *Service) DeleteBudgetItem(ctx context.Context, festSlug, taskID, itemID, userID string) error {

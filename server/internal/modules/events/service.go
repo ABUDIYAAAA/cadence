@@ -45,6 +45,10 @@ type RegistrationStatusNotifier func(ctx context.Context, fest *fests.Fest, ev *
 // (including hidden/restricted events).
 type EventAccessNotifier func(ctx context.Context, fest *fests.Fest, ev *Event, addedUserIDs []string)
 
+// ApprovalNotifier is wired in bootstrap to notify the fest owner and organisers when an
+// event publish request or event announcement enters pending_approval.
+type ApprovalNotifier func(ctx context.Context, fest *fests.Fest, ev *Event, kind, entityID, title, requestedBy string)
+
 type Service struct {
 	repo                 *Repository
 	festsSvc             *fests.Service
@@ -53,6 +57,7 @@ type Service struct {
 	announcementNotifier AnnouncementNotifier
 	regStatusNotifier    RegistrationStatusNotifier
 	eventAccessNotifier  EventAccessNotifier
+	approvalNotifier     ApprovalNotifier
 }
 
 func NewService(repo *Repository, festsSvc *fests.Service, store storage.ObjectStore) *Service {
@@ -87,6 +92,12 @@ func (s *Service) WithRegistrationStatusNotifier(fn RegistrationStatusNotifier) 
 // WithEventAccessNotifier wires a callback invoked when users are added to an event's allowlist.
 func (s *Service) WithEventAccessNotifier(fn EventAccessNotifier) *Service {
 	s.eventAccessNotifier = fn
+	return s
+}
+
+// WithApprovalNotifier wires a callback invoked when an event item enters the approval queue.
+func (s *Service) WithApprovalNotifier(fn ApprovalNotifier) *Service {
+	s.approvalNotifier = fn
 	return s
 }
 

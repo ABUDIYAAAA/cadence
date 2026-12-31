@@ -18,6 +18,7 @@ const (
 	TypeEventRegistrationStatus NotificationType = "event.registration_status"
 	TypeEventAccessGranted      NotificationType = "event.access_granted"
 	TypeFestAnnouncement        NotificationType = "fest.announcement"
+	TypeApprovalRequested       NotificationType = "approval.requested"
 )
 
 var (
@@ -112,6 +113,20 @@ type FestAnnouncementMetadata struct {
 	FestName       string `json:"fest_name,omitempty"`
 	Category       string `json:"category"`
 	Title          string `json:"title"`
+}
+
+// ApprovalRequestedMetadata is the strongly-typed payload for TypeApprovalRequested.
+type ApprovalRequestedMetadata struct {
+	Kind        string  `json:"kind"` // "event_publish" | "event_announcement" | "fest_announcement" | "budget_item"
+	EntityID    string  `json:"entity_id"`
+	Title       string  `json:"title"`
+	FestSlug    string  `json:"fest_slug"`
+	FestName    string  `json:"fest_name,omitempty"`
+	EventSlug   string  `json:"event_slug,omitempty"`
+	EventName   string  `json:"event_name,omitempty"`
+	TaskID      string  `json:"task_id,omitempty"`
+	Amount      float64 `json:"amount,omitempty"`
+	RequestedBy string  `json:"requested_by,omitempty"`
 }
 
 type Notification struct {

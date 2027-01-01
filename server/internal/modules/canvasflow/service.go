@@ -366,6 +366,13 @@ func (s *Service) authorizeEventFormAccess(ctx context.Context, festSlug, formID
 			return fest, form, nil
 		}
 	}
+	// Explicitly added viewers get full read access to this form and all of its response data.
+	if festPerm == fests.PermFestFormsRead {
+		if ok, vErr := s.repo.IsFormViewer(ctx, form.ID, userID); vErr == nil && ok {
+			form.ShareURL = s.shareURLFor(fest.Slug, form.ID)
+			return fest, form, nil
+		}
+	}
 	return nil, nil, ErrForbidden
 }
 
@@ -416,13 +423,27 @@ func (s *Service) ListForms(ctx context.Context, festSlug, userID string, eventI
 	}
 	if !access.HasPermission(fests.PermFestFormsRead) {
 		// Allow event organisers to list forms attached to their own event.
-		if eventID == nil || *eventID == "" || s.hooks.IsEventOrganiser == nil {
-			return nil, ErrForbidden
+		if eventID != nil && *eventID != "" && s.hooks.IsEventOrganiser != nil {
+			if isOrg, oErr := s.hooks.IsEventOrganiser(ctx, fest.ID, *eventID, userID); oErr == nil && isOrg {
+				forms, err := s.repo.ListFormsByFest(ctx, fest.ID, eventID)
+				if err != nil {
+					return nil, err
+				}
+				for i := range forms {
+					s.decorateForm(fest.Slug, &forms[i])
+				}
+				return forms, nil
+			}
 		}
-		isOrg, oErr := s.hooks.IsEventOrganiser(ctx, fest.ID, *eventID, userID)
-		if oErr != nil || !isOrg {
-			return nil, ErrForbidden
+		// Otherwise return only forms explicitly shared with this viewer.
+		forms, err := s.repo.ListFormsByViewer(ctx, fest.ID, userID, eventID)
+		if err != nil {
+			return nil, err
 		}
+		for i := range forms {
+			s.decorateForm(fest.Slug, &forms[i])
+		}
+		return forms, nil
 	}
 	forms, err := s.repo.ListFormsByFest(ctx, fest.ID, eventID)
 	if err != nil {
@@ -672,6 +693,18 @@ func (s *Service) CreateFillLink(ctx context.Context, festSlug, formID, userID, 
 			return nil, ErrTeamRequired
 		}
 		externalID = "t:" + teamID
+	case AccessModeOrganisers:
+		if userID == "" {
+			return nil, ErrSignInRequired
+		}
+		_, access, aErr := s.festsSvc.GetFestWithAccess(ctx, festSlug, userID)
+		if aErr != nil {
+			return nil, aErr
+		}
+		if access == nil || !access.IsOrganiser {
+			return nil, ErrForbidden
+		}
+		externalID = "u:" + userID
 	default:
 		return nil, ErrInvalidAccessMode
 	}
@@ -1028,8 +1061,17 @@ func (s *Service) ConfirmSubmission(ctx context.Context, festSlug, formID, userI
 	if form.Deadline != nil && time.Now().UTC().After(*form.Deadline) {
 		return nil, ErrFormClosed
 	}
-	if (form.AccessMode == AccessModeSignedIn || form.AccessMode == AccessModeTeam) && userID == "" {
+	if (form.AccessMode == AccessModeSignedIn || form.AccessMode == AccessModeTeam || form.AccessMode == AccessModeOrganisers) && userID == "" {
 		return nil, ErrSignInRequired
+	}
+	if form.AccessMode == AccessModeOrganisers {
+		_, access, aErr := s.festsSvc.GetFestWithAccess(ctx, festSlug, userID)
+		if aErr != nil {
+			return nil, aErr
+		}
+		if access == nil || !access.IsOrganiser {
+			return nil, ErrForbidden
+		}
 	}
 
 	var remote *RemoteResponse
@@ -1341,7 +1383,7 @@ func validateFormConfig(purpose, accessMode, autoSync string) error {
 	}
 	if m := strings.ToLower(strings.TrimSpace(accessMode)); m != "" {
 		switch m {
-		case AccessModePublic, AccessModeSignedIn, AccessModeTeam:
+		case AccessModePublic, AccessModeSignedIn, AccessModeTeam, AccessModeOrganisers:
 		default:
 			return ErrInvalidAccessMode
 		}

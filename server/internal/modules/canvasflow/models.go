@@ -21,9 +21,10 @@ const (
 	PurposeFeedback        = "feedback"
 	PurposeCustom          = "custom"
 
-	AccessModePublic   = "public"
-	AccessModeSignedIn = "signed_in"
-	AccessModeTeam     = "team"
+	AccessModePublic     = "public"
+	AccessModeSignedIn   = "signed_in"
+	AccessModeTeam       = "team"
+	AccessModeOrganisers = "organisers"
 
 	AutoSyncNone          = "none"
 	AutoSyncAddFestMember = "add_fest_member"
@@ -53,7 +54,7 @@ var (
 	ErrForbidden          = errors.New("insufficient permissions for canvasflow operation")
 	ErrInvalidScope       = errors.New("scope must be fest or user")
 	ErrInvalidPurpose     = errors.New("invalid form purpose")
-	ErrInvalidAccessMode  = errors.New("access_mode must be public, signed_in, or team")
+	ErrInvalidAccessMode  = errors.New("access_mode must be public, signed_in, team, or organisers")
 	ErrInvalidAutoSync    = errors.New("auto_sync_action must be none, add_fest_member, add_event_user, or register_event")
 	ErrInvalidShortlist   = errors.New("shortlist_status must be pending, shortlisted, waitlisted, or rejected")
 	ErrInvalidOAuthState  = errors.New("invalid or expired canvasflow oauth state")

@@ -41,6 +41,9 @@ func RegisterRoutes(
 			r.Patch("/{formId}", h.HandleUpdateForm)
 			r.Post("/{formId}/sync-schema", h.HandleSyncFormSchema)
 			r.Post("/{formId}/sync-responses", h.HandleSyncFormResponses)
+			r.Get("/{formId}/viewers", h.HandleListFormViewers)
+			r.Post("/{formId}/viewers", h.HandleAddFormViewers)
+			r.Delete("/{formId}/viewers/{userId}", h.HandleRemoveFormViewer)
 
 			r.Get("/{formId}/responses", h.HandleListResponses)
 			r.Post("/{formId}/responses/import-members", h.HandleImportResponsesAsMembers)

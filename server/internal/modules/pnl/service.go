@@ -264,29 +264,17 @@ func (s *Service) CreateFromBudgetItem(
 	proofURL *string,
 	actorID string,
 ) (string, error) {
-	amt := amount
-	var createdBy *string
-	if actorID != "" {
-		createdBy = &actorID
-	}
-	entry, err := s.repo.Create(ctx, Entry{
-		FestID:              festID,
-		TaskID:              &taskID,
-		EntryType:           entryType,
-		Title:               title,
-		Category:            "task_budget",
-		Description:         strings.TrimSpace(reason),
-		BudgetAmount:        &amt,
-		ActualAmount:        amount,
-		ProofURL:            proofURL,
-		IncurredAt:          time.Now().UTC(),
-		ReimbursementStatus: ReimbursementNotApplicable,
-		CreatedBy:           createdBy,
+	return s.MergeBudgetSource(ctx, BudgetMergeRequest{
+		FestID:     festID,
+		SourceType: BudgetSourceTask,
+		SourceID:   taskID,
+		EntryType:  entryType,
+		Title:      title,
+		Amount:     amount,
+		Reason:     reason,
+		ProofURL:   proofURL,
+		ActorID:    actorID,
 	})
-	if err != nil {
-		return "", err
-	}
-	return entry.ID, nil
 }
 
 // CreateFromHospitalityBudget merges an approved hospitality guest budget item into the central P&L sheet.
@@ -298,26 +286,14 @@ func (s *Service) CreateFromHospitalityBudget(
 	proofURL *string,
 	actorID string,
 ) (string, error) {
-	amt := amount
-	var createdBy *string
-	if actorID != "" {
-		createdBy = &actorID
-	}
-	entry, err := s.repo.Create(ctx, Entry{
-		FestID:              festID,
-		EntryType:           entryType,
-		Title:               title,
-		Category:            "hospitality",
-		Description:         strings.TrimSpace(reason),
-		BudgetAmount:        &amt,
-		ActualAmount:        amount,
-		ProofURL:            proofURL,
-		IncurredAt:          time.Now().UTC(),
-		ReimbursementStatus: ReimbursementNotApplicable,
-		CreatedBy:           createdBy,
+	return s.MergeBudgetSource(ctx, BudgetMergeRequest{
+		FestID:     festID,
+		SourceType: BudgetSourceHospitality,
+		EntryType:  entryType,
+		Title:      title,
+		Amount:     amount,
+		Reason:     reason,
+		ProofURL:   proofURL,
+		ActorID:    actorID,
 	})
-	if err != nil {
-		return "", err
-	}
-	return entry.ID, nil
 }

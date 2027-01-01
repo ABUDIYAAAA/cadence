@@ -1,0 +1,133 @@
+package pnl
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"time"
+)
+
+const (
+	BudgetSourceTask        = "task"
+	BudgetSourceHospitality = "hospitality"
+
+	BudgetStatusPendingApproval = "pending_approval"
+	BudgetStatusNeedsRevision   = "needs_revision"
+	BudgetStatusApproved        = "approved"
+	BudgetStatusRejected        = "rejected"
+)
+
+var (
+	ErrBudgetAlreadyApproved = errors.New("approved budget items cannot be edited or deleted")
+	ErrBudgetNotReviewable   = errors.New("budget item is not awaiting approval or revision")
+)
+
+// BudgetMergeRequest is the single canonical input for merging any approved budget item
+// (from tasks, hospitality, or future modules) into fest_pnl_entries.
+type BudgetMergeRequest struct {
+	FestID     string
+	SourceType string // BudgetSourceTask | BudgetSourceHospitality
+	SourceID   string
+	EntryType  string
+	Title      string
+	Amount     float64
+	Reason     string
+	ProofURL   *string
+	ActorID    string
+}
+
+// ValidateBudgetItemInput validates title, entry_type (defaulting to expense), and amount.
+func ValidateBudgetItemInput(rawTitle, rawEntryType string, amount float64) (title, entryType string, err error) {
+	title = strings.TrimSpace(rawTitle)
+	if len(title) < 2 || len(title) > 200 {
+		return "", "", ErrInvalidTitle
+	}
+	entryType = strings.ToLower(strings.TrimSpace(rawEntryType))
+	if entryType == "" {
+		entryType = EntryTypeExpense
+	}
+	if !isValidEntryType(entryType) {
+		return "", "", ErrInvalidEntryType
+	}
+	if amount < 0 {
+		return "", "", ErrInvalidAmount
+	}
+	return title, entryType, nil
+}
+
+// ResolveInitialBudgetStatus implements the single source of truth for whether a newly created
+// budget item is auto-approved (caller holds fest.pnl.create) or queued as pending_approval.
+func ResolveInitialBudgetStatus(hasPnLCreate bool, actorID string, now time.Time) (status string, reviewedBy *string, reviewedAt *time.Time, shouldMerge bool) {
+	if hasPnLCreate {
+		a := actorID
+		t := now.UTC()
+		return BudgetStatusApproved, &a, &t, true
+	}
+	return BudgetStatusPendingApproval, nil, nil, false
+}
+
+// CanEditOrDeleteBudgetItem enforces that approved budget items are immutable.
+func CanEditOrDeleteBudgetItem(status string) error {
+	if status == BudgetStatusApproved {
+		return ErrBudgetAlreadyApproved
+	}
+	return nil
+}
+
+// TransitionBudgetReview validates and produces the next review state for a budget item.
+func TransitionBudgetReview(currentStatus, decision, comment, reviewerID string, now time.Time) (nextStatus string, revBy *string, revAt *time.Time, revComment *string, shouldMerge bool, err error) {
+	if currentStatus == BudgetStatusApproved {
+		return "", nil, nil, nil, false, ErrBudgetAlreadyApproved
+	}
+	if currentStatus != BudgetStatusPendingApproval && currentStatus != BudgetStatusNeedsRevision {
+		return "", nil, nil, nil, false, ErrBudgetNotReviewable
+	}
+	r := reviewerID
+	t := now.UTC()
+	var c *string
+	if trimmed := strings.TrimSpace(comment); trimmed != "" {
+		c = &trimmed
+	}
+	return decision, &r, &t, c, decision == BudgetStatusApproved, nil
+}
+
+// MergeBudgetSource creates the corresponding fest_pnl_entries record for any approved budget source.
+func (s *Service) MergeBudgetSource(ctx context.Context, req BudgetMergeRequest) (string, error) {
+	amt := req.Amount
+	var createdBy *string
+	if req.ActorID != "" {
+		a := req.ActorID
+		createdBy = &a
+	}
+	var taskID *string
+	category := "general"
+	switch req.SourceType {
+	case BudgetSourceTask:
+		category = "task_budget"
+		if req.SourceID != "" {
+			tid := req.SourceID
+			taskID = &tid
+		}
+	case BudgetSourceHospitality:
+		category = "hospitality"
+	}
+
+	entry, err := s.repo.Create(ctx, Entry{
+		FestID:              req.FestID,
+		TaskID:              taskID,
+		EntryType:           req.EntryType,
+		Title:               req.Title,
+		Category:            category,
+		Description:         strings.TrimSpace(req.Reason),
+		BudgetAmount:        &amt,
+		ActualAmount:        req.Amount,
+		ProofURL:            req.ProofURL,
+		IncurredAt:          time.Now().UTC(),
+		ReimbursementStatus: ReimbursementNotApplicable,
+		CreatedBy:           createdBy,
+	})
+	if err != nil {
+		return "", err
+	}
+	return entry.ID, nil
+}

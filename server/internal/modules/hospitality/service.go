@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"devclubxnst.com/cadence/internal/modules/fests"
+	"devclubxnst.com/cadence/internal/modules/pnl"
 	pkgAudit "devclubxnst.com/cadence/pkg/audit"
 )
 
@@ -489,45 +490,38 @@ func (s *Service) CreateBudgetItem(ctx context.Context, festSlug, guestID, userI
 	if err != nil {
 		return nil, err
 	}
-	title := strings.TrimSpace(req.Title)
-	if len(title) < 2 || len(title) > 200 {
-		return nil, ErrInvalidBudgetTitle
-	}
-	entryType := strings.ToLower(strings.TrimSpace(req.EntryType))
-	if entryType == "" {
-		entryType = BudgetTypeExpense
-	}
-	if entryType != BudgetTypeExpense && entryType != BudgetTypeIncome {
-		return nil, ErrInvalidBudgetEntryType
-	}
-	if req.Amount < 0 {
+	title, entryType, err := pnl.ValidateBudgetItemInput(req.Title, req.EntryType, req.Amount)
+	if err != nil {
+		if err == pnl.ErrInvalidTitle {
+			return nil, ErrInvalidBudgetTitle
+		}
+		if err == pnl.ErrInvalidEntryType {
+			return nil, ErrInvalidBudgetEntryType
+		}
 		return nil, ErrInvalidBudgetAmount
 	}
 
+	initStatus, revBy, revAt, shouldMerge := pnl.ResolveInitialBudgetStatus(access.HasPermission(fests.PermFestPnLCreate), userID, time.Now().UTC())
 	b := BudgetItem{
-		FestID:    fest.ID,
-		GuestID:   guest.ID,
-		Title:     title,
-		EntryType: entryType,
-		Amount:    req.Amount,
-		Reason:    strings.TrimSpace(req.Reason),
-		ProofURL:  req.ProofURL,
-		Status:    BudgetStatusPendingApproval,
-		CreatedBy: &userID,
+		FestID:     fest.ID,
+		GuestID:    guest.ID,
+		Title:      title,
+		EntryType:  entryType,
+		Amount:     req.Amount,
+		Reason:     strings.TrimSpace(req.Reason),
+		ProofURL:   req.ProofURL,
+		Status:     initStatus,
+		CreatedBy:  &userID,
+		ReviewedBy: revBy,
+		ReviewedAt: revAt,
 	}
 
-	if access.HasPermission(fests.PermFestPnLCreate) {
-		now := time.Now().UTC()
-		b.Status = BudgetStatusApproved
-		b.ReviewedBy = &userID
-		b.ReviewedAt = &now
-		if s.budgetPnLMerger != nil {
-			pnlID, mErr := s.budgetPnLMerger(ctx, fest.ID, entryType, title, req.Amount, b.Reason, b.ProofURL, userID)
-			if mErr != nil {
-				return nil, fmt.Errorf("merge guest budget item into P&L: %w", mErr)
-			}
-			b.PnLEntryID = &pnlID
+	if shouldMerge && s.budgetPnLMerger != nil {
+		pnlID, mErr := s.budgetPnLMerger(ctx, fest.ID, entryType, title, req.Amount, b.Reason, b.ProofURL, userID)
+		if mErr != nil {
+			return nil, fmt.Errorf("merge guest budget item into P&L: %w", mErr)
 		}
+		b.PnLEntryID = &pnlID
 	}
 
 	created, err := s.repo.CreateBudgetItem(ctx, b)
@@ -630,23 +624,19 @@ func (s *Service) ReviewBudgetItem(ctx context.Context, festSlug, guestID, itemI
 	if existing.FestID != fest.ID {
 		return nil, ErrBudgetItemNotFound
 	}
-	if existing.Status == BudgetStatusApproved {
-		return nil, ErrBudgetAlreadyApproved
-	}
-	if existing.Status != BudgetStatusPendingApproval && existing.Status != BudgetStatusNeedsRevision {
+	nextStatus, revBy, revAt, revComment, shouldMerge, err := pnl.TransitionBudgetReview(existing.Status, decision, comment, reviewerID, time.Now().UTC())
+	if err != nil {
+		if err == pnl.ErrBudgetAlreadyApproved {
+			return nil, ErrBudgetAlreadyApproved
+		}
 		return nil, ErrBudgetNotReviewable
 	}
+	existing.Status = nextStatus
+	existing.ReviewedBy = revBy
+	existing.ReviewedAt = revAt
+	existing.ReviewComment = revComment
 
-	now := time.Now().UTC()
-	existing.Status = decision
-	existing.ReviewedBy = &reviewerID
-	existing.ReviewedAt = &now
-	trimmedComment := strings.TrimSpace(comment)
-	if trimmedComment != "" {
-		existing.ReviewComment = &trimmedComment
-	}
-
-	if decision == BudgetStatusApproved && s.budgetPnLMerger != nil && existing.PnLEntryID == nil {
+	if shouldMerge && s.budgetPnLMerger != nil && existing.PnLEntryID == nil {
 		reason := fmt.Sprintf("[Guest: %s] %s", existing.GuestName, existing.Reason)
 		pnlID, mErr := s.budgetPnLMerger(ctx, fest.ID, existing.EntryType, existing.Title, existing.Amount, reason, existing.ProofURL, reviewerID)
 		if mErr != nil {

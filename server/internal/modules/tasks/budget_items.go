@@ -11,6 +11,7 @@ import (
 
 	"devclubxnst.com/cadence/internal/modules/auth"
 	"devclubxnst.com/cadence/internal/modules/fests"
+	"devclubxnst.com/cadence/internal/modules/pnl"
 	"devclubxnst.com/cadence/pkg/utils"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -18,10 +19,10 @@ import (
 )
 
 const (
-	BudgetStatusPendingApproval = "pending_approval"
-	BudgetStatusNeedsRevision   = "needs_revision"
-	BudgetStatusApproved        = "approved"
-	BudgetStatusRejected        = "rejected"
+	BudgetStatusPendingApproval = pnl.BudgetStatusPendingApproval
+	BudgetStatusNeedsRevision   = pnl.BudgetStatusNeedsRevision
+	BudgetStatusApproved        = pnl.BudgetStatusApproved
+	BudgetStatusRejected        = pnl.BudgetStatusRejected
 )
 
 var (
@@ -247,43 +248,38 @@ func (s *Service) CreateBudgetItem(ctx context.Context, festSlug, taskID, userID
 	if _, err := s.repo.GetTaskByID(ctx, fest.ID, taskID); err != nil {
 		return nil, err
 	}
-	title := strings.TrimSpace(req.Title)
-	if len(title) < 2 || len(title) > 200 {
-		return nil, ErrInvalidBudgetTitle
-	}
-	entryType, err := validateBudgetEntryType(req.EntryType)
+	title, entryType, err := pnl.ValidateBudgetItemInput(req.Title, req.EntryType, req.Amount)
 	if err != nil {
-		return nil, err
-	}
-	if req.Amount < 0 {
+		if errors.Is(err, pnl.ErrInvalidTitle) {
+			return nil, ErrInvalidBudgetTitle
+		}
+		if errors.Is(err, pnl.ErrInvalidEntryType) {
+			return nil, ErrInvalidBudgetEntryType
+		}
 		return nil, ErrInvalidBudgetAmount
 	}
 
+	initStatus, revBy, revAt, shouldMerge := pnl.ResolveInitialBudgetStatus(access.HasPermission(fests.PermFestPnLCreate), userID, time.Now().UTC())
 	b := BudgetItem{
-		FestID:    fest.ID,
-		TaskID:    taskID,
-		Title:     title,
-		EntryType: entryType,
-		Amount:    req.Amount,
-		Reason:    strings.TrimSpace(req.Reason),
-		ProofURL:  req.ProofURL,
-		Status:    BudgetStatusPendingApproval,
-		CreatedBy: &userID,
+		FestID:     fest.ID,
+		TaskID:     taskID,
+		Title:      title,
+		EntryType:  entryType,
+		Amount:     req.Amount,
+		Reason:     strings.TrimSpace(req.Reason),
+		ProofURL:   req.ProofURL,
+		Status:     initStatus,
+		CreatedBy:  &userID,
+		ReviewedBy: revBy,
+		ReviewedAt: revAt,
 	}
 
-	// Users holding fest.pnl.create (owner by default) approve & merge into P&L immediately.
-	if access.HasPermission(fests.PermFestPnLCreate) {
-		now := time.Now().UTC()
-		b.Status = BudgetStatusApproved
-		b.ReviewedBy = &userID
-		b.ReviewedAt = &now
-		if s.budgetPnLMerger != nil {
-			pnlID, mErr := s.budgetPnLMerger(ctx, fest.ID, taskID, entryType, title, req.Amount, b.Reason, b.ProofURL, userID)
-			if mErr != nil {
-				return nil, fmt.Errorf("merge budget item into P&L: %w", mErr)
-			}
-			b.PnLEntryID = &pnlID
+	if shouldMerge && s.budgetPnLMerger != nil {
+		pnlID, mErr := s.budgetPnLMerger(ctx, fest.ID, taskID, entryType, title, req.Amount, b.Reason, b.ProofURL, userID)
+		if mErr != nil {
+			return nil, fmt.Errorf("merge budget item into P&L: %w", mErr)
 		}
+		b.PnLEntryID = &pnlID
 	}
 	created, err := s.repo.CreateBudgetItem(ctx, b)
 	if err != nil {
@@ -419,17 +415,18 @@ func (s *Service) ReviewBudgetItem(ctx context.Context, festSlug, taskID, itemID
 	if existing.FestID != fest.ID {
 		return nil, ErrBudgetItemNotFound
 	}
-	if existing.Status == BudgetStatusApproved {
-		return nil, ErrBudgetAlreadyApproved
+	nextStatus, revBy, revAt, revComment, shouldMerge, err := pnl.TransitionBudgetReview(existing.Status, status, comment, reviewerID, time.Now().UTC())
+	if err != nil {
+		if errors.Is(err, pnl.ErrBudgetAlreadyApproved) {
+			return nil, ErrBudgetAlreadyApproved
+		}
+		return nil, ErrBudgetNotReviewable
 	}
-	now := time.Now().UTC()
-	existing.Status = status
-	existing.ReviewedBy = &reviewerID
-	existing.ReviewedAt = &now
-	trimmed := strings.TrimSpace(comment)
-	if trimmed != "" {
-		existing.ReviewComment = &trimmed
-	}
+	existing.Status = nextStatus
+	existing.ReviewedBy = revBy
+	existing.ReviewedAt = revAt
+	existing.ReviewComment = revComment
+	_ = shouldMerge
 	return s.repo.UpdateBudgetItem(ctx, *existing)
 }
 

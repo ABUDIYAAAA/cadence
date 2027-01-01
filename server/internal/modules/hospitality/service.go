@@ -65,27 +65,12 @@ func (s *Service) WithApprovalNotifier(fn ApprovalNotifier) *Service {
 }
 
 func (s *Service) recordAudit(ctx context.Context, festID, actorID string, action pkgAudit.Action, targetID, desc string, details map[string]any) {
-	if s.auditor == nil {
-		return
-	}
-	ev, err := pkgAudit.NewEvent(action, pkgAudit.TargetHospitalityGuest, targetID, desc, pkgAudit.ModuleMutationMetadata{
+	pkgAudit.Emit(ctx, s.auditor, festID, actorID, action, pkgAudit.TargetHospitalityGuest, targetID, desc, pkgAudit.ModuleMutationMetadata{
 		FestID:   festID,
 		Module:   "hospitality",
 		EntityID: targetID,
 		Details:  details,
 	})
-	if err != nil {
-		return
-	}
-	if festID != "" {
-		f := festID
-		ev.FestID = &f
-	}
-	if actorID != "" {
-		a := actorID
-		ev.Actor = pkgAudit.Actor{ID: &a}
-	}
-	_ = s.auditor.Record(ctx, ev)
 }
 
 func (s *Service) authorizeGuestAccess(ctx context.Context, festSlug, guestID, userID string) (*fests.Fest, *fests.MemberAccess, *Guest, error) {

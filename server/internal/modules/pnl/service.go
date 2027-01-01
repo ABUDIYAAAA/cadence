@@ -29,27 +29,12 @@ func (s *Service) WithAuditor(rec pkgAudit.Recorder) *Service {
 }
 
 func (s *Service) recordAudit(ctx context.Context, festID, actorID string, action pkgAudit.Action, targetID, desc string, details map[string]any) {
-	if s.auditor == nil {
-		return
-	}
-	ev, err := pkgAudit.NewEvent(action, pkgAudit.TargetPnLEntry, targetID, desc, pkgAudit.ModuleMutationMetadata{
+	pkgAudit.Emit(ctx, s.auditor, festID, actorID, action, pkgAudit.TargetPnLEntry, targetID, desc, pkgAudit.ModuleMutationMetadata{
 		FestID:   festID,
 		Module:   "pnl",
 		EntityID: targetID,
 		Details:  details,
 	})
-	if err != nil {
-		return
-	}
-	if festID != "" {
-		f := festID
-		ev.FestID = &f
-	}
-	if actorID != "" {
-		a := actorID
-		ev.Actor = pkgAudit.Actor{ID: &a}
-	}
-	_ = s.auditor.Record(ctx, ev)
 }
 
 func isValidEntryType(t string) bool {

@@ -68,27 +68,12 @@ func (s *Service) WithAuditor(rec pkgAudit.Recorder) *Service {
 }
 
 func (s *Service) recordAudit(ctx context.Context, festID, actorID string, action pkgAudit.Action, targetType pkgAudit.TargetType, targetID, desc string, details map[string]any) {
-	if s.auditor == nil {
-		return
-	}
-	ev, err := pkgAudit.NewEvent(action, targetType, targetID, desc, pkgAudit.ModuleMutationMetadata{
+	pkgAudit.Emit(ctx, s.auditor, festID, actorID, action, targetType, targetID, desc, pkgAudit.ModuleMutationMetadata{
 		FestID:   festID,
 		Module:   "checkins",
 		EntityID: targetID,
 		Details:  details,
 	})
-	if err != nil {
-		return
-	}
-	if festID != "" {
-		f := festID
-		ev.FestID = &f
-	}
-	if actorID != "" {
-		a := actorID
-		ev.Actor = pkgAudit.Actor{ID: &a}
-	}
-	_ = s.auditor.Record(ctx, ev)
 }
 
 func (s *Service) GetMyTicket(ctx context.Context, festSlug, userID string) (*TicketResponse, error) {

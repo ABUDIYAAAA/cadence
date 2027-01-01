@@ -73,15 +73,7 @@ func (s *Service) AddOnUserAuthenticated(name string, fn func(ctx context.Contex
 }
 
 func (s *Service) recordAudit(ctx context.Context, ev pkgAudit.Event) {
-	if s.auditor == nil {
-		return
-	}
-	if err := s.auditor.Record(ctx, ev); err != nil {
-		s.logger.Warn("failed to record auth audit event",
-			slog.String("action", string(ev.Action)),
-			slog.Any("error", err),
-		)
-	}
+	pkgAudit.EmitEvent(ctx, s.auditor, s.logger, ev)
 }
 
 // GetAuthURL builds the Kael authorization URL with PKCE S256, state, and nonce.

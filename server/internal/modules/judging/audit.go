@@ -23,23 +23,8 @@ func (s *Service) recordAudit(
 	targetID, description string,
 	meta pkgAudit.JudgingMetadata,
 ) {
-	if s.auditor == nil {
-		return
-	}
 	meta.FestID = festID
-	ev, err := pkgAudit.NewEvent(action, targetType, targetID, description, meta)
-	if err != nil {
-		return
-	}
-	if festID != "" {
-		fCopy := festID
-		ev.FestID = &fCopy
-	}
-	if actorID != "" {
-		aCopy := actorID
-		ev.Actor = pkgAudit.Actor{ID: &aCopy}
-	}
-	_ = s.auditor.Record(ctx, ev)
+	pkgAudit.Emit(ctx, s.auditor, festID, actorID, action, targetType, targetID, description, meta)
 }
 
 func (r *Repository) ListJudgingAuditLogs(ctx context.Context, festID string, limit, offset int) ([]JudgingAuditLogEntry, error) {

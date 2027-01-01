@@ -28,6 +28,7 @@ import (
 	"devclubxnst.com/cadence/internal/modules/departments"
 	"devclubxnst.com/cadence/internal/modules/events"
 	"devclubxnst.com/cadence/internal/modules/fests"
+	"devclubxnst.com/cadence/internal/modules/judging"
 	"devclubxnst.com/cadence/internal/modules/notifications"
 	"devclubxnst.com/cadence/internal/modules/pnl"
 	"devclubxnst.com/cadence/internal/modules/tasks"
@@ -755,6 +756,15 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	checkinsService := checkins.NewService(checkinsRepo, festsService, checkinsSigner)
 	checkinsHandler := checkins.NewHandler(checkinsService)
 
+	// Event Judging Phase 1 (tracks, rounds, judge panels, and manual + balanced auto-distribution)
+	judgingRepo := judging.NewRepository(dbPool)
+	judgingService := judging.NewService(judgingRepo, festsService).WithEventOrganiserChecker(
+		func(checkCtx context.Context, festID, eventID, userID string) (bool, error) {
+			return eventsRepo.IsEventOrganiser(checkCtx, festID, eventID, userID)
+		},
+	)
+	judgingHandler := judging.NewHandler(judgingService)
+
 	router.Route("/api/v3", func(r chi.Router) {
 		r.Get("/health", healthHandlerWithState(cfg, dbPool, redisClient, mailQueue, dbState, appLogger))
 		r.Group(func(r chi.Router) {
@@ -773,6 +783,7 @@ func NewApplication(ctx context.Context) (*Application, error) {
 			canvasflow.RegisterRoutes(r, cfHandler, authMiddleware, optionalAuthMiddleware)
 			departments.RegisterRoutes(r, deptHandler, authMiddleware)
 			checkins.RegisterRoutes(r, checkinsHandler, authMiddleware)
+			judging.RegisterRoutes(r, judgingHandler, authMiddleware)
 		})
 	})
 

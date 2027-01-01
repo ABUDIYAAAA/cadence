@@ -15,6 +15,7 @@ const (
 	SystemGroupOwner       = "owner"
 	SystemGroupOrganiser   = "organiser"
 	SystemGroupVolunteer   = "volunteer"
+	SystemGroupJudge       = "judge"
 	SystemGroupParticipant = "participant"
 
 	PermFestRead          = "fest.read"
@@ -57,6 +58,8 @@ const (
 	PermFestDepartmentsManage   = "fest.departments.manage"
 	PermFestCheckinsManage      = "fest.checkins.manage"
 	PermFestCheckinsScan        = "fest.checkins.scan"
+	PermFestJudgingManage       = "fest.judging.manage"
+	PermFestJudgingScore        = "fest.judging.score"
 )
 
 // FestPreferences holds per-fest visibility and behavior settings.

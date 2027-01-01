@@ -173,7 +173,20 @@ func (r *Repository) CreateFest(
 		return nil, fmt.Errorf("grant volunteer group permissions: %w", err)
 	}
 
-	// 4. Default Participant group (no organiser flag, no permissions)
+	// 4. Default Judge group (non-organiser, permissions driven by permissions.default_roles: fest.read + fest.judging.score)
+	var judgeGroupID string
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO fest_permission_groups (fest_id, name, is_system, is_organiser)
+		VALUES ($1, $2, TRUE, FALSE)
+		RETURNING id
+	`, f.ID, SystemGroupJudge).Scan(&judgeGroupID); err != nil {
+		return nil, fmt.Errorf("create judge group: %w", err)
+	}
+	if _, err := tx.Exec(ctx, grantDefaultRolePermsQ, judgeGroupID, SystemGroupJudge); err != nil {
+		return nil, fmt.Errorf("grant judge group permissions: %w", err)
+	}
+
+	// 5. Default Participant group (no organiser flag, no permissions)
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO fest_permission_groups (fest_id, name, is_system, is_organiser)
 		VALUES ($1, $2, TRUE, FALSE)

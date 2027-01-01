@@ -585,7 +585,7 @@ func NewApplication(ctx context.Context) (*Application, error) {
 
 	// Profit & Loss sheet module (strictly scoped via fest.pnl.* permissions, owner-only by default)
 	pnlRepo := pnl.NewRepository(dbPool)
-	pnlService := pnl.NewService(pnlRepo, festsService)
+	pnlService := pnl.NewService(pnlRepo, festsService).WithAuditor(auditRecorder)
 	pnlHandler := pnl.NewHandler(pnlService)
 
 	tasksService.WithTaskFinanceSync(func(
@@ -649,7 +649,7 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	})
 
 	// Mini-Discord Chat module (Postgres + transactional outbox for mention fan-out, Redis perm cache/PubSub)
-	chatService := chat.NewService(chatRepo, festsService, mediaStore, limiter, wsHub, appLogger)
+	chatService := chat.NewService(chatRepo, festsService, mediaStore, limiter, wsHub, appLogger).WithAuditor(auditRecorder)
 	chatHandler := chat.NewHandler(chatService)
 
 	// CanvasFlow first-class forms integration (OAuth PKCE, AES-256-GCM tokens, fill links, webhooks)
@@ -747,13 +747,13 @@ func NewApplication(ctx context.Context) (*Application, error) {
 
 	// Fest departments, department heads & task/member analytics
 	deptRepo := departments.NewRepository(dbPool)
-	deptService := departments.NewService(deptRepo, festsService)
+	deptService := departments.NewService(deptRepo, festsService).WithAuditor(auditRecorder)
 	deptHandler := departments.NewHandler(deptService)
 
 	// Fest-wide Check-Ins (HMAC tickets, chained gates, team-leader scans, self check-in codes, analytics & CSV export)
 	checkinsRepo := checkins.NewRepository(dbPool)
 	checkinsSigner := checkins.NewTicketSigner(cfg.JWTAccessSecret)
-	checkinsService := checkins.NewService(checkinsRepo, festsService, checkinsSigner)
+	checkinsService := checkins.NewService(checkinsRepo, festsService, checkinsSigner).WithAuditor(auditRecorder)
 	checkinsHandler := checkins.NewHandler(checkinsService)
 
 	// Event Judging (tracks, rounds, rubrics, judge panels, queue/ETA, scoring, locking, CSV import, exports, audit & live leaderboards)

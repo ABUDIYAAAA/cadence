@@ -2,15 +2,18 @@ package pnl
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
 	"devclubxnst.com/cadence/internal/modules/fests"
+	pkgAudit "devclubxnst.com/cadence/pkg/audit"
 )
 
 type Service struct {
 	repo     *Repository
 	festsSvc *fests.Service
+	auditor  pkgAudit.Recorder
 }
 
 func NewService(repo *Repository, festsSvc *fests.Service) *Service {
@@ -18,6 +21,35 @@ func NewService(repo *Repository, festsSvc *fests.Service) *Service {
 		repo:     repo,
 		festsSvc: festsSvc,
 	}
+}
+
+func (s *Service) WithAuditor(rec pkgAudit.Recorder) *Service {
+	s.auditor = rec
+	return s
+}
+
+func (s *Service) recordAudit(ctx context.Context, festID, actorID string, action pkgAudit.Action, targetID, desc string, details map[string]any) {
+	if s.auditor == nil {
+		return
+	}
+	ev, err := pkgAudit.NewEvent(action, pkgAudit.TargetPnLEntry, targetID, desc, pkgAudit.ModuleMutationMetadata{
+		FestID:   festID,
+		Module:   "pnl",
+		EntityID: targetID,
+		Details:  details,
+	})
+	if err != nil {
+		return
+	}
+	if festID != "" {
+		f := festID
+		ev.FestID = &f
+	}
+	if actorID != "" {
+		a := actorID
+		ev.Actor = pkgAudit.Actor{ID: &a}
+	}
+	_ = s.auditor.Record(ctx, ev)
 }
 
 func isValidEntryType(t string) bool {
@@ -104,7 +136,7 @@ func (s *Service) Create(ctx context.Context, festSlug, userID string, req Creat
 	}
 
 	createdBy := userID
-	return s.repo.Create(ctx, Entry{
+	entry, err := s.repo.Create(ctx, Entry{
 		FestID:              fest.ID,
 		TaskID:              req.TaskID,
 		EntryType:           entryType,
@@ -119,6 +151,13 @@ func (s *Service) Create(ctx context.Context, festSlug, userID string, req Creat
 		ReimbursementStatus: reimbStatus,
 		CreatedBy:           &createdBy,
 	})
+	if err == nil {
+		s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionPnLEntryCreated, entry.ID,
+			fmt.Sprintf("Created P&L %s entry %q (%.2f)", entry.EntryType, entry.Title, entry.ActualAmount),
+			map[string]any{"entry_type": entry.EntryType, "title": entry.Title, "actual_amount": entry.ActualAmount, "category": entry.Category},
+		)
+	}
+	return entry, err
 }
 
 func (s *Service) Update(ctx context.Context, festSlug, entryID, userID string, req UpdateEntryRequest) (*Entry, error) {
@@ -195,7 +234,14 @@ func (s *Service) Update(ctx context.Context, festSlug, entryID, userID string, 
 		updated.ReimbursementStatus = rs
 	}
 
-	return s.repo.Update(ctx, updated)
+	res, err := s.repo.Update(ctx, updated)
+	if err == nil {
+		s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionPnLEntryUpdated, res.ID,
+			fmt.Sprintf("Updated P&L entry %q (%.2f, reimbursement=%s)", res.Title, res.ActualAmount, res.ReimbursementStatus),
+			map[string]any{"entry_type": res.EntryType, "actual_amount": res.ActualAmount, "reimbursement_status": res.ReimbursementStatus},
+		)
+	}
+	return res, err
 }
 
 func (s *Service) Delete(ctx context.Context, festSlug, entryID, userID string) error {
@@ -203,7 +249,13 @@ func (s *Service) Delete(ctx context.Context, festSlug, entryID, userID string) 
 	if err != nil {
 		return err
 	}
-	return s.repo.Delete(ctx, fest.ID, entryID)
+	if err := s.repo.Delete(ctx, fest.ID, entryID); err != nil {
+		return err
+	}
+	s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionPnLEntryDeleted, entryID,
+		fmt.Sprintf("Deleted P&L entry %s", entryID), nil,
+	)
+	return nil
 }
 
 // SyncFromTask keeps the central P&L sheet synchronized whenever a task's budget or actual spend/income changes.

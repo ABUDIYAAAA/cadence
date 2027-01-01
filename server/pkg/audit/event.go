@@ -122,6 +122,36 @@ const (
 	ActionJudgingScoresUnlocked       Action = "judging.scores_unlocked"
 	ActionJudgingPublicTokenRotated   Action = "judging.public_token_rotated"
 
+	// Check-ins actions
+	ActionCheckinGateCreated         Action = "checkins.gate_created"
+	ActionCheckinGateUpdated         Action = "checkins.gate_updated"
+	ActionCheckinGateDeleted         Action = "checkins.gate_deleted"
+	ActionCheckinGateCodeRegenerated Action = "checkins.gate_code_regenerated"
+	ActionCheckinTicketScanned       Action = "checkins.ticket_scanned"
+	ActionCheckinSelfCheckedIn       Action = "checkins.self_checked_in"
+
+	// Chat actions (channel administration & moderation)
+	ActionChatChannelCreated Action = "chat.channel_created"
+	ActionChatChannelUpdated Action = "chat.channel_updated"
+	ActionChatRulesReplaced  Action = "chat.rules_replaced"
+	ActionChatMemberUpserted Action = "chat.member_upserted"
+	ActionChatMemberRemoved  Action = "chat.member_removed"
+	ActionChatMessageDeleted Action = "chat.message_deleted"
+	ActionChatMessagePinned  Action = "chat.message_pinned"
+
+	// Departments actions
+	ActionDepartmentCreated       Action = "departments.created"
+	ActionDepartmentUpdated       Action = "departments.updated"
+	ActionDepartmentDeleted       Action = "departments.deleted"
+	ActionDepartmentMemberUpsert  Action = "departments.member_upserted"
+	ActionDepartmentHeadUpdated   Action = "departments.head_updated"
+	ActionDepartmentMemberRemoved Action = "departments.member_removed"
+
+	// P&L actions (sensitive financial mutations)
+	ActionPnLEntryCreated Action = "pnl.entry_created"
+	ActionPnLEntryUpdated Action = "pnl.entry_updated"
+	ActionPnLEntryDeleted Action = "pnl.entry_deleted"
+
 	// System actions (no human actor)
 	ActionSystemBackupFailed    Action = "system.backup_failed"
 	ActionSystemBackupRecovered Action = "system.backup_recovered"
@@ -147,6 +177,12 @@ const (
 	TargetJudgingRubric    TargetType = "judging_rubric"
 	TargetJudgingScorecard TargetType = "judging_scorecard"
 	TargetJudgingLock      TargetType = "judging_lock"
+	TargetCheckinGate      TargetType = "checkin_gate"
+	TargetCheckinRecord    TargetType = "checkin_record"
+	TargetChatChannel      TargetType = "chat_channel"
+	TargetChatMessage      TargetType = "chat_message"
+	TargetDepartment       TargetType = "department"
+	TargetPnLEntry         TargetType = "pnl_entry"
 	TargetSystem           TargetType = "system"
 )
 

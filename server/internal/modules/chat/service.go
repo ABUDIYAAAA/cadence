@@ -11,6 +11,7 @@ import (
 	"devclubxnst.com/cadence/internal/ratelimit"
 	"devclubxnst.com/cadence/internal/realtime"
 	"devclubxnst.com/cadence/internal/storage"
+	pkgAudit "devclubxnst.com/cadence/pkg/audit"
 	"github.com/google/uuid"
 )
 
@@ -26,6 +27,7 @@ type Service struct {
 	limiter   *ratelimit.Limiter
 	publisher Publisher
 	logger    *slog.Logger
+	auditor   pkgAudit.Recorder
 }
 
 func NewService(
@@ -47,6 +49,35 @@ func NewService(
 		publisher: publisher,
 		logger:    logger.With(slog.String("component", "chat")),
 	}
+}
+
+func (s *Service) WithAuditor(rec pkgAudit.Recorder) *Service {
+	s.auditor = rec
+	return s
+}
+
+func (s *Service) recordAudit(ctx context.Context, festID, actorID string, action pkgAudit.Action, targetType pkgAudit.TargetType, targetID, desc string, details map[string]any) {
+	if s.auditor == nil {
+		return
+	}
+	ev, err := pkgAudit.NewEvent(action, targetType, targetID, desc, pkgAudit.ModuleMutationMetadata{
+		FestID:   festID,
+		Module:   "chat",
+		EntityID: targetID,
+		Details:  details,
+	})
+	if err != nil {
+		return
+	}
+	if festID != "" {
+		f := festID
+		ev.FestID = &f
+	}
+	if actorID != "" {
+		a := actorID
+		ev.Actor = pkgAudit.Actor{ID: &a}
+	}
+	_ = s.auditor.Record(ctx, ev)
 }
 
 func (s *Service) CanReadChannel(ctx context.Context, channelID, userID string) (bool, error) {
@@ -164,6 +195,10 @@ func (s *Service) CreateChannel(ctx context.Context, festSlug, userID string, re
 		return nil, err
 	}
 	ch.MyAccess = ChannelAccess{CanRead: true, CanSend: true, CanMentionEveryone: true, CanModerate: true}
+	s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionChatChannelCreated, pkgAudit.TargetChatChannel, ch.ID,
+		fmt.Sprintf("Created chat channel #%s (scope=%s)", ch.Slug, ch.ScopeType),
+		map[string]any{"name": ch.Name, "slug": ch.Slug, "scope_type": ch.ScopeType},
+	)
 	return ch, nil
 }
 
@@ -209,7 +244,14 @@ func (s *Service) UpdateChannel(ctx context.Context, festSlug, channelID, userID
 	if req.AllowMentionEveryoneReaders != nil {
 		existing.AllowMentionEveryoneReaders = *req.AllowMentionEveryoneReaders
 	}
-	return s.repo.UpdateChannel(ctx, *existing)
+	updated, err := s.repo.UpdateChannel(ctx, *existing)
+	if err == nil {
+		s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionChatChannelUpdated, pkgAudit.TargetChatChannel, updated.ID,
+			fmt.Sprintf("Updated chat channel #%s (archived=%v)", updated.Slug, updated.IsArchived),
+			map[string]any{"name": updated.Name, "is_archived": updated.IsArchived},
+		)
+	}
+	return updated, err
 }
 
 func (s *Service) ReplaceRules(ctx context.Context, festSlug, channelID, userID string, rules []ChannelRule) ([]ChannelRule, error) {
@@ -228,7 +270,14 @@ func (s *Service) ReplaceRules(ctx context.Context, festSlug, channelID, userID 
 			return nil, ErrInvalidRuleTarget
 		}
 	}
-	return s.repo.ReplaceRules(ctx, channelID, rules)
+	out, err := s.repo.ReplaceRules(ctx, channelID, rules)
+	if err == nil {
+		s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionChatRulesReplaced, pkgAudit.TargetChatChannel, channelID,
+			fmt.Sprintf("Replaced %d permission rule(s) on channel %s", len(out), channelID),
+			map[string]any{"rule_count": len(out)},
+		)
+	}
+	return out, err
 }
 
 func (s *Service) UpsertMember(ctx context.Context, festSlug, channelID, actorID string, req UpsertMemberRequest) error {
@@ -250,14 +299,21 @@ func (s *Service) UpsertMember(ctx context.Context, festSlug, channelID, actorID
 		canMention = *req.CanMentionEveryone
 	}
 	addedBy := actorID
-	return s.repo.UpsertMember(ctx, ChannelMember{
+	if err := s.repo.UpsertMember(ctx, ChannelMember{
 		ChannelID:          channelID,
 		UserID:             req.UserID,
 		CanRead:            canRead,
 		CanSend:            canSend,
 		CanMentionEveryone: canMention,
 		AddedBy:            &addedBy,
-	})
+	}); err != nil {
+		return err
+	}
+	s.recordAudit(ctx, fest.ID, actorID, pkgAudit.ActionChatMemberUpserted, pkgAudit.TargetChatChannel, channelID,
+		fmt.Sprintf("Updated explicit member override for user %s in channel %s", req.UserID, channelID),
+		map[string]any{"target_user_id": req.UserID, "can_read": canRead, "can_send": canSend, "can_mention_everyone": canMention},
+	)
+	return nil
 }
 
 func (s *Service) RemoveMember(ctx context.Context, festSlug, channelID, actorID, targetUserID string) error {
@@ -268,7 +324,14 @@ func (s *Service) RemoveMember(ctx context.Context, festSlug, channelID, actorID
 	if _, err := s.repo.GetChannelByID(ctx, fest.ID, channelID, false); err != nil {
 		return err
 	}
-	return s.repo.RemoveMember(ctx, channelID, targetUserID)
+	if err := s.repo.RemoveMember(ctx, channelID, targetUserID); err != nil {
+		return err
+	}
+	s.recordAudit(ctx, fest.ID, actorID, pkgAudit.ActionChatMemberRemoved, pkgAudit.TargetChatChannel, channelID,
+		fmt.Sprintf("Removed member override for user %s from channel %s", targetUserID, channelID),
+		map[string]any{"target_user_id": targetUserID},
+	)
+	return nil
 }
 
 // --- Messages ---
@@ -400,13 +463,17 @@ func (s *Service) EditMessage(ctx context.Context, festSlug, channelID, messageI
 }
 
 func (s *Service) DeleteMessage(ctx context.Context, festSlug, channelID, messageID, userID string) error {
-	_, _, chAccess, err := s.authorizeChannel(ctx, festSlug, channelID, userID)
+	fest, _, chAccess, err := s.authorizeChannel(ctx, festSlug, channelID, userID)
 	if err != nil {
 		return err
 	}
 	if err := s.repo.SoftDeleteMessage(ctx, channelID, messageID, userID, chAccess.CanModerate); err != nil {
 		return err
 	}
+	s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionChatMessageDeleted, pkgAudit.TargetChatMessage, messageID,
+		fmt.Sprintf("Deleted message %s in channel %s", messageID, channelID),
+		map[string]any{"channel_id": channelID, "moderator_action": chAccess.CanModerate},
+	)
 	s.broadcast(ctx, channelID, "message.deleted", map[string]string{"id": messageID, "channel_id": channelID})
 	return nil
 }
@@ -437,7 +504,7 @@ func (s *Service) SetReaction(ctx context.Context, festSlug, channelID, messageI
 }
 
 func (s *Service) SetPinned(ctx context.Context, festSlug, channelID, messageID, userID string, pin bool) (*Message, error) {
-	_, _, chAccess, err := s.authorizeChannel(ctx, festSlug, channelID, userID)
+	fest, _, chAccess, err := s.authorizeChannel(ctx, festSlug, channelID, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -448,6 +515,10 @@ func (s *Service) SetPinned(ctx context.Context, festSlug, channelID, messageID,
 	if err != nil {
 		return nil, err
 	}
+	s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionChatMessagePinned, pkgAudit.TargetChatMessage, messageID,
+		fmt.Sprintf("Set pinned=%v on message %s in channel %s", pin, messageID, channelID),
+		map[string]any{"channel_id": channelID, "pinned": pin},
+	)
 	s.broadcast(ctx, channelID, "message.pinned", updated)
 	return updated, nil
 }

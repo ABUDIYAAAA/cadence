@@ -2,18 +2,50 @@ package departments
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	"devclubxnst.com/cadence/internal/modules/fests"
+	pkgAudit "devclubxnst.com/cadence/pkg/audit"
 )
 
 type Service struct {
 	repo     *Repository
 	festsSvc *fests.Service
+	auditor  pkgAudit.Recorder
 }
 
 func NewService(repo *Repository, festsSvc *fests.Service) *Service {
 	return &Service{repo: repo, festsSvc: festsSvc}
+}
+
+func (s *Service) WithAuditor(rec pkgAudit.Recorder) *Service {
+	s.auditor = rec
+	return s
+}
+
+func (s *Service) recordAudit(ctx context.Context, festID, actorID string, action pkgAudit.Action, targetID, desc string, details map[string]any) {
+	if s.auditor == nil {
+		return
+	}
+	ev, err := pkgAudit.NewEvent(action, pkgAudit.TargetDepartment, targetID, desc, pkgAudit.ModuleMutationMetadata{
+		FestID:   festID,
+		Module:   "departments",
+		EntityID: targetID,
+		Details:  details,
+	})
+	if err != nil {
+		return
+	}
+	if festID != "" {
+		f := festID
+		ev.FestID = &f
+	}
+	if actorID != "" {
+		a := actorID
+		ev.Actor = pkgAudit.Actor{ID: &a}
+	}
+	_ = s.auditor.Record(ctx, ev)
 }
 
 func validateDepartmentName(raw string) (string, error) {
@@ -54,7 +86,7 @@ func (s *Service) Create(ctx context.Context, festSlug, userID string, req Creat
 		slug = fests.Slugify(name)
 	}
 	createdBy := userID
-	return s.repo.Create(ctx, Department{
+	dept, err := s.repo.Create(ctx, Department{
 		FestID:      fest.ID,
 		Name:        name,
 		Slug:        slug,
@@ -62,6 +94,13 @@ func (s *Service) Create(ctx context.Context, festSlug, userID string, req Creat
 		Color:       strings.TrimSpace(req.Color),
 		CreatedBy:   &createdBy,
 	})
+	if err == nil {
+		s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionDepartmentCreated, dept.ID,
+			fmt.Sprintf("Created department %q", dept.Name),
+			map[string]any{"name": dept.Name, "slug": dept.Slug},
+		)
+	}
+	return dept, err
 }
 
 func (s *Service) Update(ctx context.Context, festSlug, deptID, userID string, req UpdateDepartmentRequest) (*Department, error) {
@@ -86,7 +125,14 @@ func (s *Service) Update(ctx context.Context, festSlug, deptID, userID string, r
 	if req.Color != nil {
 		existing.Color = strings.TrimSpace(*req.Color)
 	}
-	return s.repo.Update(ctx, *existing)
+	updated, err := s.repo.Update(ctx, *existing)
+	if err == nil {
+		s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionDepartmentUpdated, updated.ID,
+			fmt.Sprintf("Updated department %q", updated.Name),
+			map[string]any{"name": updated.Name},
+		)
+	}
+	return updated, err
 }
 
 func (s *Service) Delete(ctx context.Context, festSlug, deptID, userID string) error {
@@ -94,7 +140,13 @@ func (s *Service) Delete(ctx context.Context, festSlug, deptID, userID string) e
 	if err != nil {
 		return err
 	}
-	return s.repo.Delete(ctx, fest.ID, deptID)
+	if err := s.repo.Delete(ctx, fest.ID, deptID); err != nil {
+		return err
+	}
+	s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionDepartmentDeleted, deptID,
+		fmt.Sprintf("Deleted department %s", deptID), nil,
+	)
+	return nil
 }
 
 func (s *Service) UpsertMember(ctx context.Context, festSlug, deptID, actorID string, req UpsertMemberRequest) error {
@@ -105,7 +157,14 @@ func (s *Service) UpsertMember(ctx context.Context, festSlug, deptID, actorID st
 	if _, err := s.repo.GetByID(ctx, fest.ID, deptID); err != nil {
 		return err
 	}
-	return s.repo.UpsertMember(ctx, fest.ID, deptID, req.MemberID, req.IsHead, actorID)
+	if err := s.repo.UpsertMember(ctx, fest.ID, deptID, req.MemberID, req.IsHead, actorID); err != nil {
+		return err
+	}
+	s.recordAudit(ctx, fest.ID, actorID, pkgAudit.ActionDepartmentMemberUpsert, deptID,
+		fmt.Sprintf("Added/updated member %s in department %s (is_head=%v)", req.MemberID, deptID, req.IsHead),
+		map[string]any{"member_id": req.MemberID, "is_head": req.IsHead},
+	)
+	return nil
 }
 
 func (s *Service) UpdateMemberHead(ctx context.Context, festSlug, deptID, memberID, actorID string, isHead bool) error {
@@ -116,7 +175,14 @@ func (s *Service) UpdateMemberHead(ctx context.Context, festSlug, deptID, member
 	if _, err := s.repo.GetByID(ctx, fest.ID, deptID); err != nil {
 		return err
 	}
-	return s.repo.UpdateMemberHead(ctx, deptID, memberID, isHead)
+	if err := s.repo.UpdateMemberHead(ctx, deptID, memberID, isHead); err != nil {
+		return err
+	}
+	s.recordAudit(ctx, fest.ID, actorID, pkgAudit.ActionDepartmentHeadUpdated, deptID,
+		fmt.Sprintf("Set member %s department head=%v in department %s", memberID, isHead, deptID),
+		map[string]any{"member_id": memberID, "is_head": isHead},
+	)
+	return nil
 }
 
 func (s *Service) RemoveMember(ctx context.Context, festSlug, deptID, memberID, actorID string) error {
@@ -127,7 +193,14 @@ func (s *Service) RemoveMember(ctx context.Context, festSlug, deptID, memberID, 
 	if _, err := s.repo.GetByID(ctx, fest.ID, deptID); err != nil {
 		return err
 	}
-	return s.repo.RemoveMember(ctx, deptID, memberID)
+	if err := s.repo.RemoveMember(ctx, deptID, memberID); err != nil {
+		return err
+	}
+	s.recordAudit(ctx, fest.ID, actorID, pkgAudit.ActionDepartmentMemberRemoved, deptID,
+		fmt.Sprintf("Removed member %s from department %s", memberID, deptID),
+		map[string]any{"member_id": memberID},
+	)
+	return nil
 }
 
 func (s *Service) Analytics(ctx context.Context, festSlug, userID string) ([]DepartmentAnalytics, error) {

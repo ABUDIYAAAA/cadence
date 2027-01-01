@@ -2,16 +2,19 @@ package checkins
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
 	"devclubxnst.com/cadence/internal/modules/fests"
+	pkgAudit "devclubxnst.com/cadence/pkg/audit"
 )
 
 type Service struct {
 	repo     *Repository
 	festsSvc *fests.Service
 	signer   *TicketSigner
+	auditor  pkgAudit.Recorder
 }
 
 func NewService(repo *Repository, festsSvc *fests.Service, signer *TicketSigner) *Service {
@@ -20,6 +23,35 @@ func NewService(repo *Repository, festsSvc *fests.Service, signer *TicketSigner)
 		festsSvc: festsSvc,
 		signer:   signer,
 	}
+}
+
+func (s *Service) WithAuditor(rec pkgAudit.Recorder) *Service {
+	s.auditor = rec
+	return s
+}
+
+func (s *Service) recordAudit(ctx context.Context, festID, actorID string, action pkgAudit.Action, targetType pkgAudit.TargetType, targetID, desc string, details map[string]any) {
+	if s.auditor == nil {
+		return
+	}
+	ev, err := pkgAudit.NewEvent(action, targetType, targetID, desc, pkgAudit.ModuleMutationMetadata{
+		FestID:   festID,
+		Module:   "checkins",
+		EntityID: targetID,
+		Details:  details,
+	})
+	if err != nil {
+		return
+	}
+	if festID != "" {
+		f := festID
+		ev.FestID = &f
+	}
+	if actorID != "" {
+		a := actorID
+		ev.Actor = pkgAudit.Actor{ID: &a}
+	}
+	_ = s.auditor.Record(ctx, ev)
 }
 
 func (s *Service) GetMyTicket(ctx context.Context, festSlug, userID string) (*TicketResponse, error) {
@@ -112,7 +144,7 @@ func (s *Service) CreateGate(ctx context.Context, festSlug, userID string, req C
 	rotatingSecret := GenerateRotatingSecret()
 	createdBy := userID
 
-	return s.repo.CreateGate(ctx, Gate{
+	gate, err := s.repo.CreateGate(ctx, Gate{
 		FestID:              fest.ID,
 		Name:                name,
 		Description:         strings.TrimSpace(req.Description),
@@ -131,6 +163,13 @@ func (s *Service) CreateGate(ctx context.Context, festSlug, userID string, req C
 		ClosesAt:            req.ClosesAt,
 		CreatedBy:           &createdBy,
 	})
+	if err == nil {
+		s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionCheckinGateCreated, pkgAudit.TargetCheckinGate, gate.ID,
+			fmt.Sprintf("Created check-in gate %q (mode=%s, self_checkin=%v)", gate.Name, gate.ScanMode, gate.AllowSelfCheckin),
+			map[string]any{"name": gate.Name, "scan_mode": gate.ScanMode, "allow_self_checkin": gate.AllowSelfCheckin, "code_mode": gate.CodeMode},
+		)
+	}
+	return gate, err
 }
 
 func (s *Service) UpdateGate(ctx context.Context, festSlug, gateID, userID string, req UpdateGateRequest) (*Gate, error) {
@@ -219,7 +258,14 @@ func (s *Service) UpdateGate(ctx context.Context, festSlug, gateID, userID strin
 	if req.ClosesAt != nil {
 		existing.ClosesAt = req.ClosesAt
 	}
-	return s.repo.UpdateGate(ctx, *existing)
+	updated, err := s.repo.UpdateGate(ctx, *existing)
+	if err == nil {
+		s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionCheckinGateUpdated, pkgAudit.TargetCheckinGate, updated.ID,
+			fmt.Sprintf("Updated check-in gate %q (active=%v, self_checkin=%v)", updated.Name, updated.IsActive, updated.AllowSelfCheckin),
+			map[string]any{"name": updated.Name, "is_active": updated.IsActive, "allow_self_checkin": updated.AllowSelfCheckin},
+		)
+	}
+	return updated, err
 }
 
 func (s *Service) DeleteGate(ctx context.Context, festSlug, gateID, userID string) error {
@@ -227,7 +273,13 @@ func (s *Service) DeleteGate(ctx context.Context, festSlug, gateID, userID strin
 	if err != nil {
 		return err
 	}
-	return s.repo.DeleteGate(ctx, fest.ID, gateID)
+	if err := s.repo.DeleteGate(ctx, fest.ID, gateID); err != nil {
+		return err
+	}
+	s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionCheckinGateDeleted, pkgAudit.TargetCheckinGate, gateID,
+		fmt.Sprintf("Deleted check-in gate %s", gateID), nil,
+	)
+	return nil
 }
 
 func (s *Service) GetGateCode(ctx context.Context, festSlug, gateID, userID string) (*GateCodeResponse, error) {
@@ -260,6 +312,10 @@ func (s *Service) RegenerateGateCode(ctx context.Context, festSlug, gateID, user
 	if err != nil {
 		return nil, err
 	}
+	s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionCheckinGateCodeRegenerated, pkgAudit.TargetCheckinGate, updated.ID,
+		fmt.Sprintf("Regenerated self check-in code for gate %q", updated.Name),
+		map[string]any{"code_mode": updated.CodeMode},
+	)
 	return buildGateCodeResponse(updated, time.Now().UTC()), nil
 }
 
@@ -350,6 +406,12 @@ func (s *Service) ScanTicket(ctx context.Context, festSlug, gateID, scannerUserI
 				res.NewlyCheckedIn++
 			}
 		}
+		if res.NewlyCheckedIn > 0 {
+			s.recordAudit(ctx, fest.ID, scannerUserID, pkgAudit.ActionCheckinTicketScanned, pkgAudit.TargetCheckinRecord, gate.ID,
+				fmt.Sprintf("Scanned team %q at gate %q (%d newly checked in)", teamName, gate.Name, res.NewlyCheckedIn),
+				map[string]any{"gate_id": gate.ID, "team_id": teamID, "newly_checked_in": res.NewlyCheckedIn, "method": MethodTeamLeader},
+			)
+		}
 		return res, nil
 	}
 
@@ -368,6 +430,10 @@ func (s *Service) ScanTicket(ctx context.Context, festSlug, gateID, scannerUserI
 		res.AlreadyCheckedIn = 1
 	} else {
 		res.NewlyCheckedIn = 1
+		s.recordAudit(ctx, fest.ID, scannerUserID, pkgAudit.ActionCheckinTicketScanned, pkgAudit.TargetCheckinRecord, gate.ID,
+			fmt.Sprintf("Scanned user %s at gate %q", payload.UserID, gate.Name),
+			map[string]any{"gate_id": gate.ID, "target_user_id": payload.UserID, "method": MethodScan},
+		)
 	}
 	return res, nil
 }
@@ -418,6 +484,10 @@ func (s *Service) SelfCheckin(ctx context.Context, festSlug, userID, gateID, sup
 		res.AlreadyCheckedIn = 1
 	} else {
 		res.NewlyCheckedIn = 1
+		s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionCheckinSelfCheckedIn, pkgAudit.TargetCheckinRecord, gate.ID,
+			fmt.Sprintf("User %s self checked in at gate %q", userID, gate.Name),
+			map[string]any{"gate_id": gate.ID, "method": MethodSelfCode},
+		)
 	}
 	return res, nil
 }

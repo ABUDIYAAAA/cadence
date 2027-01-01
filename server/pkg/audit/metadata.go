@@ -30,6 +30,17 @@ type JudgingMetadata struct {
 func (JudgingMetadata) auditMetadata()       {}
 func (JudgingMetadata) MetadataKind() string { return "judging" }
 
+// ModuleMutationMetadata captures structured audit details for check-ins, chat, departments, and P&L mutations.
+type ModuleMutationMetadata struct {
+	FestID   string         `json:"fest_id"`
+	Module   string         `json:"module"`
+	EntityID string         `json:"entity_id,omitempty"`
+	Details  map[string]any `json:"details,omitempty"`
+}
+
+func (ModuleMutationMetadata) auditMetadata()       {}
+func (ModuleMutationMetadata) MetadataKind() string { return "module_mutation" }
+
 // AuthLoginMetadata captures structured details for auth login events.
 type AuthLoginMetadata struct {
 	Provider string `json:"provider"`

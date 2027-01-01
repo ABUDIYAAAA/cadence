@@ -263,7 +263,7 @@ func (r *Repository) UpdateBudgetItem(ctx context.Context, b BudgetItem) (*Budge
 		SET title = $3, entry_type = $4, amount = $5, reason = $6, proof_url = $7,
 		    status = $8, review_comment = $9, reviewed_by = $10, reviewed_at = $11,
 		    pnl_entry_id = $12, updated_at = CURRENT_TIMESTAMP
-		WHERE task_id = $1::uuid AND id = $2::uuid
+		WHERE task_id = $1::uuid AND id = $2::uuid AND status <> 'approved'
 	`, b.TaskID, b.ID, b.Title, b.EntryType, b.Amount, b.Reason, b.ProofURL,
 		b.Status, b.ReviewComment, b.ReviewedBy, b.ReviewedAt, b.PnLEntryID,
 	)
@@ -271,7 +271,7 @@ func (r *Repository) UpdateBudgetItem(ctx context.Context, b BudgetItem) (*Budge
 		return nil, fmt.Errorf("update budget item: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
-		return nil, ErrBudgetItemNotFound
+		return nil, ErrBudgetAlreadyApproved
 	}
 	return r.GetBudgetItemByID(ctx, b.TaskID, b.ID)
 }
@@ -318,14 +318,7 @@ func validateBudgetEntryType(raw string) (string, error) {
 }
 
 func (s *Service) ListTaskBudgetItems(ctx context.Context, festSlug, taskID, userID string) ([]BudgetItem, error) {
-	fest, access, err := s.festsSvc.GetFestWithAccess(ctx, festSlug, userID)
-	if err != nil {
-		return nil, err
-	}
-	if access == nil {
-		return nil, ErrForbidden
-	}
-	if _, err := s.repo.GetTaskByID(ctx, fest.ID, taskID); err != nil {
+	if _, _, err := s.authorizeTaskAccess(ctx, festSlug, taskID, userID, fests.PermFestTasksRead, true); err != nil {
 		return nil, err
 	}
 	return s.repo.ListTaskBudgetItems(ctx, taskID)
@@ -340,15 +333,16 @@ func (s *Service) ListPendingBudgetItems(ctx context.Context, festSlug, userID s
 }
 
 func (s *Service) CreateBudgetItem(ctx context.Context, festSlug, taskID, userID string, req CreateBudgetItemRequest) (*BudgetItem, error) {
-	fest, access, err := s.festsSvc.GetFestWithAccess(ctx, festSlug, userID)
+	fest, _, err := s.authorizeTaskAccess(ctx, festSlug, taskID, userID, fests.PermFestTasksUpdate, true)
+	if err != nil {
+		return nil, err
+	}
+	_, access, err := s.festsSvc.GetFestWithAccess(ctx, festSlug, userID)
 	if err != nil {
 		return nil, err
 	}
 	if access == nil {
 		return nil, ErrForbidden
-	}
-	if _, err := s.repo.GetTaskByID(ctx, fest.ID, taskID); err != nil {
-		return nil, err
 	}
 	title, entryType, err := pnl.ValidateBudgetItemInput(req.Title, req.EntryType, req.Amount)
 	if err != nil {
@@ -391,12 +385,13 @@ func (s *Service) CreateBudgetItem(ctx context.Context, festSlug, taskID, userID
 }
 
 func (s *Service) UpdateBudgetItem(ctx context.Context, festSlug, taskID, itemID, userID string, req UpdateBudgetItemRequest) (*BudgetItem, error) {
-	fest, access, err := s.festsSvc.GetFestWithAccess(ctx, festSlug, userID)
+	fest, _, err := s.authorizeTaskAccess(ctx, festSlug, taskID, userID, fests.PermFestTasksUpdate, true)
 	if err != nil {
 		return nil, err
 	}
-	if access == nil {
-		return nil, ErrForbidden
+	_, access, err := s.festsSvc.GetFestWithAccess(ctx, festSlug, userID)
+	if err != nil {
+		return nil, err
 	}
 	existing, err := s.repo.GetBudgetItemByID(ctx, taskID, itemID)
 	if err != nil {
@@ -404,6 +399,10 @@ func (s *Service) UpdateBudgetItem(ctx context.Context, festSlug, taskID, itemID
 	}
 	if existing.FestID != fest.ID {
 		return nil, ErrBudgetItemNotFound
+	}
+	isCreator := existing.CreatedBy != nil && *existing.CreatedBy == userID
+	if !isCreator && (access == nil || !access.HasPermission(fests.PermFestPnLUpdate)) {
+		return nil, ErrForbidden
 	}
 	if existing.Status == BudgetStatusApproved {
 		return nil, ErrBudgetAlreadyApproved
@@ -449,12 +448,13 @@ func (s *Service) UpdateBudgetItem(ctx context.Context, festSlug, taskID, itemID
 }
 
 func (s *Service) DeleteBudgetItem(ctx context.Context, festSlug, taskID, itemID, userID string) error {
-	fest, access, err := s.festsSvc.GetFestWithAccess(ctx, festSlug, userID)
+	fest, _, err := s.authorizeTaskAccess(ctx, festSlug, taskID, userID, fests.PermFestTasksUpdate, true)
 	if err != nil {
 		return err
 	}
-	if access == nil {
-		return ErrForbidden
+	_, access, err := s.festsSvc.GetFestWithAccess(ctx, festSlug, userID)
+	if err != nil {
+		return err
 	}
 	existing, err := s.repo.GetBudgetItemByID(ctx, taskID, itemID)
 	if err != nil {
@@ -462,6 +462,10 @@ func (s *Service) DeleteBudgetItem(ctx context.Context, festSlug, taskID, itemID
 	}
 	if existing.FestID != fest.ID {
 		return ErrBudgetItemNotFound
+	}
+	isCreator := existing.CreatedBy != nil && *existing.CreatedBy == userID
+	if !isCreator && (access == nil || !access.HasPermission(fests.PermFestPnLUpdate)) {
+		return ErrForbidden
 	}
 	if existing.Status == BudgetStatusApproved {
 		return ErrBudgetAlreadyApproved

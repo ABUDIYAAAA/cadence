@@ -15,9 +15,11 @@ import (
 )
 
 const (
-	MaxUploadBytes = 10 << 20 // 10 MiB
-	MaxLogoDim     = 1024     // Cap longest logo side at 1024px
-	MaxBannerDim   = 1920     // Cap longest banner side at 1920px
+	MaxUploadBytes  = 10 << 20   // 10 MiB
+	MaxLogoDim      = 1024       // Cap longest logo side at 1024px
+	MaxBannerDim    = 1920       // Cap longest banner side at 1920px
+	MaxSourceDim    = 4096       // Reject source images wider/taller than 4096px before decoding
+	MaxSourcePixels = 16_777_216 // 4096 * 4096 max decoded pixel count
 )
 
 var (
@@ -38,6 +40,14 @@ func ConvertToWebP(r io.Reader, maxDim int) ([]byte, error) {
 	}
 	if len(raw) == 0 || len(raw) > MaxUploadBytes {
 		return nil, ErrUnsupportedImage
+	}
+
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrUnsupportedImage, err)
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > MaxSourceDim || cfg.Height > MaxSourceDim || int64(cfg.Width)*int64(cfg.Height) > MaxSourcePixels {
+		return nil, fmt.Errorf("%w: image dimensions %dx%d exceed maximum allowed", ErrUnsupportedImage, cfg.Width, cfg.Height)
 	}
 
 	src, _, err := image.Decode(bytes.NewReader(raw))

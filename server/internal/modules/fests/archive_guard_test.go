@@ -89,3 +89,16 @@ func TestCanViewFest_VisibilityByStatus(t *testing.T) {
 		t.Fatal("expected volunteer and participant NOT to view archived fest")
 	}
 }
+
+func TestFilterAnnouncementsByRoleIDs(t *testing.T) {
+	items := []Announcement{
+		{ID: "all", TargetRoleIDs: []string{}},
+		{ID: "org-only", TargetRoleIDs: []string{"role-org"}},
+		{ID: "part-and-vol", TargetRoleIDs: []string{"role-part", "role-vol"}},
+	}
+
+	got := filterAnnouncementsByRoleIDs(items, map[string]struct{}{"role-part": {}})
+	if len(got) != 2 || got[0].ID != "all" || got[1].ID != "part-and-vol" {
+		t.Fatalf("AUD-011: unexpected filtered announcements for participant: %+v", got)
+	}
+}

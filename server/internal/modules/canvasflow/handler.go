@@ -386,7 +386,11 @@ func (h *Handler) HandleConfirmSubmission(w http.ResponseWriter, r *http.Request
 		writeError(w, err)
 		return
 	}
-	utils.JSON(w, http.StatusOK, rec)
+	// Return only minimal confirmation state — never expose respondent answers, file links, or organiser shortlist notes.
+	utils.JSON(w, http.StatusOK, map[string]any{
+		"confirmed":   true,
+		"sync_status": rec.SyncStatus,
+	})
 }
 
 // HandleSyncFormResponses pulls all responses for a form on demand from CanvasFlow.

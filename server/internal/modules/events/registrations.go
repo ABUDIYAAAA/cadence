@@ -494,6 +494,9 @@ func (r *Repository) cancelRegistrationTx(
 
 	// Authorization: solo owner, current team leader, or organiser with fest.registrations.manage.
 	if !isOrganiser {
+		if userID == nil && teamID == nil {
+			return nil, nil, false, ErrForbidden
+		}
 		if userID != nil && *userID != callerID {
 			return nil, nil, false, ErrForbidden
 		}

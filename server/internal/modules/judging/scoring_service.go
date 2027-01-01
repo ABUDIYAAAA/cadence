@@ -53,8 +53,12 @@ func (s *Service) GetRubric(ctx context.Context, festSlug, eventSlug, roundID, u
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.repo.GetRoundByID(ctx, ev.ID, roundID); err != nil {
+	round, err := s.repo.GetRoundByID(ctx, ev.ID, roundID)
+	if err != nil {
 		return nil, err
+	}
+	if round.ScoresLocked {
+		return nil, ErrScoresLocked
 	}
 
 	allowed := access.HasPermission(fests.PermFestJudgingManage) ||
@@ -90,8 +94,12 @@ func (s *Service) UpsertRubric(ctx context.Context, festSlug, eventSlug, roundID
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.repo.GetRoundByID(ctx, ev.ID, roundID); err != nil {
+	round, err := s.repo.GetRoundByID(ctx, ev.ID, roundID)
+	if err != nil {
 		return nil, err
+	}
+	if round.ScoresLocked {
+		return nil, ErrScoresLocked
 	}
 
 	mode := strings.ToLower(strings.TrimSpace(req.ScoringMode))
@@ -220,6 +228,19 @@ func (s *Service) CopyRubricFromRound(ctx context.Context, festSlug, eventSlug, 
 
 // --- Move / Advance Teams Between Rounds ---
 
+func validateSubjectsEligible(subjects []EntrySubject, eligible []EligibleEntry) error {
+	eligibleByKey := make(map[string]bool, len(eligible))
+	for _, e := range eligible {
+		eligibleByKey[e.Key()] = true
+	}
+	for _, subj := range subjects {
+		if !eligibleByKey[subj.Key()] {
+			return ErrEntryNotConfirmed
+		}
+	}
+	return nil
+}
+
 func (s *Service) AdvanceEntriesToRound(ctx context.Context, festSlug, eventSlug, targetRoundID, actorID string, req AdvanceEntriesRequest) (*AdvanceEntriesResult, error) {
 	fest, ev, err := s.authorizeEventJudgingManage(ctx, festSlug, eventSlug, actorID)
 	if err != nil {
@@ -266,6 +287,15 @@ func (s *Service) AdvanceEntriesToRound(ctx context.Context, festSlug, eventSlug
 		})
 		if err != nil {
 			return nil, err
+		}
+		if len(subjects) > 0 {
+			eligible, err := s.repo.ListEligibleEntries(ctx, ev)
+			if err != nil {
+				return nil, err
+			}
+			if err := validateSubjectsEligible(subjects, eligible); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -555,6 +585,16 @@ func (s *Service) StartScoringEntry(ctx context.Context, festSlug, eventSlug, ro
 	if err != nil {
 		return nil, err
 	}
+	round, err := s.repo.GetRoundByID(ctx, ev.ID, roundID)
+	if err != nil {
+		return nil, err
+	}
+	if round.Status != RoundStatusActive {
+		return nil, ErrRoundNotActive
+	}
+	if round.ScoresLocked {
+		return nil, ErrScoresLocked
+	}
 	ok, err := s.repo.IsJudgeOnPanel(ctx, panelID, judgeUserID)
 	if err != nil {
 		return nil, err
@@ -593,6 +633,9 @@ func (s *Service) SubmitScorecard(ctx context.Context, festSlug, eventSlug, roun
 	}
 	if round.Status != RoundStatusActive {
 		return nil, ErrRoundNotActive
+	}
+	if round.ScoresLocked {
+		return nil, ErrScoresLocked
 	}
 	if round.ScoresLocked {
 		return nil, ErrScoresLocked

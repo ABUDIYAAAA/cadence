@@ -53,7 +53,7 @@ func (r *Repository) CheckAndAutoLockPanelEntry(ctx context.Context, panelID, pa
 	return tag.RowsAffected() > 0, nil
 }
 
-func (r *Repository) SetPanelEntryLock(ctx context.Context, roundID, panelID, entryID string, locked bool, actorID string) (int64, error) {
+func (r *Repository) SetPanelEntryLock(ctx context.Context, festID, eventID, roundID, panelID, entryID string, locked bool, actorID string) (int64, error) {
 	now := time.Now().UTC()
 	var lockedBy *string
 	var lockedAt *time.Time
@@ -70,8 +70,16 @@ func (r *Repository) SetPanelEntryLock(ctx context.Context, roundID, panelID, en
 		    scores_locked_by = $6::uuid,
 		    scores_locked_at = $7,
 		    updated_at = CURRENT_TIMESTAMP
-		WHERE round_id = $1::uuid AND panel_id = $2::uuid AND id = $3::uuid
-	`, roundID, panelID, entryID, locked, reason, lockedBy, lockedAt)
+		WHERE round_id = $1::uuid
+		  AND panel_id = $2::uuid
+		  AND id = $3::uuid
+		  AND EXISTS (
+		      SELECT 1 FROM event_judging_rounds rd
+		      WHERE rd.id = judging_panel_entries.round_id
+		        AND rd.fest_id = $8::uuid
+		        AND rd.event_id = $9::uuid
+		  )
+	`, roundID, panelID, entryID, locked, reason, lockedBy, lockedAt, festID, eventID)
 	if err != nil {
 		return 0, fmt.Errorf("set panel entry lock: %w", err)
 	}
@@ -186,7 +194,10 @@ func (s *Service) SetPanelEntryLock(ctx context.Context, festSlug, eventSlug, ro
 	if err != nil {
 		return nil, err
 	}
-	n, err := s.repo.SetPanelEntryLock(ctx, roundID, panelID, entryID, locked, actorID)
+	if _, err := s.repo.GetRoundByID(ctx, ev.ID, roundID); err != nil {
+		return nil, err
+	}
+	n, err := s.repo.SetPanelEntryLock(ctx, fest.ID, ev.ID, roundID, panelID, entryID, locked, actorID)
 	if err != nil {
 		return nil, err
 	}

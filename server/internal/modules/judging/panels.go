@@ -98,8 +98,12 @@ func (s *Service) DeletePanel(ctx context.Context, festSlug, eventSlug, roundID,
 	if err != nil {
 		return err
 	}
-	if _, err := s.repo.GetRoundByID(ctx, ev.ID, roundID); err != nil {
+	round, err := s.repo.GetRoundByID(ctx, ev.ID, roundID)
+	if err != nil {
 		return err
+	}
+	if round.ScoresLocked {
+		return ErrScoresLocked
 	}
 	if err := s.repo.DeletePanel(ctx, roundID, panelID); err != nil {
 		return err

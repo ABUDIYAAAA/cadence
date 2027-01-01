@@ -34,6 +34,7 @@ type FestAudienceReader interface {
 // EventAudienceReader is the consumer-defined seam through which chat inspects event participants,
 // organisers, and POCs without querying events tables directly.
 type EventAudienceReader interface {
+	EventBelongsToFest(ctx context.Context, festID, eventID string) (bool, error)
 	IsUserInEvent(ctx context.Context, festID, eventID, userID string) (bool, error)
 	IsConfirmedParticipant(ctx context.Context, eventID, userID string) (bool, error)
 	IsEventOrganiser(ctx context.Context, festID, eventID, userID string) (bool, error)

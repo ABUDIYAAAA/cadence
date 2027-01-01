@@ -105,6 +105,29 @@ func (r *Repository) ListMembers(ctx context.Context, festID string, limit, offs
 	return out, nil
 }
 
+// ValidateAssignableRole checks that roleID belongs to festID, is not the owner role,
+// and (for non-owners) is dominated by caller.
+func (r *Repository) ValidateAssignableRole(ctx context.Context, festID, roleID string, caller *MemberAccess) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin validate assignable role tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	groups, err := validateAssignableGroupsTx(ctx, tx, festID, []string{roleID})
+	if err != nil {
+		return err
+	}
+	if caller != nil && !caller.IsOwner {
+		for _, g := range groups {
+			if err := ensureCallerDominatesRoleTx(ctx, tx, g.ID, g.IsOrganiser, caller); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // GetSystemGroupID returns the ID of a built-in system permission group (e.g. participant, judge)
 // belonging to festID.
 func (r *Repository) GetSystemGroupID(ctx context.Context, festID, groupName string) (string, error) {

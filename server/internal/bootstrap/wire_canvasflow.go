@@ -63,6 +63,7 @@ func NewCanvasFlowService(
 	).WithAutoSyncHooks(canvasflow.AutoSyncHooks{
 		FestSlugByID:       festsRepo.GetSlugByID,
 		EventBelongsToFest: eventsRepo.EventBelongsToFest,
+		IsUserInTeam:       eventsRepo.IsUserMemberOfTeam,
 		AddFestMember: func(hookCtx context.Context, festSlug, actorUserID, email, name, roleID string) (*string, error) {
 			var groupIDs []string
 			if roleID != "" {

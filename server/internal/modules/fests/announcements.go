@@ -285,15 +285,64 @@ func (s *Service) canPublishFestAnnouncements(access *MemberAccess) bool {
 	return access.HasPermission(PermFestUpdate) || access.HasPermission(PermFestEventsUpdate)
 }
 
+func (r *Repository) listMemberGroupIDs(ctx context.Context, memberID string) (map[string]struct{}, error) {
+	out := make(map[string]struct{})
+	if memberID == "" {
+		return out, nil
+	}
+	rows, err := r.db.Query(ctx, `SELECT group_id::text FROM fest_member_groups WHERE member_id = $1::uuid`, memberID)
+	if err != nil {
+		return nil, fmt.Errorf("list member group ids: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var gid string
+		if err := rows.Scan(&gid); err != nil {
+			return nil, fmt.Errorf("scan member group id: %w", err)
+		}
+		out[gid] = struct{}{}
+	}
+	return out, rows.Err()
+}
+
+func filterAnnouncementsByRoleIDs(items []Announcement, callerRoleIDs map[string]struct{}) []Announcement {
+	out := make([]Announcement, 0, len(items))
+	for _, a := range items {
+		if len(a.TargetRoleIDs) == 0 {
+			out = append(out, a)
+			continue
+		}
+		for _, rid := range a.TargetRoleIDs {
+			if _, ok := callerRoleIDs[rid]; ok {
+				out = append(out, a)
+				break
+			}
+		}
+	}
+	return out
+}
+
 func (s *Service) ListFestAnnouncements(ctx context.Context, festSlug, userID string) ([]Announcement, error) {
 	fest, access, err := s.GetFestWithAccess(ctx, festSlug, userID)
 	if err != nil {
 		return nil, err
 	}
-	if access == nil {
+	if access == nil || !CanViewFest(fest, access) {
 		return nil, ErrForbidden
 	}
-	return s.repo.ListFestAnnouncements(ctx, fest.ID, !s.canPublishFestAnnouncements(access))
+	canManage := s.canPublishFestAnnouncements(access)
+	items, err := s.repo.ListFestAnnouncements(ctx, fest.ID, !canManage)
+	if err != nil {
+		return nil, err
+	}
+	if canManage || access.IsOwner {
+		return items, nil
+	}
+	roleIDs, err := s.repo.listMemberGroupIDs(ctx, access.MemberID)
+	if err != nil {
+		return nil, err
+	}
+	return filterAnnouncementsByRoleIDs(items, roleIDs), nil
 }
 
 func (s *Service) ListPendingFestAnnouncements(ctx context.Context, festSlug, userID string) ([]Announcement, error) {
@@ -301,7 +350,7 @@ func (s *Service) ListPendingFestAnnouncements(ctx context.Context, festSlug, us
 	if err != nil {
 		return nil, err
 	}
-	if !s.canPublishFestAnnouncements(access) {
+	if !CanViewFest(fest, access) || !s.canPublishFestAnnouncements(access) {
 		return nil, ErrForbidden
 	}
 	return s.repo.ListPendingFestAnnouncements(ctx, fest.ID)
@@ -312,7 +361,7 @@ func (s *Service) CreateFestAnnouncement(ctx context.Context, festSlug, userID s
 	if err != nil {
 		return nil, err
 	}
-	if access == nil {
+	if access == nil || !CanViewFest(fest, access) || (!access.IsOwner && !access.IsOrganiser && !s.canPublishFestAnnouncements(access)) {
 		return nil, ErrForbidden
 	}
 	title := strings.TrimSpace(req.Title)
@@ -364,7 +413,7 @@ func (s *Service) UpdateFestAnnouncement(ctx context.Context, festSlug, id, user
 	if err != nil {
 		return nil, err
 	}
-	if !s.canPublishFestAnnouncements(access) {
+	if !CanViewFest(fest, access) || !s.canPublishFestAnnouncements(access) {
 		return nil, ErrForbidden
 	}
 	existing, err := s.repo.GetFestAnnouncementByID(ctx, fest.ID, id)
@@ -420,7 +469,7 @@ func (s *Service) DeleteFestAnnouncement(ctx context.Context, festSlug, id, user
 	if err != nil {
 		return err
 	}
-	if !s.canPublishFestAnnouncements(access) {
+	if !CanViewFest(fest, access) || !s.canPublishFestAnnouncements(access) {
 		return ErrForbidden
 	}
 	return s.repo.DeleteFestAnnouncement(ctx, fest.ID, id)
@@ -431,7 +480,7 @@ func (s *Service) ApproveFestAnnouncement(ctx context.Context, festSlug, id, use
 	if err != nil {
 		return nil, err
 	}
-	if !s.canPublishFestAnnouncements(access) {
+	if !CanViewFest(fest, access) || !s.canPublishFestAnnouncements(access) {
 		return nil, ErrForbidden
 	}
 	existing, err := s.repo.GetFestAnnouncementByID(ctx, fest.ID, id)
@@ -461,7 +510,7 @@ func (s *Service) RejectFestAnnouncement(ctx context.Context, festSlug, id, user
 	if err != nil {
 		return nil, err
 	}
-	if !s.canPublishFestAnnouncements(access) {
+	if !CanViewFest(fest, access) || !s.canPublishFestAnnouncements(access) {
 		return nil, ErrForbidden
 	}
 	existing, err := s.repo.GetFestAnnouncementByID(ctx, fest.ID, id)

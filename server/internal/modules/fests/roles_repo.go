@@ -187,6 +187,9 @@ func (r *Repository) UpdateRole(
 	if g.IsSystem && g.Name == SystemGroupOwner {
 		return nil, ErrOwnerGroupProtected
 	}
+	if g.IsSystem && name != nil && strings.TrimSpace(*name) != g.Name {
+		return nil, ErrOwnerGroupProtected
+	}
 
 	// Non-owners cannot modify a role that currently holds organiser status or permissions they lack.
 	if callerAccess != nil && !callerAccess.IsOwner {
@@ -297,7 +300,7 @@ func (r *Repository) DeleteRole(ctx context.Context, fest *Fest, callerAccess *M
 		}
 		return fmt.Errorf("lock fest role for delete: %w", err)
 	}
-	if isSystem && name == SystemGroupOwner {
+	if isSystem {
 		return ErrOwnerGroupProtected
 	}
 	if callerAccess != nil && !callerAccess.IsOwner {

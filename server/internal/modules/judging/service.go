@@ -129,7 +129,8 @@ func (s *Service) authorizePanelRead(ctx context.Context, festSlug, eventSlug, r
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	if _, err := s.repo.GetRoundByID(ctx, ev.ID, roundID); err != nil {
+	round, err := s.repo.GetRoundByID(ctx, ev.ID, roundID)
+	if err != nil {
 		return nil, nil, nil, err
 	}
 	panel, err := s.repo.GetPanelByID(ctx, roundID, panelID)
@@ -143,6 +144,11 @@ func (s *Service) authorizePanelRead(ctx context.Context, festSlug, eventSlug, r
 		if ok, oErr := s.isEventOrganiser(ctx, fest.ID, ev.ID, userID); oErr == nil && ok {
 			return fest, ev, panel, nil
 		}
+	}
+	// Judges must still hold fest.judging.score (closes stale judging_panel_judges rows)
+	// and may not view draft rounds.
+	if round.Status == RoundStatusDraft || !access.HasPermission(fests.PermFestJudgingScore) {
+		return nil, nil, nil, ErrForbidden
 	}
 	if ok, jErr := s.repo.IsJudgeOnPanel(ctx, panel.ID, userID); jErr == nil && ok {
 		return fest, ev, panel, nil

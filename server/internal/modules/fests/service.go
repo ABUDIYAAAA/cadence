@@ -550,6 +550,11 @@ func (s *Service) ClaimPendingMemberships(ctx context.Context, userID, email str
 	return err
 }
 
+// ValidateAssignableRole verifies that roleID belongs to festID, is not owner, and is dominated by caller.
+func (s *Service) ValidateAssignableRole(ctx context.Context, festID, roleID string, caller *MemberAccess) error {
+	return s.repo.ValidateAssignableRole(ctx, festID, roleID, caller)
+}
+
 // Authorize resolves a fest by slug and verifies that userID holds requiredPerm
 // (also enforcing draft/archived visibility preferences for non-organisers).
 func (s *Service) Authorize(ctx context.Context, slug, userID, requiredPerm string) (*Fest, *MemberAccess, error) {

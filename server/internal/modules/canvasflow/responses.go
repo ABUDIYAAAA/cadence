@@ -32,7 +32,7 @@ func (s *Service) UpdateResponseShortlist(ctx context.Context, festSlug, formID,
 }
 
 func (s *Service) RetryResponseSync(ctx context.Context, festSlug, formID, responseID, userID string) (*ResponseRecord, error) {
-	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestFormsManage)
+	fest, access, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestFormsManage)
 	if err != nil {
 		return nil, err
 	}
@@ -40,11 +40,14 @@ func (s *Service) RetryResponseSync(ctx context.Context, festSlug, formID, respo
 	if err != nil {
 		return nil, err
 	}
+	if err := s.authorizeAutoSyncConfig(ctx, fest.ID, access, form.AutoSyncAction, form.FieldMappings.RoleID); err != nil {
+		return nil, err
+	}
 	rec, err := s.repo.GetResponseByID(ctx, fest.ID, formID, responseID)
 	if err != nil {
 		return nil, err
 	}
-	s.runAutoSync(ctx, form, rec)
+	s.runAutoSyncWithActor(ctx, form, rec, userID)
 	return s.repo.GetResponseByID(ctx, fest.ID, formID, responseID)
 }
 
@@ -98,7 +101,37 @@ func (s *Service) ConfirmSubmission(ctx context.Context, festSlug, formID, userI
 	if remote == nil {
 		return nil, ErrResponseNotFound
 	}
+	if err := verifySubmissionOwnership(form.AccessMode, userID, remote.ExternalID); err != nil {
+		return nil, err
+	}
 	return s.persistAndAutoSync(ctx, form, remote)
+}
+
+func verifySubmissionOwnership(accessMode, userID string, externalID *string) error {
+	if accessMode == AccessModePublic {
+		return nil
+	}
+	if userID == "" {
+		return ErrSignInRequired
+	}
+	extUserID, extTeamID := parseExternalID(externalID)
+	switch accessMode {
+	case AccessModeSignedIn, AccessModeOrganisers:
+		if extUserID == nil || *extUserID != userID {
+			return ErrForbidden
+		}
+		return nil
+	case AccessModeTeam:
+		if extUserID != nil && *extUserID == userID {
+			return nil
+		}
+		if extTeamID != nil && *extTeamID != "" {
+			return nil
+		}
+		return ErrForbidden
+	default:
+		return ErrForbidden
+	}
 }
 
 // SyncFormResponses pulls all responses for a single form on demand (ideal when webhooks are
@@ -216,6 +249,14 @@ func (s *Service) persistAndAutoSync(ctx context.Context, form *Form, remote *Re
 }
 
 func (s *Service) runAutoSync(ctx context.Context, form *Form, rec *ResponseRecord) {
+	actorID := ""
+	if form.CreatedBy != nil {
+		actorID = *form.CreatedBy
+	}
+	s.runAutoSyncWithActor(ctx, form, rec, actorID)
+}
+
+func (s *Service) runAutoSyncWithActor(ctx context.Context, form *Form, rec *ResponseRecord, actorID string) {
 	if form.AutoSyncAction == "" || form.AutoSyncAction == AutoSyncNone {
 		return
 	}
@@ -230,11 +271,6 @@ func (s *Service) runAutoSync(ctx context.Context, form *Form, rec *ResponseReco
 	}
 	if name == "" {
 		name = strings.Split(email, "@")[0]
-	}
-
-	actorID := ""
-	if form.CreatedBy != nil {
-		actorID = *form.CreatedBy
 	}
 
 	resolvedUserID, syncErr := s.executeAutoSyncHook(ctx, form, actorID, email, name)

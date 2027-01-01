@@ -14,10 +14,13 @@ import (
 type FestMemberIDReader func(ctx context.Context, festID, userID string) (string, error)
 
 // EventTeamRosterReader resolves a user's team and full roster via the events owner seam.
-type EventTeamRosterReader func(ctx context.Context, eventID, userID string) (teamID, teamName string, memberUserIDs []string, found bool, err error)
+type EventTeamRosterReader func(ctx context.Context, festID, eventID, userID string) (teamID, teamName string, memberUserIDs []string, found bool, err error)
 
-// EventTeamsReader lists all teams and their member user IDs for an event via the events owner seam.
-type EventTeamsReader func(ctx context.Context, eventID string) ([]EventTeamRoster, error)
+// EventTeamsReader lists all teams and their member user IDs for a fest-scoped event via the events owner seam.
+type EventTeamsReader func(ctx context.Context, festID, eventID string) ([]EventTeamRoster, error)
+
+// EventOwnershipChecker reports whether eventID belongs to festID.
+type EventOwnershipChecker func(ctx context.Context, festID, eventID string) (bool, error)
 
 // EventTeamRoster is the narrow team + members snapshot used by check-in gate analytics.
 type EventTeamRoster struct {
@@ -34,6 +37,7 @@ type Service struct {
 	memberIDReader  FestMemberIDReader
 	teamRosterFn    EventTeamRosterReader
 	eventTeamsFn    EventTeamsReader
+	eventBelongsFn  EventOwnershipChecker
 }
 
 func NewService(repo *Repository, festsSvc *fests.Service, signer *TicketSigner) *Service {
@@ -53,6 +57,25 @@ func (s *Service) WithEventTeamReaders(findFn EventTeamRosterReader, listFn Even
 	s.teamRosterFn = findFn
 	s.eventTeamsFn = listFn
 	return s
+}
+
+func (s *Service) WithEventOwnershipChecker(fn EventOwnershipChecker) *Service {
+	s.eventBelongsFn = fn
+	return s
+}
+
+func (s *Service) validateGateEventInFest(ctx context.Context, festID string, eventID *string) error {
+	if eventID == nil || strings.TrimSpace(*eventID) == "" {
+		return nil
+	}
+	if s.eventBelongsFn == nil {
+		return ErrTeamEventRequired
+	}
+	ok, err := s.eventBelongsFn(ctx, festID, strings.TrimSpace(*eventID))
+	if err != nil || !ok {
+		return ErrForbidden
+	}
+	return nil
 }
 
 func (s *Service) getMemberID(ctx context.Context, festID, userID string) (string, error) {
@@ -157,6 +180,9 @@ func (s *Service) CreateGate(ctx context.Context, festSlug, userID string, req C
 			return nil, err
 		}
 	}
+	if err := s.validateGateEventInFest(ctx, fest.ID, req.EventID); err != nil {
+		return nil, err
+	}
 
 	isActive := true
 	if req.IsActive != nil {
@@ -229,6 +255,9 @@ func (s *Service) UpdateGate(ctx context.Context, festSlug, gateID, userID strin
 	}
 	if existing.ScanMode == ScanModeTeamLeader && (existing.EventID == nil || *existing.EventID == "") {
 		return nil, ErrTeamEventRequired
+	}
+	if err := s.validateGateEventInFest(ctx, fest.ID, existing.EventID); err != nil {
+		return nil, err
 	}
 	if req.RequiresGateID != nil {
 		if strings.TrimSpace(*req.RequiresGateID) == "" {
@@ -406,7 +435,7 @@ func (s *Service) ScanTicket(ctx context.Context, festSlug, gateID, scannerUserI
 			return nil, ErrNotInTeam
 		}
 		var found bool
-		teamID, teamName, memberUserIDs, found, err = s.teamRosterFn(ctx, *gate.EventID, payload.UserID)
+		teamID, teamName, memberUserIDs, found, err = s.teamRosterFn(ctx, gate.FestID, *gate.EventID, payload.UserID)
 		if err != nil {
 			return nil, err
 		}
@@ -423,11 +452,15 @@ func (s *Service) ScanTicket(ctx context.Context, festSlug, gateID, scannerUserI
 			Members:  make([]ScanMemberOutcome, 0, len(memberUserIDs)),
 		}
 		for _, uid := range memberUserIDs {
-			var mPtr *string
-			if mID, mErr := s.getMemberID(ctx, fest.ID, uid); mErr == nil {
-				mCopy := mID
-				mPtr = &mCopy
+			mID, mErr := s.getMemberID(ctx, fest.ID, uid)
+			if mErr != nil || mID == "" {
+				continue
 			}
+			if err := s.checkPrerequisite(ctx, gate, uid); err != nil {
+				return nil, err
+			}
+			mCopy := mID
+			mPtr := &mCopy
 			outcome, err := s.repo.RecordSingleCheckin(ctx, fest.ID, gate.ID, uid, mPtr, &teamID, &scannerPtr, MethodTeamLeader)
 			if err != nil {
 				return nil, err
@@ -596,7 +629,7 @@ func (s *Service) GateAnalytics(ctx context.Context, festSlug, gateID, userID st
 		return nil, err
 	}
 	if s.eventTeamsFn != nil && gate.EventID != nil && *gate.EventID != "" {
-		rosters, rErr := s.eventTeamsFn(ctx, *gate.EventID)
+		rosters, rErr := s.eventTeamsFn(ctx, gate.FestID, *gate.EventID)
 		if rErr != nil {
 			return nil, rErr
 		}

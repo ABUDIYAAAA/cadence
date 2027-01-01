@@ -335,6 +335,21 @@ func (r *Repository) CreateMessage(ctx context.Context, msg Message, attachments
 		msg.MentionedRoleIDs = []string{}
 	}
 
+	if msg.ReplyToID != nil && strings.TrimSpace(*msg.ReplyToID) != "" {
+		var replyExists bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS(
+				SELECT 1 FROM chat_messages
+				WHERE id = $1::uuid AND channel_id = $2::uuid AND deleted_at IS NULL
+			)
+		`, strings.TrimSpace(*msg.ReplyToID), msg.ChannelID).Scan(&replyExists); err != nil {
+			return nil, fmt.Errorf("validate reply_to_id: %w", err)
+		}
+		if !replyExists {
+			return nil, ErrMessageNotFound
+		}
+	}
+
 	err = tx.QueryRow(ctx, `
 		INSERT INTO chat_messages (
 			channel_id, author_id, reply_to_id, body,
@@ -560,14 +575,15 @@ func (r *Repository) hydrateMessages(ctx context.Context, msgs []Message, viewer
 		rRows.Close()
 	}
 
-	// Reply previews
+	// Reply previews (strictly scoped to the same channel to prevent cross-channel/cross-fest disclosure)
 	if len(replyIDs) > 0 {
+		channelID := msgs[0].ChannelID
 		pRows, err := r.db.Query(ctx, `
 			SELECT m.id, m.author_id, COALESCE(u.name, ''), m.body, (m.deleted_at IS NOT NULL)
 			FROM chat_messages m
 			LEFT JOIN users u ON u.id = m.author_id
-			WHERE m.id = ANY($1::uuid[])
-		`, replyIDs)
+			WHERE m.id = ANY($1::uuid[]) AND m.channel_id = $2::uuid
+		`, replyIDs, channelID)
 		if err == nil {
 			previews := make(map[string]*ReplyPreview, len(replyIDs))
 			for pRows.Next() {
@@ -644,7 +660,19 @@ func (r *Repository) SoftDeleteMessage(ctx context.Context, channelID, messageID
 	return err
 }
 
-func (r *Repository) SetReaction(ctx context.Context, messageID, userID, emoji string, add bool) error {
+func (r *Repository) SetReaction(ctx context.Context, channelID, messageID, userID, emoji string, add bool) error {
+	var exists bool
+	if err := r.db.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM chat_messages
+			WHERE id = $1::uuid AND channel_id = $2::uuid AND deleted_at IS NULL
+		)
+	`, messageID, channelID).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		return ErrMessageNotFound
+	}
 	if add {
 		_, err := r.db.Exec(ctx, `
 			INSERT INTO chat_message_reactions (message_id, user_id, emoji)

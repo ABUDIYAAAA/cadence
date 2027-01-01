@@ -616,7 +616,7 @@ func (r *Repository) UpdateBudgetItem(ctx context.Context, b BudgetItem) (*Budge
 		SET title = $3, entry_type = $4, amount = $5, reason = $6, proof_url = $7,
 		    status = $8, review_comment = $9, reviewed_by = $10::uuid, reviewed_at = $11,
 		    pnl_entry_id = $12::uuid, updated_at = CURRENT_TIMESTAMP
-		WHERE guest_id = $1::uuid AND id = $2::uuid
+		WHERE guest_id = $1::uuid AND id = $2::uuid AND status <> 'approved'
 	`, b.GuestID, b.ID, b.Title, b.EntryType, b.Amount, b.Reason, b.ProofURL,
 		b.Status, b.ReviewComment, b.ReviewedBy, b.ReviewedAt, b.PnLEntryID,
 	)
@@ -624,18 +624,18 @@ func (r *Repository) UpdateBudgetItem(ctx context.Context, b BudgetItem) (*Budge
 		return nil, fmt.Errorf("update guest budget item: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
-		return nil, ErrBudgetItemNotFound
+		return nil, ErrBudgetAlreadyApproved
 	}
 	return r.GetBudgetItemByID(ctx, b.GuestID, b.ID)
 }
 
 func (r *Repository) DeleteBudgetItem(ctx context.Context, guestID, itemID string) error {
-	tag, err := r.db.Exec(ctx, `DELETE FROM hospitality_budget_items WHERE guest_id = $1::uuid AND id = $2::uuid`, guestID, itemID)
+	tag, err := r.db.Exec(ctx, `DELETE FROM hospitality_budget_items WHERE guest_id = $1::uuid AND id = $2::uuid AND status <> 'approved'`, guestID, itemID)
 	if err != nil {
 		return fmt.Errorf("delete guest budget item: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
-		return ErrBudgetItemNotFound
+		return ErrBudgetAlreadyApproved
 	}
 	return nil
 }

@@ -87,12 +87,14 @@ func (c *Client) sendEnvelope(env Envelope) {
 func (c *Client) closeSlowOrEvicted(code int, reason string) {
 	c.closeOnce.Do(func() {
 		close(c.closed)
-		_ = c.conn.WriteControl(
-			websocket.CloseMessage,
-			websocket.FormatCloseMessage(code, reason),
-			time.Now().Add(2*time.Second),
-		)
-		_ = c.conn.Close()
+		if c.conn != nil {
+			_ = c.conn.WriteControl(
+				websocket.CloseMessage,
+				websocket.FormatCloseMessage(code, reason),
+				time.Now().Add(2*time.Second),
+			)
+			_ = c.conn.Close()
+		}
 	})
 }
 

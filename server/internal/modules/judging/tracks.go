@@ -355,7 +355,7 @@ func (s *Service) AssignTracksFromForm(ctx context.Context, festSlug, eventSlug,
 			targetTrackID, ok = trackByName[normTrack]
 		}
 		if !ok {
-			res.Unmatched = append(res.Unmatched, UnmatchedImportRow{Row: idx + 1, Value: rawTrack, Reason: "track value did not match any event track"})
+			res.Unmatched = append(res.Unmatched, UnmatchedImportRow{Row: idx + 1, Value: resp.ID, Reason: "track value did not match any event track"})
 			continue
 		}
 

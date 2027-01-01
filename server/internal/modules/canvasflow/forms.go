@@ -163,15 +163,40 @@ func (s *Service) validateEventInFest(ctx context.Context, festID string, eventI
 	return nil
 }
 
+func (s *Service) authorizeAutoSyncConfig(ctx context.Context, festID string, access *fests.MemberAccess, action, roleID string) error {
+	norm := strings.ToLower(strings.TrimSpace(action))
+	if norm == "" || norm == AutoSyncNone {
+		return nil
+	}
+	if access == nil {
+		return ErrForbidden
+	}
+	if !access.HasPermission(fests.PermFestMembersAdd) {
+		return ErrForbidden
+	}
+	if norm == AutoSyncAddFestMember && strings.TrimSpace(roleID) != "" && !access.IsOwner {
+		if s.festsSvc == nil {
+			return ErrForbidden
+		}
+		if err := s.festsSvc.ValidateAssignableRole(ctx, festID, strings.TrimSpace(roleID), access); err != nil {
+			return ErrForbidden
+		}
+	}
+	return nil
+}
+
 func (s *Service) CreateOrAttachForm(ctx context.Context, festSlug, userID string, req CreateOrAttachFormRequest) (*Form, error) {
 	if !s.IsConfigured() {
 		return nil, ErrNotConfigured
 	}
-	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestFormsManage)
+	fest, access, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestFormsManage)
 	if err != nil {
 		return nil, err
 	}
 	if err := validateFormConfig(req.Purpose, req.AccessMode, req.AutoSyncAction); err != nil {
+		return nil, err
+	}
+	if err := s.authorizeAutoSyncConfig(ctx, fest.ID, access, req.AutoSyncAction, req.FieldMappings.RoleID); err != nil {
 		return nil, err
 	}
 	if err := s.validateEventInFest(ctx, fest.ID, req.EventID); err != nil {
@@ -280,7 +305,7 @@ func (s *Service) CreateOrAttachForm(ctx context.Context, festSlug, userID strin
 }
 
 func (s *Service) UpdateForm(ctx context.Context, festSlug, formID, userID string, req UpdateFormRequest) (*Form, error) {
-	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestFormsManage)
+	fest, access, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestFormsManage)
 	if err != nil {
 		return nil, err
 	}
@@ -288,6 +313,8 @@ func (s *Service) UpdateForm(ctx context.Context, festSlug, formID, userID strin
 	if err != nil {
 		return nil, err
 	}
+	prevAction := existing.AutoSyncAction
+	prevRoleID := existing.FieldMappings.RoleID
 	if req.Title != nil && strings.TrimSpace(*req.Title) != "" {
 		existing.Title = strings.TrimSpace(*req.Title)
 	}
@@ -327,6 +354,15 @@ func (s *Service) UpdateForm(ctx context.Context, festSlug, formID, userID strin
 	}
 	if req.FieldMappings != nil {
 		existing.FieldMappings = *req.FieldMappings
+	}
+	autoSyncChanged := existing.AutoSyncAction != prevAction || existing.FieldMappings.RoleID != prevRoleID
+	if autoSyncChanged {
+		if err := s.authorizeAutoSyncConfig(ctx, fest.ID, access, existing.AutoSyncAction, existing.FieldMappings.RoleID); err != nil {
+			return nil, err
+		}
+		// Bind subsequent auto-sync executions to the actor who last configured auto-sync (prevents confused deputy).
+		actor := userID
+		existing.CreatedBy = &actor
 	}
 	updated, err := s.repo.UpdateForm(ctx, *existing)
 	if err != nil {
@@ -405,6 +441,13 @@ func (s *Service) CreateFillLink(ctx context.Context, festSlug, formID, userID, 
 		}
 		if teamID == "" {
 			return nil, ErrTeamRequired
+		}
+		if s.hooks.IsUserInTeam == nil {
+			return nil, ErrForbidden
+		}
+		inTeam, tErr := s.hooks.IsUserInTeam(ctx, fest.ID, form.EventID, teamID, userID)
+		if tErr != nil || !inTeam {
+			return nil, ErrForbidden
 		}
 		externalID = "t:" + teamID
 	case AccessModeOrganisers:

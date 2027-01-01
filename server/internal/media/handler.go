@@ -82,6 +82,11 @@ func sanitizePublicMediaKey(raw string) (string, string, bool, bool) {
 	if !strings.HasPrefix(cleaned, "fests/") {
 		return "", "", false, false
 	}
+	// Event document uploads (/files/) may belong to draft or allowlist-restricted events
+	// and must never be served unauthenticated with public immutable caching.
+	if strings.Contains(cleaned, "/files/") {
+		return "", "", false, false
+	}
 	ext := strings.ToLower(path.Ext(cleaned))
 	spec, ok := publicMediaTypes[ext]
 	if !ok {

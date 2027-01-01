@@ -318,13 +318,13 @@ func (r *Repository) UpdateForm(ctx context.Context, f Form) (*Form, error) {
 	err = r.db.QueryRow(ctx, `
 		UPDATE canvasflow_forms
 		SET title = $3, event_id = $4, purpose = $5, access_mode = $6, is_active = $7,
-		    deadline = $8, auto_sync_action = $9, field_mappings_json = $10, updated_at = CURRENT_TIMESTAMP
+		    deadline = $8, auto_sync_action = $9, field_mappings_json = $10, created_by = $11, updated_at = CURRENT_TIMESTAMP
 		WHERE fest_id = $1::uuid AND id = $2::uuid
 		RETURNING id, fest_id, event_id, connection_id, remote_form_id, title, builder_url,
 		          purpose, access_mode, is_active, deadline, schema_json, schema_synced_at,
 		          auto_sync_action, field_mappings_json, created_by, created_at, updated_at
 	`, f.FestID, f.ID, f.Title, f.EventID, f.Purpose, f.AccessMode, f.IsActive,
-		f.Deadline, f.AutoSyncAction, mappingsRaw,
+		f.Deadline, f.AutoSyncAction, mappingsRaw, f.CreatedBy,
 	).Scan(
 		&out.ID, &out.FestID, &out.EventID, &out.ConnectionID, &out.RemoteFormID, &out.Title, &out.BuilderURL,
 		&out.Purpose, &out.AccessMode, &out.IsActive, &out.Deadline, &out.SchemaJSON, &out.SchemaSyncedAt,

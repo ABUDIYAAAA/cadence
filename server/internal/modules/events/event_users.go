@@ -327,6 +327,11 @@ func (s *Service) AddEventUser(ctx context.Context, festSlug, eventSlug, userID 
 	if err != nil {
 		return nil, err
 	}
+	if req.ConfirmAddToFest {
+		if _, _, permErr := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestMembersAdd); permErr != nil {
+			return nil, ErrForbidden
+		}
+	}
 	email, err := normalizeImportEmail(req.Email)
 	if err != nil {
 		return nil, ErrInvalidAllowedEmail
@@ -369,6 +374,11 @@ func (s *Service) ImportEventUsers(ctx context.Context, festSlug, eventSlug, use
 	fest, ev, err := s.authorizeEventManager(ctx, festSlug, eventSlug, userID, fests.PermFestEventsUpdate)
 	if err != nil {
 		return nil, err
+	}
+	if req.ConfirmAddToFest {
+		if _, _, permErr := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestMembersAdd); permErr != nil {
+			return nil, ErrForbidden
+		}
 	}
 	if len(req.Users) == 0 {
 		return nil, ErrInvalidImportPayload

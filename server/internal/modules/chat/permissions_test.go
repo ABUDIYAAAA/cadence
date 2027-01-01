@@ -72,6 +72,10 @@ func contains(list []string, target string) bool {
 	return false
 }
 
+func (e fakeEventAudience) EventBelongsToFest(_ context.Context, _, _ string) (bool, error) {
+	return true, nil
+}
+
 func (e fakeEventAudience) IsUserInEvent(_ context.Context, _, eventID, userID string) (bool, error) {
 	return contains(e.audience[eventID], userID), nil
 }

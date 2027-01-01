@@ -392,7 +392,17 @@ func (s *Service) UpdateAnnouncement(ctx context.Context, festSlug, eventSlug, a
 		existing.Attachments = normalizeAnnouncementAttachments(*req.Attachments)
 	}
 
-	if req.Publish && !wasPublished {
+	if wasPublished {
+		if _, _, festPermErr := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestEventsUpdate); festPermErr != nil {
+			// Event-only organisers editing a published announcement must re-enter the approval queue.
+			now := time.Now().UTC()
+			existing.Status = AnnouncementStatusPendingApproval
+			existing.ApprovedBy = nil
+			existing.ApprovedAt = nil
+			existing.PublishedAt = nil
+			existing.RequestedAt = &now
+		}
+	} else if req.Publish {
 		_, _, festPermErr := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestEventsUpdate)
 		now := time.Now().UTC()
 		if festPermErr == nil {

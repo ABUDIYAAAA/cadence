@@ -73,11 +73,119 @@ func NewHub(cfg HubConfig, broker Broker) *Hub {
 	}
 }
 
+const (
+	controlTopic         = "__control__"
+	controlActionRevoke  = "revoke_topic"
+	controlActionDisconn = "disconnect_user"
+)
+
+type controlMessage struct {
+	Action string `json:"action"`
+	UserID string `json:"user_id"`
+	Topic  string `json:"topic,omitempty"`
+}
+
 // StartBroker starts listening for cross-node Pub/Sub messages until ctx is cancelled.
 func (h *Hub) StartBroker(ctx context.Context) {
 	go h.broker.Run(ctx, func(topic string, payload []byte) {
+		if topic == controlTopic {
+			h.handleControlMessage(payload)
+			return
+		}
 		h.publishLocal(topic, payload)
 	})
+}
+
+func (h *Hub) handleControlMessage(payload []byte) {
+	var msg controlMessage
+	if err := json.Unmarshal(payload, &msg); err != nil {
+		return
+	}
+	switch msg.Action {
+	case controlActionRevoke:
+		h.revokeUserTopicLocal(msg.UserID, msg.Topic)
+	case controlActionDisconn:
+		h.disconnectUserLocal(msg.UserID)
+	}
+}
+
+// RevokeUserTopic immediately unsubscribes all of userID's active connections from topic
+// locally and broadcasts the revocation to peer nodes via the broker.
+func (h *Hub) RevokeUserTopic(ctx context.Context, userID, topic string) {
+	if userID == "" || topic == "" {
+		return
+	}
+	h.revokeUserTopicLocal(userID, topic)
+	if h.broker != nil {
+		if raw, err := json.Marshal(controlMessage{Action: controlActionRevoke, UserID: userID, Topic: topic}); err == nil {
+			_ = h.broker.Publish(ctx, controlTopic, raw)
+		}
+	}
+}
+
+func (h *Hub) revokeUserTopicLocal(userID, topic string) {
+	var removed bool
+	h.mu.Lock()
+	if userConns := h.byUser[userID]; len(userConns) > 0 {
+		members := h.topics[topic]
+		for _, c := range userConns {
+			if _, ok := c.topics[topic]; ok {
+				delete(c.topics, topic)
+				removed = true
+			}
+			if members != nil {
+				delete(members, c)
+			}
+		}
+		if members != nil && len(members) == 0 {
+			delete(h.topics, topic)
+		}
+	}
+	h.mu.Unlock()
+
+	if removed && strings.HasPrefix(topic, "fest:") {
+		h.schedulePresenceBroadcast(topic)
+	}
+}
+
+// DisconnectUser immediately closes all active WebSocket connections belonging to userID
+// locally and broadcasts the disconnect to peer nodes via the broker (e.g. on logout or session revoke).
+func (h *Hub) DisconnectUser(ctx context.Context, userID string) {
+	if userID == "" {
+		return
+	}
+	h.disconnectUserLocal(userID)
+	if h.broker != nil {
+		if raw, err := json.Marshal(controlMessage{Action: controlActionDisconn, UserID: userID}); err == nil {
+			_ = h.broker.Publish(ctx, controlTopic, raw)
+		}
+	}
+}
+
+func (h *Hub) disconnectUserLocal(userID string) {
+	var targets []*Client
+	var affectedFestTopics []string
+
+	h.mu.Lock()
+	if userConns := h.byUser[userID]; len(userConns) > 0 {
+		targets = append(targets, userConns...)
+		for _, c := range targets {
+			affectedFestTopics = append(affectedFestTopics, h.removeClientLocked(c)...)
+		}
+	}
+	active := len(h.clients)
+	h.mu.Unlock()
+
+	if len(targets) == 0 {
+		return
+	}
+	metrics.WSActiveConnections.Set(float64(active))
+	for _, c := range targets {
+		c.closeSlowOrEvicted(websocket.ClosePolicyViolation, "session revoked")
+	}
+	for _, topic := range affectedFestTopics {
+		h.schedulePresenceBroadcast(topic)
+	}
 }
 
 // Register adds a client to the hub, enforcing global and per-user caps (evicting oldest user conn).
@@ -90,17 +198,15 @@ func (h *Hub) Register(c *Client) error {
 		return ErrHubClosed
 	}
 
-	userList := h.byUser[c.userID]
 	// Evict oldest connections for this user if at or above per-user cap.
-	for len(userList) >= h.cfg.MaxConnsPerUser {
-		oldest := userList[0]
-		userList = userList[1:]
+	// Always re-read h.byUser[c.userID] because removeClientLocked compacts it in-place.
+	for len(h.byUser[c.userID]) >= h.cfg.MaxConnsPerUser {
+		oldest := h.byUser[c.userID][0]
 		h.removeClientLocked(oldest)
 		evicted = append(evicted, oldest)
 	}
 
 	if len(h.clients) >= h.cfg.MaxConns {
-		h.byUser[c.userID] = userList
 		h.mu.Unlock()
 		for _, old := range evicted {
 			old.closeSlowOrEvicted(websocket.CloseNormalClosure, "connection replaced")
@@ -109,7 +215,7 @@ func (h *Hub) Register(c *Client) error {
 	}
 
 	h.clients[c] = struct{}{}
-	h.byUser[c.userID] = append(userList, c)
+	h.byUser[c.userID] = append(h.byUser[c.userID], c)
 	active := len(h.clients)
 	h.mu.Unlock()
 

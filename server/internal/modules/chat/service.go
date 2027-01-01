@@ -135,6 +135,18 @@ func (s *Service) CreateChannel(ctx context.Context, festSlug, userID string, re
 	if scope == ScopeEvent && (req.EventID == nil || strings.TrimSpace(*req.EventID) == "") {
 		return nil, ErrEventIDRequired
 	}
+	if req.EventID != nil && strings.TrimSpace(*req.EventID) != "" {
+		if s.repo.eventAudience == nil {
+			return nil, ErrAudienceUnavailable
+		}
+		ok, evErr := s.repo.eventAudience.EventBelongsToFest(ctx, fest.ID, strings.TrimSpace(*req.EventID))
+		if evErr != nil {
+			return nil, evErr
+		}
+		if !ok {
+			return nil, ErrForbidden
+		}
+	}
 
 	slug := fests.NormalizeSlug(req.Slug)
 	if slug == "" {
@@ -254,6 +266,28 @@ func (s *Service) ReplaceRules(ctx context.Context, festSlug, channelID, userID 
 		if _, err := uuid.Parse(rule.TargetID); err != nil {
 			return nil, ErrInvalidRuleTarget
 		}
+		if rule.TargetType == RuleTargetEventParticipants || rule.TargetType == RuleTargetEventOrganisers {
+			if s.repo.eventAudience == nil {
+				return nil, ErrAudienceUnavailable
+			}
+			ok, evErr := s.repo.eventAudience.EventBelongsToFest(ctx, fest.ID, rule.TargetID)
+			if evErr != nil {
+				return nil, evErr
+			}
+			if !ok {
+				return nil, ErrForbidden
+			}
+		} else if rule.TargetType == RuleTargetRole {
+			var roleExists bool
+			if err := s.repo.db.QueryRow(ctx, `
+				SELECT EXISTS(SELECT 1 FROM fest_permission_groups WHERE id = $1::uuid AND fest_id = $2::uuid)
+			`, rule.TargetID, fest.ID).Scan(&roleExists); err != nil {
+				return nil, err
+			}
+			if !roleExists {
+				return nil, ErrForbidden
+			}
+		}
 	}
 	out, err := s.repo.ReplaceRules(ctx, channelID, rules)
 	if err == nil {
@@ -272,6 +306,16 @@ func (s *Service) UpsertMember(ctx context.Context, festSlug, channelID, actorID
 	}
 	if _, err := s.repo.GetChannelByID(ctx, fest.ID, channelID, false); err != nil {
 		return err
+	}
+	if s.repo.festAudience == nil {
+		return ErrAudienceUnavailable
+	}
+	isMember, err := s.repo.festAudience.IsMemberUser(ctx, fest.ID, req.UserID)
+	if err != nil {
+		return err
+	}
+	if !isMember {
+		return ErrForbidden
 	}
 	canRead, canSend, canMention := true, true, false
 	if req.CanRead != nil {
@@ -475,7 +519,7 @@ func (s *Service) SetReaction(ctx context.Context, festSlug, channelID, messageI
 	if err != nil {
 		return err
 	}
-	if err := s.repo.SetReaction(ctx, messageID, userID, emoji, add); err != nil {
+	if err := s.repo.SetReaction(ctx, channelID, messageID, userID, emoji, add); err != nil {
 		return err
 	}
 	updated, err := s.repo.GetMessageByID(ctx, channelID, messageID, userID)

@@ -95,6 +95,13 @@ func (s *Service) WithTaskFinanceSync(fn TaskFinanceSyncFunc) *Service {
 	return s
 }
 
+func canSyncTaskFinance(access *fests.MemberAccess) bool {
+	if access == nil {
+		return false
+	}
+	return access.HasPermission(fests.PermFestPnLCreate) || access.HasPermission(fests.PermFestPnLUpdate)
+}
+
 func (s *Service) isEventOrganiserForLink(ctx context.Context, festID string, linkedType, linkedID *string, userID string) (bool, error) {
 	if s.eventOrganiserChecker == nil || linkedType == nil || linkedID == nil || *linkedType == "" || *linkedID == "" {
 		return false, nil
@@ -183,7 +190,7 @@ func (s *Service) CreateTask(ctx context.Context, festSlug, userID string, req C
 	if err != nil {
 		return nil, err
 	}
-	if s.taskFinanceSync != nil && created.BudgetType != nil {
+	if s.taskFinanceSync != nil && created.BudgetType != nil && canSyncTaskFinance(access) {
 		s.taskFinanceSync(ctx, fest, created, userID, nil, "")
 	}
 	if s.taskAssignedNotifier != nil && len(created.Assignees) > 0 {
@@ -352,7 +359,9 @@ func (s *Service) UpdateTask(ctx context.Context, festSlug, taskID, userID strin
 		return nil, err
 	}
 	if s.taskFinanceSync != nil && res.BudgetType != nil {
-		s.taskFinanceSync(ctx, fest, res, userID, nil, "")
+		if _, callerAccess, aErr := s.festsSvc.GetFestWithAccess(ctx, festSlug, userID); aErr == nil && canSyncTaskFinance(callerAccess) {
+			s.taskFinanceSync(ctx, fest, res, userID, nil, "")
+		}
 	}
 	if req.HasAssignees && s.taskAssignedNotifier != nil && len(res.Assignees) > 0 {
 		added := make([]string, 0, len(res.Assignees))
@@ -455,6 +464,13 @@ func (s *Service) UpdateTaskFinance(ctx context.Context, festSlug, taskID, userI
 	fest, _, err := s.authorizeTaskAccess(ctx, festSlug, taskID, userID, fests.PermFestTasksUpdate, true)
 	if err != nil {
 		return nil, err
+	}
+	_, callerAccess, err := s.festsSvc.GetFestWithAccess(ctx, festSlug, userID)
+	if err != nil {
+		return nil, mapFestErr(err)
+	}
+	if !canSyncTaskFinance(callerAccess) {
+		return nil, ErrForbidden
 	}
 	updated, err := s.repo.UpdateTaskFinance(ctx, fest.ID, taskID, req.ActualAmount)
 	if err != nil {

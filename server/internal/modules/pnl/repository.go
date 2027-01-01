@@ -28,7 +28,7 @@ const entrySelectColumns = `
 
 const entryFromJoins = `
 	FROM fest_pnl_entries p
-	LEFT JOIN fest_members fm ON fm.id = p.incurred_by_member_id
+	LEFT JOIN fest_members fm ON fm.id = p.incurred_by_member_id AND fm.fest_id = p.fest_id
 	LEFT JOIN users u ON u.id = fm.user_id
 `
 
@@ -101,6 +101,33 @@ func (r *Repository) List(ctx context.Context, festID string, f ListFilter) ([]E
 		out = append(out, e)
 	}
 	return out, limit, offset, rows.Err()
+}
+
+// ValidateLinksInFest verifies that optional incurred_by_member_id and task_id belong to festID.
+func (r *Repository) ValidateLinksInFest(ctx context.Context, festID string, incurredByMemberID, taskID *string) error {
+	if incurredByMemberID != nil && strings.TrimSpace(*incurredByMemberID) != "" {
+		var exists bool
+		if err := r.db.QueryRow(ctx, `
+			SELECT EXISTS(SELECT 1 FROM fest_members WHERE id = $1::uuid AND fest_id = $2::uuid)
+		`, strings.TrimSpace(*incurredByMemberID), festID).Scan(&exists); err != nil {
+			return fmt.Errorf("validate incurred_by_member_id: %w", err)
+		}
+		if !exists {
+			return ErrForbidden
+		}
+	}
+	if taskID != nil && strings.TrimSpace(*taskID) != "" {
+		var exists bool
+		if err := r.db.QueryRow(ctx, `
+			SELECT EXISTS(SELECT 1 FROM fest_tasks WHERE id = $1::uuid AND fest_id = $2::uuid)
+		`, strings.TrimSpace(*taskID), festID).Scan(&exists); err != nil {
+			return fmt.Errorf("validate task_id: %w", err)
+		}
+		if !exists {
+			return ErrForbidden
+		}
+	}
+	return nil
 }
 
 func (r *Repository) GetByID(ctx context.Context, festID, entryID string) (*Entry, error) {

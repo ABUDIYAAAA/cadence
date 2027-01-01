@@ -1,6 +1,7 @@
 package checkins
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -128,5 +129,21 @@ func TestHandlersRequireAuth(t *testing.T) {
 				t.Fatalf("expected 401, got %d", rec.Code)
 			}
 		})
+	}
+}
+
+func TestValidateGateEventInFest_RejectsCrossTenant(t *testing.T) {
+	evB := "event-in-fest-b"
+	svc := (&Service{}).WithEventOwnershipChecker(func(_ context.Context, festID, eventID string) (bool, error) {
+		return festID == "fest-b" && eventID == evB, nil
+	})
+	if err := svc.validateGateEventInFest(context.Background(), "fest-a", &evB); err != ErrForbidden {
+		t.Fatalf("AUD-008: expected ErrForbidden for cross-tenant gate event_id, got %v", err)
+	}
+	if err := svc.validateGateEventInFest(context.Background(), "fest-b", &evB); err != nil {
+		t.Fatalf("expected valid same-fest event_id to pass, got %v", err)
+	}
+	if err := svc.validateGateEventInFest(context.Background(), "fest-a", nil); err != nil {
+		t.Fatalf("expected nil event_id to pass, got %v", err)
 	}
 }

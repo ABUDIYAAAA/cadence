@@ -2,6 +2,7 @@ package judging
 
 import (
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -191,5 +192,53 @@ func TestPhase2HandlersRequireAuth(t *testing.T) {
 				t.Fatalf("expected 401, got %d", rec.Code)
 			}
 		})
+	}
+}
+
+func TestValidateSubjectsEligible_RejectsForeignSubjects(t *testing.T) {
+	uOK, uBad := "u-ok", "u-foreign"
+	eligible := []EligibleEntry{{UserID: &uOK}}
+
+	if err := validateSubjectsEligible([]EntrySubject{{UserID: &uOK}}, eligible); err != nil {
+		t.Fatalf("expected confirmed user to pass, got %v", err)
+	}
+	if err := validateSubjectsEligible([]EntrySubject{{UserID: &uBad}}, eligible); err != ErrEntryNotConfirmed {
+		t.Fatalf("AUD-007: expected ErrEntryNotConfirmed for unconfirmed/foreign user, got %v", err)
+	}
+	if err := validateSubjectsEligible([]EntrySubject{{UserID: &uOK}, {UserID: &uBad}}, eligible); err != ErrEntryNotConfirmed {
+		t.Fatalf("AUD-007: expected ErrEntryNotConfirmed when batch contains foreign user, got %v", err)
+	}
+}
+
+func TestRejectsNaNAndInfScores(t *testing.T) {
+	rubric := &Rubric{
+		ScoringMode: ScoringModeSimple,
+		Criteria: []RubricCriterion{
+			{ID: "c1", Name: "Impact", MinScore: 0, MaxScore: 10},
+		},
+	}
+
+	// ComputeScorecardTotal must reject NaN, +Inf, -Inf.
+	for _, bad := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		v := bad
+		if _, _, err := ComputeScorecardTotal(rubric, []CriterionScoreInput{{CriterionID: "c1", Value: &v}}); err != ErrInvalidScoreValue {
+			t.Fatalf("AUD-010: ComputeScorecardTotal(%v) err=%v, want ErrInvalidScoreValue", bad, err)
+		}
+	}
+
+	// ParseCSVScoreRows must reject NaN, +Inf, -Inf cells.
+	opts := CSVScoreImportOptions{
+		EntryColumn:       "email",
+		ColumnToCriterion: map[string]string{"Impact": "c1"},
+	}
+	for _, cell := range []string{"NaN", "Inf", "+Inf", "-Inf"} {
+		csvData := []byte("email,Impact\na@example.com," + cell + "\n")
+		rows, errs, err := ParseCSVScoreRows(csvData, opts)
+		if err != nil {
+			t.Fatalf("ParseCSVScoreRows(%q) unexpected fatal err: %v", cell, err)
+		}
+		if len(rows) != 0 || len(errs) == 0 {
+			t.Fatalf("AUD-010: expected %q to be rejected with row error, got rows=%d errs=%d", cell, len(rows), len(errs))
+		}
 	}
 }

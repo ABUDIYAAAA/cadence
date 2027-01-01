@@ -93,6 +93,9 @@ func (s *Service) Create(ctx context.Context, festSlug, userID string, req Creat
 	if req.ActualAmount < 0 || (req.BudgetAmount != nil && *req.BudgetAmount < 0) {
 		return nil, ErrInvalidAmount
 	}
+	if err := s.repo.ValidateLinksInFest(ctx, fest.ID, req.IncurredByMemberID, req.TaskID); err != nil {
+		return nil, err
+	}
 
 	category := strings.TrimSpace(req.Category)
 	if category == "" {
@@ -208,6 +211,9 @@ func (s *Service) Update(ctx context.Context, festSlug, entryID, userID string, 
 		} else {
 			updated.IncurredByMemberID = &trimmed
 		}
+	}
+	if err := s.repo.ValidateLinksInFest(ctx, fest.ID, updated.IncurredByMemberID, updated.TaskID); err != nil {
+		return nil, err
 	}
 	if req.IncurredAt != nil {
 		updated.IncurredAt = req.IncurredAt.UTC()

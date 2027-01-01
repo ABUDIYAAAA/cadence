@@ -8,11 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
 
 	"devclubxnst.com/cadence/internal/modules/auth"
+	"devclubxnst.com/cadence/internal/modules/fests"
 	pkgAudit "devclubxnst.com/cadence/pkg/audit"
 	"devclubxnst.com/cadence/pkg/utils"
 	"github.com/go-chi/chi/v5"
@@ -113,7 +115,7 @@ func ParseCSVScoreRows(raw []byte, opts CSVScoreImportOptions) ([]parsedCSVScore
 				continue
 			}
 			f, err := strconv.ParseFloat(cell, 64)
-			if err != nil {
+			if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
 				rowErrs = append(rowErrs, UnmatchedImportRow{
 					Row:    rIdx + 1,
 					Value:  cell,
@@ -291,6 +293,11 @@ func (s *Service) ImportScoresCSV(ctx context.Context, festSlug, eventSlug, roun
 	round, err := s.repo.GetRoundByID(ctx, ev.ID, roundID)
 	if err != nil {
 		return nil, err
+	}
+	if opts.OverrideLocked {
+		if _, _, permErr := s.festsSvc.Authorize(ctx, festSlug, actorID, fests.PermFestJudgingManage); permErr != nil {
+			return nil, ErrForbidden
+		}
 	}
 	if round.ScoresLocked && !opts.OverrideLocked {
 		return nil, ErrScoresLocked

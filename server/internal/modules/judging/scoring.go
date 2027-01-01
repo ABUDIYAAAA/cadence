@@ -53,6 +53,9 @@ func ComputeScorecardTotal(
 			eff = *rawVal
 		}
 
+		if math.IsNaN(eff) || math.IsInf(eff, 0) {
+			return 0, nil, ErrInvalidScoreValue
+		}
 		minAllowed := c.MinScore
 		if !rubric.NegativeMarking && minAllowed < 0 {
 			minAllowed = 0

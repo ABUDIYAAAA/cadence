@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -167,10 +168,10 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	router.Use(logger.HTTPMiddleware(appLogger))
 	router.Use(middleware.Recoverer)
 
-	// Global request body size limiter (2 MiB default; multipart image uploads enforce their own 10 MiB limit via media.ReadMultipartImage)
+	// Global request body size limiter (2 MiB default; only explicit multipart upload routes may exceed 2 MiB).
 	router.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Body != nil && r.URL.Path != "/api/v3/ws" && !media.IsMultipartUpload(r) {
+			if r.Body != nil && r.URL.Path != "/api/v3/ws" && !(media.IsMultipartUpload(r) && isAllowedMultipartUploadPath(r.URL.Path)) {
 				r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
 			}
 			next.ServeHTTP(w, r)
@@ -403,10 +404,12 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	checkinsSigner := checkins.NewTicketSigner(cfg.JWTAccessSecret)
 	checkinsService := checkins.NewService(checkinsRepo, festsService, checkinsSigner).WithAuditor(auditRecorder).WithMemberIDReader(
 		festsRepo.GetMemberIDByUser,
+	).WithEventOwnershipChecker(
+		eventsRepo.EventBelongsToFest,
 	).WithEventTeamReaders(
 		eventsRepo.FindUserTeamRoster,
-		func(listCtx context.Context, eventID string) ([]checkins.EventTeamRoster, error) {
-			rosters, err := eventsRepo.ListEventTeamRosters(listCtx, eventID)
+		func(listCtx context.Context, festID, eventID string) ([]checkins.EventTeamRoster, error) {
+			rosters, err := eventsRepo.ListEventTeamRosters(listCtx, festID, eventID)
 			if err != nil {
 				return nil, err
 			}
@@ -584,6 +587,18 @@ func NewApplication(ctx context.Context) (*Application, error) {
 		CookieManager: cookieManager,
 		degradedStart: degradedStart,
 	}, nil
+}
+
+// isAllowedMultipartUploadPath strictly allowlists routes that genuinely accept multipart uploads
+// so spoofing Content-Type: multipart/form-data cannot bypass the global 2 MiB JSON body limit.
+func isAllowedMultipartUploadPath(p string) bool {
+	trimmed := strings.TrimSuffix(p, "/")
+	for _, suffix := range []string{"/logo", "/banner", "/files", "/messages", "/import", "/import-csv", "/import-single", "/import-multi"} {
+		if strings.HasSuffix(trimmed, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 // secureHeadersMiddleware sets industry-standard HTTP security headers.

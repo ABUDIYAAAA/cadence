@@ -3,6 +3,7 @@ package events
 import (
 	"context"
 	"fmt"
+	"strings"
 )
 
 // IsUserMemberOfEventFest reports whether userID is a member of the fest that owns eventID.
@@ -49,14 +50,15 @@ type TeamContactSnapshot struct {
 }
 
 // FindUserTeamRoster returns the team ID, name, and member user IDs for userID's team in eventID.
-func (r *Repository) FindUserTeamRoster(ctx context.Context, eventID, userID string) (teamID, teamName string, memberUserIDs []string, found bool, err error) {
+func (r *Repository) FindUserTeamRoster(ctx context.Context, festID, eventID, userID string) (teamID, teamName string, memberUserIDs []string, found bool, err error) {
 	err = r.db.QueryRow(ctx, `
 		SELECT t.id::text, t.name
 		FROM event_teams t
+		JOIN events e ON e.id = t.event_id AND e.fest_id = $3::uuid
 		JOIN event_team_members tm ON tm.team_id = t.id
-		WHERE t.event_id = $1::uuid AND tm.user_id = $2::uuid
+		WHERE t.event_id = $1::uuid AND tm.user_id = $2::uuid AND t.leader_id = $2::uuid
 		LIMIT 1
-	`, eventID, userID).Scan(&teamID, &teamName)
+	`, eventID, userID, festID).Scan(&teamID, &teamName)
 	if err != nil {
 		if err.Error() == "no rows in result set" {
 			return "", "", nil, false, nil
@@ -86,16 +88,51 @@ func (r *Repository) FindUserTeamRoster(ctx context.Context, eventID, userID str
 }
 
 // ListEventTeamRosters returns all teams and their member user IDs for eventID.
-func (r *Repository) ListEventTeamRosters(ctx context.Context, eventID string) ([]TeamRoster, error) {
+// IsUserMemberOfTeam reports whether userID is a member of teamID inside festID
+// (and inside *eventID when specified).
+func (r *Repository) IsUserMemberOfTeam(ctx context.Context, festID string, eventID *string, teamID, userID string) (bool, error) {
+	var exists bool
+	if eventID != nil && strings.TrimSpace(*eventID) != "" {
+		err := r.db.QueryRow(ctx, `
+			SELECT EXISTS(
+				SELECT 1
+				FROM event_teams t
+				JOIN events e ON e.id = t.event_id AND e.fest_id = $1::uuid
+				JOIN event_team_members tm ON tm.team_id = t.id
+				WHERE t.id = $2::uuid AND t.event_id = $3::uuid AND tm.user_id = $4::uuid
+			)
+		`, festID, teamID, strings.TrimSpace(*eventID), userID).Scan(&exists)
+		if err != nil {
+			return false, fmt.Errorf("check user team membership: %w", err)
+		}
+		return exists, nil
+	}
+	err := r.db.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1
+			FROM event_teams t
+			JOIN events e ON e.id = t.event_id AND e.fest_id = $1::uuid
+			JOIN event_team_members tm ON tm.team_id = t.id
+			WHERE t.id = $2::uuid AND tm.user_id = $3::uuid
+		)
+	`, festID, teamID, userID).Scan(&exists)
+	if err != nil {
+		return false, fmt.Errorf("check user team membership: %w", err)
+	}
+	return exists, nil
+}
+
+func (r *Repository) ListEventTeamRosters(ctx context.Context, festID, eventID string) ([]TeamRoster, error) {
 	rows, err := r.db.Query(ctx, `
 		SELECT t.id::text, t.name,
 		       COALESCE(ARRAY_AGG(DISTINCT tm.user_id::text) FILTER (WHERE tm.user_id IS NOT NULL), '{}'::text[])
 		FROM event_teams t
+		JOIN events e ON e.id = t.event_id AND e.fest_id = $2::uuid
 		LEFT JOIN event_team_members tm ON tm.team_id = t.id
 		WHERE t.event_id = $1::uuid
 		GROUP BY t.id, t.name
 		ORDER BY t.name ASC
-	`, eventID)
+	`, eventID, festID)
 	if err != nil {
 		return nil, fmt.Errorf("list event team rosters: %w", err)
 	}

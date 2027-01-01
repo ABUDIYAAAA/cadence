@@ -60,6 +60,13 @@ func (r *Repository) BanTeamMember(ctx context.Context, ev *Event, teamID, calle
 	if !isOrganiser && leaderID != callerID {
 		return ErrForbidden
 	}
+	if !isOrganiser {
+		if activeRegID, _, err := findActiveTeamRegistrationTx(ctx, tx, teamID); err != nil {
+			return err
+		} else if activeRegID != "" {
+			return ErrTeamLocked
+		}
+	}
 	if targetUserID == leaderID {
 		return ErrCannotBanSelf
 	}

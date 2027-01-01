@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"devclubxnst.com/cadence/internal/modules/fests"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -299,5 +300,86 @@ func TestValidateEventInFest_RejectsCrossTenantAndNilHook(t *testing.T) {
 	}
 	if err := svc.validateEventInFest(context.Background(), "fest-b", &evID); err != nil {
 		t.Fatalf("expected valid same-fest event_id to pass, got %v", err)
+	}
+}
+
+func TestAuthorizeAutoSyncConfig_PreventsConfusedDeputy(t *testing.T) {
+	svc := &Service{}
+	formMgrOnly := &fests.MemberAccess{
+		IsOwner:     false,
+		IsOrganiser: false,
+		Permissions: map[string]bool{fests.PermFestFormsManage: true},
+	}
+
+	// Non-auto-sync forms are allowed with only fest.forms.manage.
+	if err := svc.authorizeAutoSyncConfig(context.Background(), "fest-1", formMgrOnly, AutoSyncNone, ""); err != nil {
+		t.Fatalf("expected AutoSyncNone to be allowed, got %v", err)
+	}
+
+	// All auto-sync actions that create/register members MUST require fest.members.add.
+	for _, action := range []string{AutoSyncAddFestMember, AutoSyncAddEventUser, AutoSyncRegisterEvent} {
+		if err := svc.authorizeAutoSyncConfig(context.Background(), "fest-1", formMgrOnly, action, ""); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("AUD-004: expected ErrForbidden for %q without fest.members.add, got %v", action, err)
+		}
+	}
+
+	// Caller with fest.members.add but empty roleID (defaults to participant) is allowed.
+	memberAdder := &fests.MemberAccess{
+		IsOwner:     false,
+		IsOrganiser: false,
+		Permissions: map[string]bool{fests.PermFestFormsManage: true, fests.PermFestMembersAdd: true},
+	}
+	if err := svc.authorizeAutoSyncConfig(context.Background(), "fest-1", memberAdder, AutoSyncAddFestMember, ""); err != nil {
+		t.Fatalf("expected caller with fest.members.add and empty roleID to be allowed, got %v", err)
+	}
+
+	// Non-owner specifying explicit roleID without festsSvc dominance verifier fails closed.
+	if err := svc.authorizeAutoSyncConfig(context.Background(), "fest-1", memberAdder, AutoSyncAddFestMember, "role-org"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("expected ErrForbidden when non-owner sets explicit roleID without dominance check, got %v", err)
+	}
+
+	// Fest owner can configure any roleID (festsSvc still validates owner role exclusion in AddMember).
+	owner := &fests.MemberAccess{IsOwner: true}
+	if err := svc.authorizeAutoSyncConfig(context.Background(), "fest-1", owner, AutoSyncAddFestMember, "role-org"); err != nil {
+		t.Fatalf("expected owner to be allowed, got %v", err)
+	}
+}
+
+func TestVerifySubmissionOwnership_BlocksCrossUser(t *testing.T) {
+	const (
+		uidA = "550e8400-e29b-41d4-a716-446655440000"
+		uidB = "550e8400-e29b-41d4-a716-446655440099"
+		tid1 = "550e8400-e29b-41d4-a716-446655440001"
+	)
+	userA := "u:" + uidA
+	team1 := "t:" + tid1
+
+	// Public forms allow confirmation (handler strips all PII/notes).
+	if err := verifySubmissionOwnership(AccessModePublic, "", &userA); err != nil {
+		t.Fatalf("expected public form confirmation to be allowed, got %v", err)
+	}
+
+	// Signed-in and organisers forms reject User B confirming User A's response.
+	for _, mode := range []string{AccessModeSignedIn, AccessModeOrganisers} {
+		if err := verifySubmissionOwnership(mode, uidB, &userA); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("AUD-005: expected ErrForbidden for user-b confirming user-a on %s, got %v", mode, err)
+		}
+		if err := verifySubmissionOwnership(mode, uidA, &userA); err != nil {
+			t.Fatalf("expected owner of response to succeed on %s, got %v", mode, err)
+		}
+		if err := verifySubmissionOwnership(mode, uidB, nil); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("expected missing external_id to be rejected on %s, got %v", mode, err)
+		}
+	}
+
+	// Team form rejects unauthenticated and unrelated user-id externalIDs, allows team-scoped externalIDs.
+	if err := verifySubmissionOwnership(AccessModeTeam, "", &team1); !errors.Is(err, ErrSignInRequired) {
+		t.Fatalf("expected ErrSignInRequired for unauthenticated team form confirm, got %v", err)
+	}
+	if err := verifySubmissionOwnership(AccessModeTeam, uidB, &userA); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for user-b confirming user-a on team form, got %v", err)
+	}
+	if err := verifySubmissionOwnership(AccessModeTeam, uidB, &team1); err != nil {
+		t.Fatalf("expected team-scoped externalID to pass on team form, got %v", err)
 	}
 }

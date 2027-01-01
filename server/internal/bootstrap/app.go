@@ -12,6 +12,7 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/cors"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
@@ -442,8 +443,8 @@ func NewApplication(ctx context.Context) (*Application, error) {
 			}, nil
 		},
 	).WithBudgetPnLMerger(
-		func(mergeCtx context.Context, festID, entryType, title string, amount float64, reason string, proofURL *string, actorID string) (string, error) {
-			return pnlService.CreateFromHospitalityBudget(mergeCtx, festID, entryType, title, amount, reason, proofURL, actorID)
+		func(mergeCtx context.Context, tx pgx.Tx, festID, entryType, title string, amount float64, reason string, proofURL *string, actorID string) (string, error) {
+			return pnlService.CreateFromHospitalityBudgetTx(mergeCtx, tx, festID, entryType, title, amount, reason, proofURL, actorID)
 		},
 	).WithApprovalNotifier(
 		func(notifyCtx context.Context, fest *fests.Fest, guestID, itemID, title string, amount float64, requestedBy string) {

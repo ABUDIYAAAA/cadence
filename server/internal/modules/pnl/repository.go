@@ -116,8 +116,28 @@ func (r *Repository) GetByID(ctx context.Context, festID, entryID string) (*Entr
 }
 
 func (r *Repository) Create(ctx context.Context, e Entry) (*Entry, error) {
+	id, err := r.insertEntry(ctx, r.db, e)
+	if err != nil {
+		return nil, err
+	}
+	return r.GetByID(ctx, e.FestID, id)
+}
+
+// CreateTx inserts a new fest_pnl_entries record inside the caller's transaction and returns its ID.
+func (r *Repository) CreateTx(ctx context.Context, tx pgx.Tx, e Entry) (string, error) {
+	if tx == nil {
+		return "", errors.New("pnl: transaction cannot be nil")
+	}
+	return r.insertEntry(ctx, tx, e)
+}
+
+type queryRower interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+func (r *Repository) insertEntry(ctx context.Context, q queryRower, e Entry) (string, error) {
 	var id string
-	err := r.db.QueryRow(ctx, `
+	err := q.QueryRow(ctx, `
 		INSERT INTO fest_pnl_entries (
 			fest_id, task_id, entry_type, title, category, description,
 			budget_amount, actual_amount, proof_url,
@@ -131,9 +151,9 @@ func (r *Repository) Create(ctx context.Context, e Entry) (*Entry, error) {
 		e.IncurredByMemberID, e.IncurredAt, e.ReimbursementStatus, e.CreatedBy,
 	).Scan(&id)
 	if err != nil {
-		return nil, fmt.Errorf("insert pnl entry: %w", err)
+		return "", fmt.Errorf("insert pnl entry: %w", err)
 	}
-	return r.GetByID(ctx, e.FestID, id)
+	return id, nil
 }
 
 func (r *Repository) Update(ctx context.Context, e Entry) (*Entry, error) {

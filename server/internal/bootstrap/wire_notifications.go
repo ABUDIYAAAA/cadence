@@ -4,6 +4,8 @@ import (
 	"context"
 	"log/slog"
 
+	"github.com/jackc/pgx/v5"
+
 	"devclubxnst.com/cadence/internal/modules/events"
 	"devclubxnst.com/cadence/internal/modules/fests"
 	"devclubxnst.com/cadence/internal/modules/notifications"
@@ -248,13 +250,14 @@ func wireNotificationsAndFinance(
 
 	tasksService.WithBudgetPnLMerger(func(
 		mergeCtx context.Context,
+		tx pgx.Tx,
 		festID, taskID, entryType, title string,
 		amount float64,
 		reason string,
 		proofURL *string,
 		actorID string,
 	) (string, error) {
-		return pnlService.CreateFromBudgetItem(mergeCtx, festID, taskID, entryType, title, amount, reason, proofURL, actorID)
+		return pnlService.CreateFromBudgetItemTx(mergeCtx, tx, festID, taskID, entryType, title, amount, reason, proofURL, actorID)
 	})
 
 	tasksService.WithCommentMentionNotifier(func(

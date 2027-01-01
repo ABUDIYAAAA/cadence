@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
+	"devclubxnst.com/cadence/internal/modules/pnl"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -490,9 +492,29 @@ func (r *Repository) GetBudgetItemByID(ctx context.Context, guestID, itemID stri
 	return &b, nil
 }
 
-func (r *Repository) CreateBudgetItem(ctx context.Context, b BudgetItem) (*BudgetItem, error) {
+func (r *Repository) CreateBudgetItem(ctx context.Context, b BudgetItem, mergeFn BudgetPnLMergerFunc) (*BudgetItem, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin create guest budget item tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if b.Status == BudgetStatusApproved && b.PnLEntryID == nil && mergeFn != nil {
+		actorID := ""
+		if b.ReviewedBy != nil {
+			actorID = *b.ReviewedBy
+		} else if b.CreatedBy != nil {
+			actorID = *b.CreatedBy
+		}
+		pnlID, mErr := mergeFn(ctx, tx, b.FestID, b.EntryType, b.Title, b.Amount, b.Reason, b.ProofURL, actorID)
+		if mErr != nil {
+			return nil, fmt.Errorf("merge guest budget item into P&L: %w", mErr)
+		}
+		b.PnLEntryID = &pnlID
+	}
+
 	var id string
-	err := r.db.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		INSERT INTO hospitality_budget_items (
 			fest_id, guest_id, title, entry_type, amount, reason, proof_url,
 			status, created_by, reviewed_by, reviewed_at, pnl_entry_id
@@ -505,7 +527,86 @@ func (r *Repository) CreateBudgetItem(ctx context.Context, b BudgetItem) (*Budge
 	if err != nil {
 		return nil, fmt.Errorf("create guest budget item: %w", err)
 	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit create guest budget item tx: %w", err)
+	}
 	return r.GetBudgetItemByID(ctx, b.GuestID, id)
+}
+
+func (r *Repository) ReviewBudgetItemTx(
+	ctx context.Context,
+	festID, guestID, itemID, reviewerID, decision, comment string,
+	mergeFn BudgetPnLMergerFunc,
+) (*BudgetItem, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin review guest budget item tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var existing BudgetItem
+	err = tx.QueryRow(ctx, `
+		SELECT b.id::text, b.fest_id::text, b.guest_id::text, g.name, b.title, b.entry_type,
+		       b.amount::float8, b.reason, b.proof_url, b.status, b.review_comment,
+		       b.created_by::text, b.reviewed_by::text, b.reviewed_at, b.pnl_entry_id::text,
+		       b.created_at, b.updated_at
+		FROM hospitality_budget_items b
+		JOIN hospitality_guests g ON g.id = b.guest_id
+		WHERE b.guest_id = $1::uuid AND b.id = $2::uuid
+		FOR UPDATE OF b
+	`, guestID, itemID).Scan(
+		&existing.ID, &existing.FestID, &existing.GuestID, &existing.GuestName, &existing.Title, &existing.EntryType,
+		&existing.Amount, &existing.Reason, &existing.ProofURL, &existing.Status, &existing.ReviewComment,
+		&existing.CreatedBy, &existing.ReviewedBy, &existing.ReviewedAt, &existing.PnLEntryID,
+		&existing.CreatedAt, &existing.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrBudgetItemNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("lock guest budget item: %w", err)
+	}
+	if existing.FestID != festID {
+		return nil, ErrBudgetItemNotFound
+	}
+
+	nextStatus, revBy, revAt, revComment, shouldMerge, err := pnl.TransitionBudgetReview(existing.Status, decision, comment, reviewerID, time.Now().UTC())
+	if err != nil {
+		if errors.Is(err, pnl.ErrBudgetAlreadyApproved) {
+			return nil, ErrBudgetAlreadyApproved
+		}
+		return nil, ErrBudgetNotReviewable
+	}
+	existing.Status = nextStatus
+	existing.ReviewedBy = revBy
+	existing.ReviewedAt = revAt
+	existing.ReviewComment = revComment
+
+	if shouldMerge && mergeFn != nil && existing.PnLEntryID == nil {
+		reason := fmt.Sprintf("[Guest: %s] %s", existing.GuestName, existing.Reason)
+		pnlID, mErr := mergeFn(ctx, tx, festID, existing.EntryType, existing.Title, existing.Amount, reason, existing.ProofURL, reviewerID)
+		if mErr != nil {
+			return nil, fmt.Errorf("merge guest budget item into P&L: %w", mErr)
+		}
+		existing.PnLEntryID = &pnlID
+	}
+
+	tag, err := tx.Exec(ctx, `
+		UPDATE hospitality_budget_items
+		SET status = $3, review_comment = $4, reviewed_by = $5::uuid, reviewed_at = $6,
+		    pnl_entry_id = $7::uuid, updated_at = CURRENT_TIMESTAMP
+		WHERE guest_id = $1::uuid AND id = $2::uuid
+	`, existing.GuestID, existing.ID, existing.Status, existing.ReviewComment, existing.ReviewedBy, existing.ReviewedAt, existing.PnLEntryID)
+	if err != nil {
+		return nil, fmt.Errorf("update reviewed guest budget item: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return nil, ErrBudgetItemNotFound
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit review guest budget item tx: %w", err)
+	}
+	return r.GetBudgetItemByID(ctx, guestID, itemID)
 }
 
 func (r *Repository) UpdateBudgetItem(ctx context.Context, b BudgetItem) (*BudgetItem, error) {

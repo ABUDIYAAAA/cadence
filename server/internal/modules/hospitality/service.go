@@ -9,10 +9,11 @@ import (
 	"devclubxnst.com/cadence/internal/modules/fests"
 	"devclubxnst.com/cadence/internal/modules/pnl"
 	pkgAudit "devclubxnst.com/cadence/pkg/audit"
+	"github.com/jackc/pgx/v5"
 )
 
-// BudgetPnLMergerFunc merges an approved guest budget item into the central P&L sheet.
-type BudgetPnLMergerFunc func(ctx context.Context, festID, entryType, title string, amount float64, reason string, proofURL *string, actorID string) (string, error)
+// BudgetPnLMergerFunc merges an approved guest budget item into the central P&L sheet inside the caller's transaction.
+type BudgetPnLMergerFunc func(ctx context.Context, tx pgx.Tx, festID, entryType, title string, amount float64, reason string, proofURL *string, actorID string) (string, error)
 
 // ApprovalNotifier notifies fest owner & organisers when a guest budget item enters pending_approval.
 type ApprovalNotifier func(ctx context.Context, fest *fests.Fest, guestID, itemID, title string, amount float64, requestedBy string)
@@ -516,15 +517,11 @@ func (s *Service) CreateBudgetItem(ctx context.Context, festSlug, guestID, userI
 		ReviewedAt: revAt,
 	}
 
-	if shouldMerge && s.budgetPnLMerger != nil {
-		pnlID, mErr := s.budgetPnLMerger(ctx, fest.ID, entryType, title, req.Amount, b.Reason, b.ProofURL, userID)
-		if mErr != nil {
-			return nil, fmt.Errorf("merge guest budget item into P&L: %w", mErr)
-		}
-		b.PnLEntryID = &pnlID
+	var mergeFn BudgetPnLMergerFunc
+	if shouldMerge {
+		mergeFn = s.budgetPnLMerger
 	}
-
-	created, err := s.repo.CreateBudgetItem(ctx, b)
+	created, err := s.repo.CreateBudgetItem(ctx, b, mergeFn)
 	if err != nil {
 		return nil, err
 	}
@@ -617,35 +614,7 @@ func (s *Service) ReviewBudgetItem(ctx context.Context, festSlug, guestID, itemI
 	if err != nil {
 		return nil, mapFestErr(err)
 	}
-	existing, err := s.repo.GetBudgetItemByID(ctx, guestID, itemID)
-	if err != nil {
-		return nil, err
-	}
-	if existing.FestID != fest.ID {
-		return nil, ErrBudgetItemNotFound
-	}
-	nextStatus, revBy, revAt, revComment, shouldMerge, err := pnl.TransitionBudgetReview(existing.Status, decision, comment, reviewerID, time.Now().UTC())
-	if err != nil {
-		if err == pnl.ErrBudgetAlreadyApproved {
-			return nil, ErrBudgetAlreadyApproved
-		}
-		return nil, ErrBudgetNotReviewable
-	}
-	existing.Status = nextStatus
-	existing.ReviewedBy = revBy
-	existing.ReviewedAt = revAt
-	existing.ReviewComment = revComment
-
-	if shouldMerge && s.budgetPnLMerger != nil && existing.PnLEntryID == nil {
-		reason := fmt.Sprintf("[Guest: %s] %s", existing.GuestName, existing.Reason)
-		pnlID, mErr := s.budgetPnLMerger(ctx, fest.ID, existing.EntryType, existing.Title, existing.Amount, reason, existing.ProofURL, reviewerID)
-		if mErr != nil {
-			return nil, fmt.Errorf("merge guest budget item into P&L: %w", mErr)
-		}
-		existing.PnLEntryID = &pnlID
-	}
-
-	updated, err := s.repo.UpdateBudgetItem(ctx, *existing)
+	updated, err := s.repo.ReviewBudgetItemTx(ctx, fest.ID, guestID, itemID, reviewerID, decision, comment, s.budgetPnLMerger)
 	if err == nil {
 		s.recordAudit(ctx, fest.ID, reviewerID, pkgAudit.ActionHospitalityBudgetReviewed, guestID,
 			fmt.Sprintf("Reviewed guest budget item %q -> %s", updated.Title, decision),

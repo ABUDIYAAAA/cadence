@@ -8,6 +8,7 @@ import (
 
 	"devclubxnst.com/cadence/internal/modules/fests"
 	pkgAudit "devclubxnst.com/cadence/pkg/audit"
+	"github.com/jackc/pgx/v5"
 )
 
 type Service struct {
@@ -277,6 +278,29 @@ func (s *Service) CreateFromBudgetItem(
 	})
 }
 
+// CreateFromBudgetItemTx merges an approved task budget item into fest_pnl_entries inside tx.
+func (s *Service) CreateFromBudgetItemTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	festID, taskID, entryType, title string,
+	amount float64,
+	reason string,
+	proofURL *string,
+	actorID string,
+) (string, error) {
+	return s.MergeBudgetSourceTx(ctx, tx, BudgetMergeRequest{
+		FestID:     festID,
+		SourceType: BudgetSourceTask,
+		SourceID:   taskID,
+		EntryType:  entryType,
+		Title:      title,
+		Amount:     amount,
+		Reason:     reason,
+		ProofURL:   proofURL,
+		ActorID:    actorID,
+	})
+}
+
 // CreateFromHospitalityBudget merges an approved hospitality guest budget item into the central P&L sheet.
 func (s *Service) CreateFromHospitalityBudget(
 	ctx context.Context,
@@ -287,6 +311,28 @@ func (s *Service) CreateFromHospitalityBudget(
 	actorID string,
 ) (string, error) {
 	return s.MergeBudgetSource(ctx, BudgetMergeRequest{
+		FestID:     festID,
+		SourceType: BudgetSourceHospitality,
+		EntryType:  entryType,
+		Title:      title,
+		Amount:     amount,
+		Reason:     reason,
+		ProofURL:   proofURL,
+		ActorID:    actorID,
+	})
+}
+
+// CreateFromHospitalityBudgetTx merges an approved hospitality guest budget item into fest_pnl_entries inside tx.
+func (s *Service) CreateFromHospitalityBudgetTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	festID, entryType, title string,
+	amount float64,
+	reason string,
+	proofURL *string,
+	actorID string,
+) (string, error) {
+	return s.MergeBudgetSourceTx(ctx, tx, BudgetMergeRequest{
 		FestID:     festID,
 		SourceType: BudgetSourceHospitality,
 		EntryType:  entryType,

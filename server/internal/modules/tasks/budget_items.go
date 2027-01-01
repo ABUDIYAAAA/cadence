@@ -137,9 +137,29 @@ func (r *Repository) GetBudgetItemByID(ctx context.Context, taskID, itemID strin
 	return &b, nil
 }
 
-func (r *Repository) CreateBudgetItem(ctx context.Context, b BudgetItem) (*BudgetItem, error) {
+func (r *Repository) CreateBudgetItem(ctx context.Context, b BudgetItem, mergeFn BudgetPnLMergerFunc) (*BudgetItem, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin create budget item tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if b.Status == BudgetStatusApproved && b.PnLEntryID == nil && mergeFn != nil {
+		actorID := ""
+		if b.ReviewedBy != nil {
+			actorID = *b.ReviewedBy
+		} else if b.CreatedBy != nil {
+			actorID = *b.CreatedBy
+		}
+		pnlID, mErr := mergeFn(ctx, tx, b.FestID, b.TaskID, b.EntryType, b.Title, b.Amount, b.Reason, b.ProofURL, actorID)
+		if mErr != nil {
+			return nil, fmt.Errorf("merge budget item into P&L: %w", mErr)
+		}
+		b.PnLEntryID = &pnlID
+	}
+
 	var id string
-	err := r.db.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		INSERT INTO task_budget_items (
 			fest_id, task_id, title, entry_type, amount, reason, proof_url,
 			status, created_by, reviewed_by, reviewed_at, pnl_entry_id
@@ -152,7 +172,89 @@ func (r *Repository) CreateBudgetItem(ctx context.Context, b BudgetItem) (*Budge
 	if err != nil {
 		return nil, fmt.Errorf("create budget item: %w", err)
 	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit create budget item tx: %w", err)
+	}
 	return r.GetBudgetItemByID(ctx, b.TaskID, id)
+}
+
+func (r *Repository) ReviewBudgetItemTx(
+	ctx context.Context,
+	festID, taskID, itemID, reviewerID, decision, comment string,
+	idempotentIfApproved bool,
+	mergeFn BudgetPnLMergerFunc,
+) (*BudgetItem, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin review budget item tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var existing BudgetItem
+	err = tx.QueryRow(ctx, `
+		SELECT b.id::text, b.fest_id::text, b.task_id::text, t.title, b.title, b.entry_type,
+		       b.amount::float8, b.reason, b.proof_url, b.status, b.review_comment,
+		       b.created_by::text, b.reviewed_by::text, b.reviewed_at, b.pnl_entry_id::text,
+		       b.created_at, b.updated_at
+		FROM task_budget_items b
+		JOIN fest_tasks t ON t.id = b.task_id
+		WHERE b.task_id = $1::uuid AND b.id = $2::uuid
+		FOR UPDATE OF b
+	`, taskID, itemID).Scan(
+		&existing.ID, &existing.FestID, &existing.TaskID, &existing.TaskTitle, &existing.Title, &existing.EntryType,
+		&existing.Amount, &existing.Reason, &existing.ProofURL, &existing.Status, &existing.ReviewComment,
+		&existing.CreatedBy, &existing.ReviewedBy, &existing.ReviewedAt, &existing.PnLEntryID,
+		&existing.CreatedAt, &existing.UpdatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrBudgetItemNotFound
+		}
+		return nil, fmt.Errorf("lock budget item: %w", err)
+	}
+	if existing.FestID != festID {
+		return nil, ErrBudgetItemNotFound
+	}
+	if idempotentIfApproved && decision == BudgetStatusApproved && existing.Status == BudgetStatusApproved {
+		return &existing, nil
+	}
+
+	nextStatus, revBy, revAt, revComment, shouldMerge, err := pnl.TransitionBudgetReview(existing.Status, decision, comment, reviewerID, time.Now().UTC())
+	if err != nil {
+		if errors.Is(err, pnl.ErrBudgetAlreadyApproved) {
+			return nil, ErrBudgetAlreadyApproved
+		}
+		return nil, ErrBudgetNotReviewable
+	}
+	existing.Status = nextStatus
+	existing.ReviewedBy = revBy
+	existing.ReviewedAt = revAt
+	existing.ReviewComment = revComment
+
+	if shouldMerge && existing.PnLEntryID == nil && mergeFn != nil {
+		pnlID, mErr := mergeFn(ctx, tx, festID, taskID, existing.EntryType, existing.Title, existing.Amount, existing.Reason, existing.ProofURL, reviewerID)
+		if mErr != nil {
+			return nil, fmt.Errorf("merge budget item into P&L: %w", mErr)
+		}
+		existing.PnLEntryID = &pnlID
+	}
+
+	tag, err := tx.Exec(ctx, `
+		UPDATE task_budget_items
+		SET status = $3, review_comment = $4, reviewed_by = $5, reviewed_at = $6,
+		    pnl_entry_id = $7, updated_at = CURRENT_TIMESTAMP
+		WHERE task_id = $1::uuid AND id = $2::uuid
+	`, existing.TaskID, existing.ID, existing.Status, existing.ReviewComment, existing.ReviewedBy, existing.ReviewedAt, existing.PnLEntryID)
+	if err != nil {
+		return nil, fmt.Errorf("update reviewed budget item: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return nil, ErrBudgetItemNotFound
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit review budget item tx: %w", err)
+	}
+	return r.GetBudgetItemByID(ctx, taskID, itemID)
 }
 
 func (r *Repository) UpdateBudgetItem(ctx context.Context, b BudgetItem) (*BudgetItem, error) {
@@ -274,14 +376,11 @@ func (s *Service) CreateBudgetItem(ctx context.Context, festSlug, taskID, userID
 		ReviewedAt: revAt,
 	}
 
-	if shouldMerge && s.budgetPnLMerger != nil {
-		pnlID, mErr := s.budgetPnLMerger(ctx, fest.ID, taskID, entryType, title, req.Amount, b.Reason, b.ProofURL, userID)
-		if mErr != nil {
-			return nil, fmt.Errorf("merge budget item into P&L: %w", mErr)
-		}
-		b.PnLEntryID = &pnlID
+	var mergeFn BudgetPnLMergerFunc
+	if shouldMerge {
+		mergeFn = s.budgetPnLMerger
 	}
-	created, err := s.repo.CreateBudgetItem(ctx, b)
+	created, err := s.repo.CreateBudgetItem(ctx, b, mergeFn)
 	if err != nil {
 		return nil, err
 	}
@@ -375,32 +474,7 @@ func (s *Service) ApproveBudgetItem(ctx context.Context, festSlug, taskID, itemI
 	if err != nil {
 		return nil, err
 	}
-	existing, err := s.repo.GetBudgetItemByID(ctx, taskID, itemID)
-	if err != nil {
-		return nil, err
-	}
-	if existing.FestID != fest.ID {
-		return nil, ErrBudgetItemNotFound
-	}
-	if existing.Status == BudgetStatusApproved {
-		return existing, nil
-	}
-
-	now := time.Now().UTC()
-	existing.Status = BudgetStatusApproved
-	existing.ReviewedBy = &reviewerID
-	existing.ReviewedAt = &now
-	existing.ReviewComment = nil
-
-	// Automatically merge approved budget item into the central P&L sheet.
-	if existing.PnLEntryID == nil && s.budgetPnLMerger != nil {
-		pnlID, mErr := s.budgetPnLMerger(ctx, fest.ID, taskID, existing.EntryType, existing.Title, existing.Amount, existing.Reason, existing.ProofURL, reviewerID)
-		if mErr != nil {
-			return nil, fmt.Errorf("merge budget item into P&L: %w", mErr)
-		}
-		existing.PnLEntryID = &pnlID
-	}
-	return s.repo.UpdateBudgetItem(ctx, *existing)
+	return s.repo.ReviewBudgetItemTx(ctx, fest.ID, taskID, itemID, reviewerID, BudgetStatusApproved, "", true, s.budgetPnLMerger)
 }
 
 func (s *Service) ReviewBudgetItem(ctx context.Context, festSlug, taskID, itemID, reviewerID, status, comment string) (*BudgetItem, error) {
@@ -408,26 +482,7 @@ func (s *Service) ReviewBudgetItem(ctx context.Context, festSlug, taskID, itemID
 	if err != nil {
 		return nil, err
 	}
-	existing, err := s.repo.GetBudgetItemByID(ctx, taskID, itemID)
-	if err != nil {
-		return nil, err
-	}
-	if existing.FestID != fest.ID {
-		return nil, ErrBudgetItemNotFound
-	}
-	nextStatus, revBy, revAt, revComment, shouldMerge, err := pnl.TransitionBudgetReview(existing.Status, status, comment, reviewerID, time.Now().UTC())
-	if err != nil {
-		if errors.Is(err, pnl.ErrBudgetAlreadyApproved) {
-			return nil, ErrBudgetAlreadyApproved
-		}
-		return nil, ErrBudgetNotReviewable
-	}
-	existing.Status = nextStatus
-	existing.ReviewedBy = revBy
-	existing.ReviewedAt = revAt
-	existing.ReviewComment = revComment
-	_ = shouldMerge
-	return s.repo.UpdateBudgetItem(ctx, *existing)
+	return s.repo.ReviewBudgetItemTx(ctx, fest.ID, taskID, itemID, reviewerID, status, comment, false, s.budgetPnLMerger)
 }
 
 // --- Handlers ---

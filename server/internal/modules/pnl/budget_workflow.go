@@ -5,6 +5,8 @@ import (
 	"errors"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 const (
@@ -91,8 +93,7 @@ func TransitionBudgetReview(currentStatus, decision, comment, reviewerID string,
 	return decision, &r, &t, c, decision == BudgetStatusApproved, nil
 }
 
-// MergeBudgetSource creates the corresponding fest_pnl_entries record for any approved budget source.
-func (s *Service) MergeBudgetSource(ctx context.Context, req BudgetMergeRequest) (string, error) {
+func buildBudgetMergeEntry(req BudgetMergeRequest) Entry {
 	amt := req.Amount
 	var createdBy *string
 	if req.ActorID != "" {
@@ -112,7 +113,7 @@ func (s *Service) MergeBudgetSource(ctx context.Context, req BudgetMergeRequest)
 		category = "hospitality"
 	}
 
-	entry, err := s.repo.Create(ctx, Entry{
+	return Entry{
 		FestID:              req.FestID,
 		TaskID:              taskID,
 		EntryType:           req.EntryType,
@@ -125,9 +126,20 @@ func (s *Service) MergeBudgetSource(ctx context.Context, req BudgetMergeRequest)
 		IncurredAt:          time.Now().UTC(),
 		ReimbursementStatus: ReimbursementNotApplicable,
 		CreatedBy:           createdBy,
-	})
+	}
+}
+
+// MergeBudgetSource creates the corresponding fest_pnl_entries record for any approved budget source.
+func (s *Service) MergeBudgetSource(ctx context.Context, req BudgetMergeRequest) (string, error) {
+	entry, err := s.repo.Create(ctx, buildBudgetMergeEntry(req))
 	if err != nil {
 		return "", err
 	}
 	return entry.ID, nil
+}
+
+// MergeBudgetSourceTx creates the corresponding fest_pnl_entries record inside the caller's
+// PostgreSQL transaction so source-item status transitions and P&L inserts commit or roll back atomically.
+func (s *Service) MergeBudgetSourceTx(ctx context.Context, tx pgx.Tx, req BudgetMergeRequest) (string, error) {
+	return s.repo.CreateTx(ctx, tx, buildBudgetMergeEntry(req))
 }

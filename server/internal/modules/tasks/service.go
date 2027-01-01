@@ -7,6 +7,7 @@ import (
 
 	"devclubxnst.com/cadence/internal/modules/fests"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 var (
@@ -32,8 +33,9 @@ type CommentMentionNotifier func(ctx context.Context, fest *fests.Fest, taskID, 
 // TaskFinanceSyncFunc is invoked whenever a task's budget or actual amount changes to keep the central P&L sheet in sync.
 type TaskFinanceSyncFunc func(ctx context.Context, fest *fests.Fest, task *Task, actorID string, proofURL *string, note string)
 
-// BudgetPnLMergerFunc merges an approved task budget item into the central P&L sheet and returns the created pnl_entry_id.
-type BudgetPnLMergerFunc func(ctx context.Context, festID, taskID, entryType, title string, amount float64, reason string, proofURL *string, actorID string) (string, error)
+// BudgetPnLMergerFunc merges an approved task budget item into the central P&L sheet inside the caller's transaction
+// and returns the created pnl_entry_id.
+type BudgetPnLMergerFunc func(ctx context.Context, tx pgx.Tx, festID, taskID, entryType, title string, amount float64, reason string, proofURL *string, actorID string) (string, error)
 
 // ApprovalNotifier is invoked when a task budget item enters pending_approval.
 type ApprovalNotifier func(ctx context.Context, fest *fests.Fest, taskID, itemID, title string, amount float64, requestedBy string)

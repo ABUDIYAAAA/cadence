@@ -106,10 +106,26 @@ func main() {
 	}
 	defer func() { _ = chatNotifBroker.Close() }()
 
+	notifFanoutBroker, err := amqpqueue.NewAMQPBroker(amqpqueue.Config{
+		URL:            cfg.RabbitMQURL,
+		QueueName:      notifications.FanoutQueueName,
+		DLQName:        notifications.FanoutDLQName,
+		ConsumerPrefix: "notif-fanout-worker",
+		Prefetch:       10,
+		MaxRetries:     amqpqueue.DefaultMaxRetries,
+		PublishTimeout: 5 * time.Second,
+		Logger:         appLogger.With(slog.String("component", "notif_fanout_amqp")),
+	})
+	if err != nil {
+		log.Fatalf("Failed to connect notification fan-out AMQP broker: %v", err)
+	}
+	defer func() { _ = notifFanoutBroker.Close() }()
+
 	relayBrokers := map[string]amqpqueue.Broker{
-		audit.QueueName:            auditBroker,
-		media.QueueName:            mediaBroker,
-		chat.NotificationQueueName: chatNotifBroker,
+		audit.QueueName:               auditBroker,
+		media.QueueName:               mediaBroker,
+		chat.NotificationQueueName:    chatNotifBroker,
+		notifications.FanoutQueueName: notifFanoutBroker,
 	}
 
 	var cfSyncBroker amqpqueue.Broker
@@ -194,6 +210,7 @@ func main() {
 	}
 
 	notifService := notifications.NewService(notifications.NewRepository(dbPool), notifPublisher, appLogger)
+	reg.Register(notifications.NewWorker(notifFanoutBroker, notifService, concurrency, appLogger))
 	reg.Register(chat.NewWorker(
 		chatNotifBroker,
 		chatRepo,

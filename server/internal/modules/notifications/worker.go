@@ -1,0 +1,374 @@
+package notifications
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"strings"
+
+	"devclubxnst.com/cadence/internal/outbox"
+	"devclubxnst.com/cadence/internal/worker"
+	"devclubxnst.com/cadence/pkg/amqpqueue"
+)
+
+const (
+	// FanoutQueueName is the RabbitMQ queue used for async multi-recipient notification fan-out.
+	FanoutQueueName = "notifications.fanout"
+	// FanoutDLQName is the dead-letter queue for malformed or permanently failed fan-out jobs.
+	FanoutDLQName = "notifications.fanout.dlq"
+	// FanoutEventType is the outbox_events.event_type for notification fan-out jobs.
+	FanoutEventType = "notification.fanout"
+	// WorkerName is the registry name for the notification fan-out worker in cmd/worker.
+	WorkerName = "notifications_fanout"
+)
+
+// FanoutItem represents a single personalized notification inside a batch fan-out job
+// (for example, judging panel releases where each recipient has a distinct panel/venue/ETA).
+type FanoutItem struct {
+	UserID string          `json:"user_id"`
+	Title  string          `json:"title"`
+	Body   string          `json:"body"`
+	Meta   json.RawMessage `json:"meta,omitempty"`
+}
+
+// FanoutJob is the self-contained payload persisted in outbox_events and relayed to RabbitMQ.
+// Either (UserIDs + Title/Body/Meta) for shared broadcasts or Items for personalized batches is populated.
+type FanoutJob struct {
+	Type    NotificationType `json:"type"`
+	FestID  string           `json:"fest_id"`
+	UserIDs []string         `json:"user_ids,omitempty"`
+	Title   string           `json:"title,omitempty"`
+	Body    string           `json:"body,omitempty"`
+	Meta    json.RawMessage  `json:"meta,omitempty"`
+	Items   []FanoutItem     `json:"items,omitempty"`
+}
+
+// WithOutbox enables async multi-recipient fan-out through the transactional outbox.
+func (s *Service) WithOutbox(w *outbox.Writer) *Service {
+	s.outbox = w
+	return s
+}
+
+func dedupeUserIDs(ids []string) []string {
+	seen := make(map[string]struct{}, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+func marshalMeta(meta any) (json.RawMessage, error) {
+	if meta == nil {
+		return nil, nil
+	}
+	if raw, ok := meta.(json.RawMessage); ok {
+		return raw, nil
+	}
+	b, err := json.Marshal(meta)
+	if err != nil {
+		return nil, fmt.Errorf("marshal notification metadata: %w", err)
+	}
+	return b, nil
+}
+
+// EnqueueFanout enqueues a shared-payload broadcast notification for many recipients as a single
+// outbox_events row. When no outbox writer is configured, it falls back to inline delivery.
+func (s *Service) EnqueueFanout(
+	ctx context.Context,
+	festID string,
+	notifType NotificationType,
+	userIDs []string,
+	title, body string,
+	meta any,
+) error {
+	cleanIDs := dedupeUserIDs(userIDs)
+	if len(cleanIDs) == 0 {
+		return nil
+	}
+	rawMeta, err := marshalMeta(meta)
+	if err != nil {
+		return err
+	}
+	if s.outbox != nil {
+		job := FanoutJob{
+			Type:    notifType,
+			FestID:  festID,
+			UserIDs: cleanIDs,
+			Title:   title,
+			Body:    body,
+			Meta:    rawMeta,
+		}
+		return s.outbox.Enqueue(ctx, "", FanoutQueueName, FanoutEventType, job)
+	}
+
+	var firstErr error
+	for _, uid := range cleanIDs {
+		if err := s.deliverSingle(ctx, uid, festID, notifType, title, body, rawMeta); err != nil {
+			s.logger.Warn("inline notification delivery failed",
+				slog.String("type", string(notifType)),
+				slog.String("user_id", uid),
+				slog.Any("error", err),
+			)
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
+
+// EnqueueFanoutItems enqueues personalized per-recipient notifications as a single outbox_events row.
+// When no outbox writer is configured, it falls back to inline delivery.
+func (s *Service) EnqueueFanoutItems(
+	ctx context.Context,
+	festID string,
+	notifType NotificationType,
+	items []FanoutItem,
+) error {
+	clean := make([]FanoutItem, 0, len(items))
+	for _, it := range items {
+		if strings.TrimSpace(it.UserID) == "" {
+			continue
+		}
+		clean = append(clean, it)
+	}
+	if len(clean) == 0 {
+		return nil
+	}
+	if s.outbox != nil {
+		job := FanoutJob{
+			Type:   notifType,
+			FestID: festID,
+			Items:  clean,
+		}
+		return s.outbox.Enqueue(ctx, "", FanoutQueueName, FanoutEventType, job)
+	}
+
+	var firstErr error
+	for _, it := range clean {
+		if err := s.deliverSingle(ctx, it.UserID, festID, notifType, it.Title, it.Body, it.Meta); err != nil {
+			s.logger.Warn("inline personalized notification delivery failed",
+				slog.String("type", string(notifType)),
+				slog.String("user_id", it.UserID),
+				slog.Any("error", err),
+			)
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
+
+func (s *Service) deliverSingle(
+	ctx context.Context,
+	userID, festID string,
+	notifType NotificationType,
+	title, body string,
+	rawMeta json.RawMessage,
+) error {
+	if userID == "" {
+		return nil
+	}
+	if notifType == TypeTaskAssigned {
+		prefs, err := s.repo.GetPreferences(ctx, userID)
+		if err == nil && !prefs.TaskAssignedEnabled {
+			return nil
+		}
+	}
+	var fID *string
+	if festID != "" {
+		fID = &festID
+	}
+	_, err := s.Send(ctx, userID, fID, notifType, title, body, rawMeta)
+	return err
+}
+
+// DeliverFanoutJob processes a single decoded FanoutJob inside the worker process.
+// It logs individual recipient errors so one bad row cannot block the rest of the batch,
+// and returns an error only if every attempted delivery fails (enabling broker retry).
+func (s *Service) DeliverFanoutJob(ctx context.Context, job FanoutJob) error {
+	var (
+		attempted int
+		failed    int
+		firstErr  error
+	)
+
+	handleErr := func(uid string, err error) {
+		failed++
+		if firstErr == nil {
+			firstErr = err
+		}
+		s.logger.Warn("failed to deliver fanned-out notification",
+			slog.String("type", string(job.Type)),
+			slog.String("fest_id", job.FestID),
+			slog.String("user_id", uid),
+			slog.Any("error", err),
+		)
+	}
+
+	if len(job.Items) > 0 {
+		for _, it := range job.Items {
+			if strings.TrimSpace(it.UserID) == "" {
+				continue
+			}
+			attempted++
+			if err := s.deliverSingle(ctx, it.UserID, job.FestID, job.Type, it.Title, it.Body, it.Meta); err != nil {
+				handleErr(it.UserID, err)
+			}
+		}
+	} else {
+		for _, uid := range dedupeUserIDs(job.UserIDs) {
+			attempted++
+			if err := s.deliverSingle(ctx, uid, job.FestID, job.Type, job.Title, job.Body, job.Meta); err != nil {
+				handleErr(uid, err)
+			}
+		}
+	}
+
+	if attempted > 0 && failed == attempted {
+		return fmt.Errorf("all %d notification deliveries failed for type=%s: %w", failed, job.Type, firstErr)
+	}
+	return nil
+}
+
+// NewWorker returns a QueueWorker consuming notifications.fanout jobs from RabbitMQ.
+// Malformed payloads are marked Permanent so they route directly to the DLQ.
+func NewWorker(broker amqpqueue.Broker, svc *Service, concurrency int, logger *slog.Logger) worker.Worker {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	handler := func(ctx context.Context, msg amqpqueue.Delivery) error {
+		var job FanoutJob
+		if err := json.Unmarshal(msg.Body, &job); err != nil {
+			return amqpqueue.Permanent(fmt.Errorf("decode notification fanout job: %w", err))
+		}
+		if job.Type == "" {
+			return amqpqueue.Permanent(fmt.Errorf("notification fanout job missing type"))
+		}
+		if len(job.UserIDs) == 0 && len(job.Items) == 0 {
+			return nil
+		}
+		return svc.DeliverFanoutJob(ctx, job)
+	}
+	return worker.NewQueueWorker(WorkerName, broker, handler, concurrency, logger)
+}
+
+// Formatters shared by inline Send* and async Enqueue* paths so titles & bodies never diverge.
+
+func FormatTaskAssigned(meta TaskAssignedMetadata) (title, body string) {
+	title = "New task assigned"
+	body = fmt.Sprintf("You have been assigned \"%s\"", meta.TaskTitle)
+	if meta.FestName != "" {
+		body = fmt.Sprintf("You have been assigned \"%s\" in %s", meta.TaskTitle, meta.FestName)
+	}
+	return title, body
+}
+
+func FormatTaskCommentMention(meta TaskCommentMentionMetadata) (title, body string) {
+	title = "You were mentioned in a comment"
+	author := meta.AuthorName
+	if author == "" {
+		author = "A teammate"
+	}
+	return title, fmt.Sprintf("%s mentioned you on \"%s\"", author, meta.TaskTitle)
+}
+
+func FormatEventAnnouncement(meta EventAnnouncementMetadata) (title, body string) {
+	title = fmt.Sprintf("New update for %s", meta.EventName)
+	if meta.Category == "problem_statement" {
+		title = fmt.Sprintf("Problem statement released: %s", meta.EventName)
+	}
+	return title, meta.Title
+}
+
+func FormatFestAnnouncement(meta FestAnnouncementMetadata) (title, body string) {
+	title = fmt.Sprintf("Announcement from %s", meta.FestName)
+	if meta.Category == "emergency" {
+		title = fmt.Sprintf("Urgent: %s", meta.FestName)
+	}
+	return title, meta.Title
+}
+
+func FormatEventRegistrationStatus(meta EventRegistrationStatusMetadata) (title, body string) {
+	subject := "Your registration"
+	if meta.TeamName != "" {
+		subject = fmt.Sprintf("Team %q", meta.TeamName)
+	}
+	switch meta.Status {
+	case "approved", "confirmed":
+		title = fmt.Sprintf("%s approved", meta.EventName)
+		body = fmt.Sprintf("%s has been approved for %s.", subject, meta.EventName)
+	case "promoted":
+		title = fmt.Sprintf("Promoted from waitlist: %s", meta.EventName)
+		body = fmt.Sprintf("%s has been moved off the waitlist and confirmed for %s.", subject, meta.EventName)
+	case "waitlisted":
+		title = fmt.Sprintf("Waitlisted: %s", meta.EventName)
+		body = fmt.Sprintf("%s has been placed on the waitlist for %s.", subject, meta.EventName)
+	case "rejected":
+		title = fmt.Sprintf("Registration update: %s", meta.EventName)
+		body = fmt.Sprintf("%s was not approved for %s.", subject, meta.EventName)
+	default:
+		title = fmt.Sprintf("Registration update: %s", meta.EventName)
+		body = fmt.Sprintf("%s status for %s is now %s.", subject, meta.EventName, meta.Status)
+	}
+	if meta.Reason != "" {
+		body = fmt.Sprintf("%s Reason: %s", body, meta.Reason)
+	}
+	return title, body
+}
+
+func FormatEventAccessGranted(meta EventAccessGrantedMetadata) (title, body string) {
+	title = fmt.Sprintf("Added to %s", meta.EventName)
+	body = fmt.Sprintf("You have been added to %s.", meta.EventName)
+	if meta.FestName != "" {
+		body = fmt.Sprintf("You have been added to %s in %s.", meta.EventName, meta.FestName)
+	}
+	return title, body
+}
+
+func FormatApprovalRequested(meta ApprovalRequestedMetadata) (title, body string) {
+	switch meta.Kind {
+	case "event_publish":
+		return "Event publish approval needed", fmt.Sprintf("%q is waiting for approval to be published.", meta.Title)
+	case "event_announcement":
+		return "Event announcement approval needed", fmt.Sprintf("Announcement %q for %s is waiting for approval.", meta.Title, meta.EventName)
+	case "fest_announcement":
+		return "Fest announcement approval needed", fmt.Sprintf("Fest announcement %q is waiting for approval.", meta.Title)
+	case "budget_item":
+		return "Budget item approval needed", fmt.Sprintf("Budget item %q (%.2f) is waiting for approval.", meta.Title, meta.Amount)
+	case "hospitality_budget_item":
+		return "Hospitality budget approval needed", fmt.Sprintf("Guest budget item %q (%.2f) is waiting for approval.", meta.Title, meta.Amount)
+	default:
+		return "Approval needed", fmt.Sprintf("%q is waiting for approval.", meta.Title)
+	}
+}
+
+func FormatJudgingPanelsReleased(meta JudgingReleaseMetadata) (title, body string) {
+	title = fmt.Sprintf("Judging panels released: %s", meta.RoundName)
+	if meta.Role == "judge" {
+		return title, fmt.Sprintf("You are assigned to %s (%s) for %s — %s.", meta.PanelName, meta.Venue, meta.EventName, meta.RoundName)
+	}
+	if meta.PanelName != "" {
+		return title, fmt.Sprintf("Your judging slot is ready for %s (%s): %s at %s.", meta.EventName, meta.RoundName, meta.PanelName, meta.Venue)
+	}
+	return title, fmt.Sprintf("The judging lineup for %s — %s is now live.", meta.EventName, meta.RoundName)
+}
+
+func FormatJudgingLeaderboardReleased(meta JudgingReleaseMetadata) (title, body string) {
+	return fmt.Sprintf("Leaderboard live: %s", meta.EventName), fmt.Sprintf("The leaderboard for %s — %s has been published.", meta.EventName, meta.RoundName)
+}
+
+func FormatJudgingSubmissionFormReleased(meta JudgingReleaseMetadata) (title, body string) {
+	return fmt.Sprintf("Submission form open: %s", meta.RoundName), fmt.Sprintf("The submission form for %s — %s is now open.", meta.EventName, meta.RoundName)
+}

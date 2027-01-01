@@ -2,6 +2,7 @@ package bootstrap
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -118,6 +119,7 @@ func wireJudging(
 		eventsRepo.IsEventOrganiser,
 	).WithRealtimePublisher(wsHub).WithAuditor(auditRecorder).WithPanelsReleasedNotifier(
 		func(notifyCtx context.Context, fest *fests.Fest, ev *judging.EventInfo, round *judging.Round, recipients []judging.PanelsReleasedRecipient) {
+			items := make([]notifications.FanoutItem, 0, len(recipients))
 			for _, rec := range recipients {
 				meta := notifications.JudgingReleaseMetadata{
 					FestSlug:  fest.Slug,
@@ -136,9 +138,17 @@ func wireJudging(
 					meta.TrackID = *round.TrackID
 					meta.TrackName = round.TrackName
 				}
-				if _, err := notifService.SendJudgingPanelsReleased(notifyCtx, rec.UserID, fest.ID, meta); err != nil {
-					appLogger.Warn("failed to send judging panels released notification", slog.String("user_id", rec.UserID), slog.Any("error", err))
-				}
+				title, body := notifications.FormatJudgingPanelsReleased(meta)
+				rawMeta, _ := json.Marshal(meta)
+				items = append(items, notifications.FanoutItem{
+					UserID: rec.UserID,
+					Title:  title,
+					Body:   body,
+					Meta:   rawMeta,
+				})
+			}
+			if err := notifService.EnqueueFanoutItems(notifyCtx, fest.ID, notifications.TypeJudgingPanelsReleased, items); err != nil {
+				appLogger.Warn("failed to enqueue judging panels released notification fan-out", slog.String("round_id", round.ID), slog.Any("error", err))
 			}
 		},
 	).WithLeaderboardReleasedNotifier(
@@ -156,10 +166,9 @@ func wireJudging(
 				meta.TrackID = *round.TrackID
 				meta.TrackName = round.TrackName
 			}
-			for _, uid := range userIDs {
-				if _, err := notifService.SendJudgingLeaderboardReleased(notifyCtx, uid, fest.ID, meta); err != nil {
-					appLogger.Warn("failed to send judging leaderboard released notification", slog.String("user_id", uid), slog.Any("error", err))
-				}
+			title, body := notifications.FormatJudgingLeaderboardReleased(meta)
+			if err := notifService.EnqueueFanout(notifyCtx, fest.ID, notifications.TypeJudgingLeaderboardReleased, userIDs, title, body, meta); err != nil {
+				appLogger.Warn("failed to enqueue judging leaderboard released notification fan-out", slog.String("round_id", round.ID), slog.Any("error", err))
 			}
 		},
 	).WithSubmissionFormReleasedNotifier(
@@ -180,10 +189,9 @@ func wireJudging(
 			if round.FormID != nil {
 				meta.FormID = *round.FormID
 			}
-			for _, uid := range userIDs {
-				if _, err := notifService.SendJudgingSubmissionFormReleased(notifyCtx, uid, fest.ID, meta); err != nil {
-					appLogger.Warn("failed to send judging submission form released notification", slog.String("user_id", uid), slog.Any("error", err))
-				}
+			title, body := notifications.FormatJudgingSubmissionFormReleased(meta)
+			if err := notifService.EnqueueFanout(notifyCtx, fest.ID, notifications.TypeJudgingSubmissionFormOpen, userIDs, title, body, meta); err != nil {
+				appLogger.Warn("failed to enqueue judging submission form released notification fan-out", slog.String("round_id", round.ID), slog.Any("error", err))
 			}
 		},
 	)

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"time"
 
+	"devclubxnst.com/cadence/internal/outbox"
 	"devclubxnst.com/cadence/internal/realtime"
 )
 
@@ -18,6 +19,7 @@ type Publisher interface {
 type Service struct {
 	repo      *Repository
 	publisher Publisher
+	outbox    *outbox.Writer
 	logger    *slog.Logger
 }
 
@@ -47,11 +49,15 @@ func (s *Service) Send(
 
 	var rawMeta json.RawMessage
 	if meta != nil {
-		b, err := json.Marshal(meta)
-		if err != nil {
-			return nil, fmt.Errorf("marshal notification metadata: %w", err)
+		if pre, ok := meta.(json.RawMessage); ok {
+			rawMeta = pre
+		} else {
+			b, err := json.Marshal(meta)
+			if err != nil {
+				return nil, fmt.Errorf("marshal notification metadata: %w", err)
+			}
+			rawMeta = b
 		}
-		rawMeta = b
 	}
 
 	n, err := s.repo.Create(ctx, userID, festID, notifType, title, body, rawMeta)

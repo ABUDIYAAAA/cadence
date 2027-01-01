@@ -39,10 +39,9 @@ func wireNotificationsAndFinance(
 			Deadline:   task.Deadline,
 			AssignedBy: assignedBy,
 		}
-		for _, targetUserID := range assigneeUserIDs {
-			if _, err := notifService.SendTaskAssigned(notifyCtx, targetUserID, fest.ID, meta); err != nil {
-				appLogger.Warn("failed to send task assigned notification", slog.String("user_id", targetUserID), slog.Any("error", err))
-			}
+		title, body := notifications.FormatTaskAssigned(meta)
+		if err := notifService.EnqueueFanout(notifyCtx, fest.ID, notifications.TypeTaskAssigned, assigneeUserIDs, title, body, meta); err != nil {
+			appLogger.Warn("failed to enqueue task assigned notification fan-out", slog.String("task_id", task.ID), slog.Any("error", err))
 		}
 	})
 
@@ -59,14 +58,12 @@ func wireNotificationsAndFinance(
 			Category:       a.Category,
 			Title:          a.Title,
 		}
-		for _, targetUserID := range memberUserIDs {
-			if _, err := notifService.SendFestAnnouncement(notifyCtx, targetUserID, fest.ID, meta); err != nil {
-				appLogger.Warn("failed to send fest announcement notification",
-					slog.String("user_id", targetUserID),
-					slog.String("announcement_id", a.ID),
-					slog.Any("error", err),
-				)
-			}
+		title, body := notifications.FormatFestAnnouncement(meta)
+		if err := notifService.EnqueueFanout(notifyCtx, fest.ID, notifications.TypeFestAnnouncement, memberUserIDs, title, body, meta); err != nil {
+			appLogger.Warn("failed to enqueue fest announcement notification fan-out",
+				slog.String("announcement_id", a.ID),
+				slog.Any("error", err),
+			)
 		}
 	})
 
@@ -87,14 +84,12 @@ func wireNotificationsAndFinance(
 			Category:       a.Category,
 			Title:          a.Title,
 		}
-		for _, targetUserID := range participantUserIDs {
-			if _, err := notifService.SendEventAnnouncement(notifyCtx, targetUserID, fest.ID, meta); err != nil {
-				appLogger.Warn("failed to send event announcement notification",
-					slog.String("user_id", targetUserID),
-					slog.String("announcement_id", a.ID),
-					slog.Any("error", err),
-				)
-			}
+		title, body := notifications.FormatEventAnnouncement(meta)
+		if err := notifService.EnqueueFanout(notifyCtx, fest.ID, notifications.TypeEventAnnouncement, participantUserIDs, title, body, meta); err != nil {
+			appLogger.Warn("failed to enqueue event announcement notification fan-out",
+				slog.String("announcement_id", a.ID),
+				slog.Any("error", err),
+			)
 		}
 	})
 
@@ -129,14 +124,12 @@ func wireNotificationsAndFinance(
 			Status:         status,
 			Reason:         reasonStr,
 		}
-		for _, targetUserID := range targetUserIDs {
-			if _, err := notifService.SendEventRegistrationStatus(notifyCtx, targetUserID, fest.ID, meta); err != nil {
-				appLogger.Warn("failed to send registration status notification",
-					slog.String("user_id", targetUserID),
-					slog.String("registration_id", reg.ID),
-					slog.Any("error", err),
-				)
-			}
+		title, body := notifications.FormatEventRegistrationStatus(meta)
+		if err := notifService.EnqueueFanout(notifyCtx, fest.ID, notifications.TypeEventRegistrationStatus, targetUserIDs, title, body, meta); err != nil {
+			appLogger.Warn("failed to enqueue registration status notification fan-out",
+				slog.String("registration_id", reg.ID),
+				slog.Any("error", err),
+			)
 		}
 	})
 
@@ -150,18 +143,20 @@ func wireNotificationsAndFinance(
 			)
 			return
 		}
+		targets := make([]string, 0, len(userIDs))
 		for _, targetUserID := range userIDs {
 			if targetUserID == meta.RequestedBy {
 				continue
 			}
-			if _, err := notifService.SendApprovalRequested(notifyCtx, targetUserID, fest.ID, meta); err != nil {
-				appLogger.Warn("failed to send approval requested notification",
-					slog.String("user_id", targetUserID),
-					slog.String("kind", meta.Kind),
-					slog.String("entity_id", meta.EntityID),
-					slog.Any("error", err),
-				)
-			}
+			targets = append(targets, targetUserID)
+		}
+		title, body := notifications.FormatApprovalRequested(meta)
+		if err := notifService.EnqueueFanout(notifyCtx, fest.ID, notifications.TypeApprovalRequested, targets, title, body, meta); err != nil {
+			appLogger.Warn("failed to enqueue approval requested notification fan-out",
+				slog.String("kind", meta.Kind),
+				slog.String("entity_id", meta.EntityID),
+				slog.Any("error", err),
+			)
 		}
 	}
 
@@ -216,14 +211,12 @@ func wireNotificationsAndFinance(
 			FestName:   fest.Name,
 			Visibility: ev.Visibility,
 		}
-		for _, targetUserID := range addedUserIDs {
-			if _, err := notifService.SendEventAccessGranted(notifyCtx, targetUserID, fest.ID, meta); err != nil {
-				appLogger.Warn("failed to send event access granted notification",
-					slog.String("user_id", targetUserID),
-					slog.String("event_id", ev.ID),
-					slog.Any("error", err),
-				)
-			}
+		title, body := notifications.FormatEventAccessGranted(meta)
+		if err := notifService.EnqueueFanout(notifyCtx, fest.ID, notifications.TypeEventAccessGranted, addedUserIDs, title, body, meta); err != nil {
+			appLogger.Warn("failed to enqueue event access granted notification fan-out",
+				slog.String("event_id", ev.ID),
+				slog.Any("error", err),
+			)
 		}
 	})
 
@@ -281,10 +274,13 @@ func wireNotificationsAndFinance(
 			AuthorName: comment.AuthorName,
 			Snippet:    snippet,
 		}
-		for _, targetUserID := range mentionedUserIDs {
-			if _, err := notifService.SendTaskCommentMention(notifyCtx, targetUserID, fest.ID, meta); err != nil {
-				appLogger.Warn("failed to send comment mention notification", slog.String("user_id", targetUserID), slog.Any("error", err))
-			}
+		title, body := notifications.FormatTaskCommentMention(meta)
+		if err := notifService.EnqueueFanout(notifyCtx, fest.ID, notifications.TypeTaskCommentMention, mentionedUserIDs, title, body, meta); err != nil {
+			appLogger.Warn("failed to enqueue comment mention notification fan-out",
+				slog.String("task_id", taskID),
+				slog.String("comment_id", comment.ID),
+				slog.Any("error", err),
+			)
 		}
 	})
 

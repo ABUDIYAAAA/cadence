@@ -373,9 +373,9 @@ func NewApplication(ctx context.Context) (*Application, error) {
 		appLogger,
 	)
 
-	// Notifications module (persists in Postgres + pushes live over WebSockets)
+	// Notifications module (persists in Postgres + pushes live over WebSockets; bulk fan-out via transactional outbox)
 	notifRepo := notifications.NewRepository(dbPool)
-	notifService := notifications.NewService(notifRepo, wsHub, appLogger)
+	notifService := notifications.NewService(notifRepo, wsHub, appLogger).WithOutbox(outboxWriter)
 	notifHandler := notifications.NewHandler(notifService)
 	notifService.StartDeadlineReminderWorker(ctx, 15*time.Minute)
 

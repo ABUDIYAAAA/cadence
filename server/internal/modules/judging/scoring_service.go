@@ -2,12 +2,14 @@ package judging
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"strings"
 	"time"
 
 	"devclubxnst.com/cadence/internal/modules/fests"
 	"devclubxnst.com/cadence/internal/realtime"
+	pkgAudit "devclubxnst.com/cadence/pkg/audit"
 )
 
 // authorizeEventCoordinator allows volunteers and above (fest.judging.coordinate, fest.judging.manage,
@@ -157,7 +159,7 @@ func (s *Service) UpsertRubric(ctx context.Context, festSlug, eventSlug, roundID
 	}
 
 	createdBy := userID
-	return s.repo.UpsertRubric(ctx, Rubric{
+	rub, err := s.repo.UpsertRubric(ctx, Rubric{
 		FestID:            fest.ID,
 		EventID:           ev.ID,
 		RoundID:           roundID,
@@ -168,6 +170,13 @@ func (s *Service) UpsertRubric(ctx context.Context, festSlug, eventSlug, roundID
 		Criteria:          criteria,
 		CreatedBy:         &createdBy,
 	})
+	if err == nil {
+		s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionJudgingRubricUpserted, pkgAudit.TargetJudgingRubric, rub.ID,
+			fmt.Sprintf("Upserted %s rubric (%d criteria) for round %s", rub.ScoringMode, len(rub.Criteria), roundID),
+			pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, RoundID: roundID, EntityID: rub.ID, Details: map[string]any{"scoring_mode": rub.ScoringMode, "target_max_score": rub.TargetMaxScore, "negative_marking": rub.NegativeMarking, "criteria_count": len(rub.Criteria)}},
+		)
+	}
+	return rub, err
 }
 
 func (s *Service) CopyRubricFromRound(ctx context.Context, festSlug, eventSlug, targetRoundID, sourceRoundID, userID string) (*Rubric, error) {
@@ -189,7 +198,7 @@ func (s *Service) CopyRubricFromRound(ctx context.Context, festSlug, eventSlug, 
 		return nil, err
 	}
 	createdBy := userID
-	return s.repo.UpsertRubric(ctx, Rubric{
+	rub, err := s.repo.UpsertRubric(ctx, Rubric{
 		FestID:            fest.ID,
 		EventID:           ev.ID,
 		RoundID:           targetRoundID,
@@ -200,6 +209,13 @@ func (s *Service) CopyRubricFromRound(ctx context.Context, festSlug, eventSlug, 
 		Criteria:          src.Criteria,
 		CreatedBy:         &createdBy,
 	})
+	if err == nil {
+		s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionJudgingRubricCopied, pkgAudit.TargetJudgingRubric, rub.ID,
+			fmt.Sprintf("Copied rubric from round %s to round %s", sourceRoundID, targetRoundID),
+			pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, RoundID: targetRoundID, EntityID: rub.ID, Details: map[string]any{"source_round_id": sourceRoundID}},
+		)
+	}
+	return rub, err
 }
 
 // --- Move / Advance Teams Between Rounds ---
@@ -264,6 +280,10 @@ func (s *Service) AdvanceEntriesToRound(ctx context.Context, festSlug, eventSlug
 		if err := s.repo.UpsertPanelEntries(ctx, fest.ID, ev.ID, targetRoundID, *req.TargetPanelID, subjects, AssignedViaManual, actorID); err != nil {
 			return nil, err
 		}
+		s.recordAudit(ctx, fest.ID, actorID, pkgAudit.ActionJudgingEntriesAdvanced, pkgAudit.TargetJudgingRound, targetRoundID,
+			fmt.Sprintf("Advanced %d entries into round %s (panel %s)", len(subjects), targetRoundID, *req.TargetPanelID),
+			pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, RoundID: targetRoundID, PanelID: *req.TargetPanelID, Details: map[string]any{"moved_count": len(subjects), "source_round_id": req.SourceRoundID, "top_n": req.TopN}},
+		)
 		return &AdvanceEntriesResult{TargetRoundID: targetRoundID, MovedCount: len(subjects)}, nil
 	}
 
@@ -279,6 +299,10 @@ func (s *Service) AdvanceEntriesToRound(ctx context.Context, festSlug, eventSlug
 	if err := s.repo.ApplyDistributionPlan(ctx, fest.ID, ev.ID, targetRoundID, false, plan, actorID); err != nil {
 		return nil, err
 	}
+	s.recordAudit(ctx, fest.ID, actorID, pkgAudit.ActionJudgingEntriesAdvanced, pkgAudit.TargetJudgingRound, targetRoundID,
+		fmt.Sprintf("Advanced %d entries into round %s", len(subjects), targetRoundID),
+		pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, RoundID: targetRoundID, Details: map[string]any{"moved_count": len(subjects), "source_round_id": req.SourceRoundID, "top_n": req.TopN}},
+	)
 	return &AdvanceEntriesResult{TargetRoundID: targetRoundID, MovedCount: len(subjects)}, nil
 }
 
@@ -434,7 +458,7 @@ func (s *Service) buildRoundLineup(ctx context.Context, ev *EventInfo, round *Ro
 }
 
 func (s *Service) ReorderPanelQueue(ctx context.Context, festSlug, eventSlug, roundID, panelID, userID string, req ReorderQueueRequest) error {
-	_, ev, err := s.authorizeEventCoordinator(ctx, festSlug, eventSlug, userID)
+	fest, ev, err := s.authorizeEventCoordinator(ctx, festSlug, eventSlug, userID)
 	if err != nil {
 		return err
 	}
@@ -447,11 +471,18 @@ func (s *Service) ReorderPanelQueue(ctx context.Context, festSlug, eventSlug, ro
 	if len(req.EntryIDs) == 0 {
 		return ErrInvalidImportData
 	}
-	return s.repo.ReorderPanelQueue(ctx, roundID, panelID, req.EntryIDs)
+	if err := s.repo.ReorderPanelQueue(ctx, roundID, panelID, req.EntryIDs); err != nil {
+		return err
+	}
+	s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionJudgingQueueReordered, pkgAudit.TargetJudgingPanel, panelID,
+		fmt.Sprintf("Reordered %d queue entries in panel %s", len(req.EntryIDs), panelID),
+		pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, RoundID: roundID, PanelID: panelID, Details: map[string]any{"entry_ids": req.EntryIDs}},
+	)
+	return nil
 }
 
 func (s *Service) UpdatePanelEntryQueueStatus(ctx context.Context, festSlug, eventSlug, roundID, panelID, entryID, userID string, req UpdateQueueStatusRequest) error {
-	_, ev, err := s.authorizeEventCoordinator(ctx, festSlug, eventSlug, userID)
+	fest, ev, err := s.authorizeEventCoordinator(ctx, festSlug, eventSlug, userID)
 	if err != nil {
 		return err
 	}
@@ -471,6 +502,10 @@ func (s *Service) UpdatePanelEntryQueueStatus(ctx context.Context, festSlug, eve
 	if err := s.repo.UpdatePanelEntryQueueStatus(ctx, roundID, panelID, entryID, st); err != nil {
 		return err
 	}
+	s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionJudgingQueueStatusUpdated, pkgAudit.TargetJudgingPanel, panelID,
+		fmt.Sprintf("Updated queue status of entry %s to %s", entryID, st),
+		pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, RoundID: roundID, PanelID: panelID, EntityID: entryID, Details: map[string]any{"queue_status": st}},
+	)
 	if round.LineupPublished {
 		s.publishEventUpdate(ctx, ev.ID, "judging.lineup_updated", map[string]any{
 			"round_id":       round.ID,
@@ -530,7 +565,14 @@ func (s *Service) StartScoringEntry(ctx context.Context, festSlug, eventSlug, ro
 	if _, err := s.repo.GetPanelEntryByID(ctx, roundID, panelID, entryID); err != nil {
 		return nil, err
 	}
-	return s.repo.StartScorecardTimer(ctx, fest.ID, ev.ID, roundID, panelID, entryID, judgeUserID)
+	sc, err := s.repo.StartScorecardTimer(ctx, fest.ID, ev.ID, roundID, panelID, entryID, judgeUserID)
+	if err == nil {
+		s.recordAudit(ctx, fest.ID, judgeUserID, pkgAudit.ActionJudgingScoreStarted, pkgAudit.TargetJudgingScorecard, sc.ID,
+			fmt.Sprintf("Judge started scoring entry %s on panel %s", entryID, panelID),
+			pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, RoundID: roundID, PanelID: panelID, EntityID: entryID},
+		)
+	}
+	return sc, err
 }
 
 func (s *Service) SubmitScorecard(ctx context.Context, festSlug, eventSlug, roundID, panelID, entryID, judgeUserID string, req SubmitScorecardRequest) (*Scorecard, error) {
@@ -552,8 +594,15 @@ func (s *Service) SubmitScorecard(ctx context.Context, festSlug, eventSlug, roun
 	if round.Status != RoundStatusActive {
 		return nil, ErrRoundNotActive
 	}
-	if _, err := s.repo.GetPanelEntryByID(ctx, roundID, panelID, entryID); err != nil {
+	if round.ScoresLocked {
+		return nil, ErrScoresLocked
+	}
+	panelEntry, err := s.repo.GetPanelEntryByID(ctx, roundID, panelID, entryID)
+	if err != nil {
 		return nil, err
+	}
+	if panelEntry.ScoresLocked {
+		return nil, ErrScoresLocked
 	}
 	rubric, err := s.repo.GetRubricByRound(ctx, roundID)
 	if err != nil {
@@ -579,6 +628,21 @@ func (s *Service) SubmitScorecard(ctx context.Context, festSlug, eventSlug, roun
 	)
 	if err != nil {
 		return nil, err
+	}
+
+	s.recordAudit(ctx, fest.ID, judgeUserID, pkgAudit.ActionJudgingScoreSubmitted, pkgAudit.TargetJudgingScorecard, sc.ID,
+		fmt.Sprintf("Judge saved %s scorecard (total=%.2f) for entry %s", status, total, entryID),
+		pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, RoundID: roundID, PanelID: panelID, EntityID: entryID, Details: map[string]any{"status": status, "total_score": total, "duration_seconds": sc.DurationSeconds}},
+	)
+
+	// Auto-lock the team/entry once all judges assigned to this panel have submitted.
+	if status == ScorecardStatusSubmitted {
+		if autoLocked, lockErr := s.repo.CheckAndAutoLockPanelEntry(ctx, panelID, entryID); lockErr == nil && autoLocked {
+			s.recordAudit(ctx, fest.ID, judgeUserID, pkgAudit.ActionJudgingScoresLocked, pkgAudit.TargetJudgingLock, entryID,
+				fmt.Sprintf("Auto-locked entry %s after all panel judges submitted scores", entryID),
+				pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, RoundID: roundID, PanelID: panelID, EntityID: entryID, Scope: "entry", Details: map[string]any{"reason": LockReasonAllJudgesSubmitted}},
+			)
+		}
 	}
 
 	if status == ScorecardStatusSubmitted && round.LeaderboardLive {
@@ -754,11 +818,126 @@ func (s *Service) GetTrackLeaderboard(ctx context.Context, festSlug, eventSlug, 
 }
 
 func (s *Service) RotatePublicLeaderboardToken(ctx context.Context, festSlug, eventSlug, roundID, userID string) (string, error) {
-	_, ev, err := s.authorizeEventJudgingManage(ctx, festSlug, eventSlug, userID)
+	fest, ev, err := s.authorizeEventJudgingManage(ctx, festSlug, eventSlug, userID)
 	if err != nil {
 		return "", err
 	}
-	return s.repo.RotatePublicLeaderboardToken(ctx, ev.ID, roundID)
+	tok, err := s.repo.RotatePublicLeaderboardToken(ctx, ev.ID, roundID)
+	if err == nil {
+		s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionJudgingPublicTokenRotated, pkgAudit.TargetJudgingRound, roundID,
+			fmt.Sprintf("Rotated public leaderboard projector token for round %s", roundID),
+			pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, RoundID: roundID},
+		)
+	}
+	return tok, err
+}
+
+// maybeNotifyRoundReleases checks for release transitions on a round and dispatches notifications:
+// 1. lineup_published: false -> true (notifies assigned participants + judges)
+// 2. leaderboard_visibility: !public -> public (notifies event/track confirmed participants)
+// 3. submission/hybrid round with form_id becoming active or gaining a form while active
+func (s *Service) maybeNotifyRoundReleases(ctx context.Context, fest *fests.Fest, ev *EventInfo, before, after *Round) {
+	if after == nil {
+		return
+	}
+
+	// 1. Panels / Lineup Released
+	wasLineup := before != nil && before.LineupPublished
+	if !wasLineup && after.LineupPublished && s.panelsReleasedNotifier != nil {
+		lineup, err := s.buildRoundLineup(ctx, ev, after, true)
+		if err == nil {
+			var recipients []PanelsReleasedRecipient
+			seen := make(map[string]bool)
+			for _, p := range lineup.Panels {
+				for _, e := range p.Entries {
+					if e.UserID != nil && *e.UserID != "" && !seen["p:"+*e.UserID] {
+						seen["p:"+*e.UserID] = true
+						recipients = append(recipients, PanelsReleasedRecipient{
+							UserID: *e.UserID, Role: "participant", PanelName: p.PanelName, Venue: p.Venue, ETA: e.ETA,
+						})
+					}
+					for _, m := range e.Members {
+						if m.UserID != "" && !seen["p:"+m.UserID] {
+							seen["p:"+m.UserID] = true
+							recipients = append(recipients, PanelsReleasedRecipient{
+								UserID: m.UserID, Role: "participant", PanelName: p.PanelName, Venue: p.Venue, ETA: e.ETA,
+							})
+						}
+					}
+				}
+			}
+			if panels, pErr := s.repo.ListPanels(ctx, after.ID); pErr == nil {
+				for _, p := range panels {
+					for _, j := range p.Judges {
+						if j.UserID != "" && !seen["j:"+j.UserID] {
+							seen["j:"+j.UserID] = true
+							recipients = append(recipients, PanelsReleasedRecipient{
+								UserID: j.UserID, Role: "judge", PanelName: p.Name, Venue: p.Venue,
+							})
+						}
+					}
+				}
+			}
+			if len(recipients) > 0 {
+				s.panelsReleasedNotifier(ctx, fest, ev, after, recipients)
+			}
+		}
+	}
+
+	// Helper to collect confirmed participant user IDs scoped to the round's track (or whole event).
+	resolveParticipants := func() []string {
+		eligible, err := s.repo.ListEligibleEntries(ctx, ev)
+		if err != nil {
+			return nil
+		}
+		var trackMap map[string]string
+		if after.TrackID != nil && *after.TrackID != "" {
+			trackMap, _ = s.repo.GetEventTrackEntryMap(ctx, ev.ID)
+		}
+		var teamMembers map[string][]TeamMemberContact
+		if ev.ParticipationMode == "team" {
+			teamMembers, _ = s.repo.ListTeamMembersMap(ctx, ev.ID)
+		}
+		seen := make(map[string]bool)
+		var out []string
+		for _, e := range eligible {
+			if after.TrackID != nil && *after.TrackID != "" && trackMap[e.Key()] != *after.TrackID {
+				continue
+			}
+			if e.UserID != nil && *e.UserID != "" && !seen[*e.UserID] {
+				seen[*e.UserID] = true
+				out = append(out, *e.UserID)
+			}
+			if e.TeamID != nil {
+				for _, m := range teamMembers[*e.TeamID] {
+					if m.UserID != "" && !seen[m.UserID] {
+						seen[m.UserID] = true
+						out = append(out, m.UserID)
+					}
+				}
+			}
+		}
+		return out
+	}
+
+	// 2. Leaderboard Released (became public)
+	wasPublicLB := before != nil && before.LeaderboardVisibility == LeaderboardVisibilityPublic
+	if !wasPublicLB && after.LeaderboardVisibility == LeaderboardVisibilityPublic && s.leaderboardRelNotifier != nil {
+		if uids := resolveParticipants(); len(uids) > 0 {
+			s.leaderboardRelNotifier(ctx, fest, ev, after, uids)
+		}
+	}
+
+	// 3. Submission Form Released (submission/hybrid round with form_id becomes active or gains form while active)
+	hasFormNow := after.Status == RoundStatusActive && after.FormID != nil && *after.FormID != "" &&
+		(after.RoundType == RoundTypeSubmission || after.RoundType == RoundTypeHybrid)
+	hadFormBefore := before != nil && before.Status == RoundStatusActive && before.FormID != nil && *before.FormID != "" &&
+		(before.RoundType == RoundTypeSubmission || before.RoundType == RoundTypeHybrid)
+	if hasFormNow && !hadFormBefore && s.submissionFormNotifier != nil {
+		if uids := resolveParticipants(); len(uids) > 0 {
+			s.submissionFormNotifier(ctx, fest, ev, after, uids)
+		}
+	}
 }
 
 func (s *Service) GetPublicLeaderboardByToken(ctx context.Context, token string) (*LeaderboardResponse, error) {

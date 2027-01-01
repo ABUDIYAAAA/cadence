@@ -521,7 +521,8 @@ func writeError(w http.ResponseWriter, err error) {
 	case errors.Is(err, ErrDuplicateTrackName),
 		errors.Is(err, ErrDuplicatePanelName),
 		errors.Is(err, ErrRoundNotActive),
-		errors.Is(err, ErrLineupNotPublished):
+		errors.Is(err, ErrLineupNotPublished),
+		errors.Is(err, ErrScoresLocked):
 		utils.ErrorJSON(w, http.StatusConflict, err.Error())
 	case errors.Is(err, ErrInvalidTrackName),
 		errors.Is(err, ErrInvalidRoundName),

@@ -756,13 +756,83 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	checkinsService := checkins.NewService(checkinsRepo, festsService, checkinsSigner)
 	checkinsHandler := checkins.NewHandler(checkinsService)
 
-	// Event Judging (tracks, rounds, rubrics, judge panels, queue/ETA, scoring, analytics & live leaderboards)
+	// Event Judging (tracks, rounds, rubrics, judge panels, queue/ETA, scoring, locking, CSV import, exports, audit & live leaderboards)
 	judgingRepo := judging.NewRepository(dbPool)
 	judgingService := judging.NewService(judgingRepo, festsService).WithEventOrganiserChecker(
 		func(checkCtx context.Context, festID, eventID, userID string) (bool, error) {
 			return eventsRepo.IsEventOrganiser(checkCtx, festID, eventID, userID)
 		},
-	).WithRealtimePublisher(wsHub)
+	).WithRealtimePublisher(wsHub).WithAuditor(auditRecorder).WithPanelsReleasedNotifier(
+		func(notifyCtx context.Context, fest *fests.Fest, ev *judging.EventInfo, round *judging.Round, recipients []judging.PanelsReleasedRecipient) {
+			for _, rec := range recipients {
+				meta := notifications.JudgingReleaseMetadata{
+					FestSlug:  fest.Slug,
+					FestName:  fest.Name,
+					EventID:   ev.ID,
+					EventSlug: ev.Slug,
+					EventName: ev.Name,
+					RoundID:   round.ID,
+					RoundName: round.Name,
+					PanelName: rec.PanelName,
+					Venue:     rec.Venue,
+					ETA:       rec.ETA,
+					Role:      rec.Role,
+				}
+				if round.TrackID != nil {
+					meta.TrackID = *round.TrackID
+					meta.TrackName = round.TrackName
+				}
+				if _, err := notifService.SendJudgingPanelsReleased(notifyCtx, rec.UserID, fest.ID, meta); err != nil {
+					appLogger.Warn("failed to send judging panels released notification", slog.String("user_id", rec.UserID), slog.Any("error", err))
+				}
+			}
+		},
+	).WithLeaderboardReleasedNotifier(
+		func(notifyCtx context.Context, fest *fests.Fest, ev *judging.EventInfo, round *judging.Round, userIDs []string) {
+			meta := notifications.JudgingReleaseMetadata{
+				FestSlug:  fest.Slug,
+				FestName:  fest.Name,
+				EventID:   ev.ID,
+				EventSlug: ev.Slug,
+				EventName: ev.Name,
+				RoundID:   round.ID,
+				RoundName: round.Name,
+			}
+			if round.TrackID != nil {
+				meta.TrackID = *round.TrackID
+				meta.TrackName = round.TrackName
+			}
+			for _, uid := range userIDs {
+				if _, err := notifService.SendJudgingLeaderboardReleased(notifyCtx, uid, fest.ID, meta); err != nil {
+					appLogger.Warn("failed to send judging leaderboard released notification", slog.String("user_id", uid), slog.Any("error", err))
+				}
+			}
+		},
+	).WithSubmissionFormReleasedNotifier(
+		func(notifyCtx context.Context, fest *fests.Fest, ev *judging.EventInfo, round *judging.Round, userIDs []string) {
+			meta := notifications.JudgingReleaseMetadata{
+				FestSlug:  fest.Slug,
+				FestName:  fest.Name,
+				EventID:   ev.ID,
+				EventSlug: ev.Slug,
+				EventName: ev.Name,
+				RoundID:   round.ID,
+				RoundName: round.Name,
+			}
+			if round.TrackID != nil {
+				meta.TrackID = *round.TrackID
+				meta.TrackName = round.TrackName
+			}
+			if round.FormID != nil {
+				meta.FormID = *round.FormID
+			}
+			for _, uid := range userIDs {
+				if _, err := notifService.SendJudgingSubmissionFormReleased(notifyCtx, uid, fest.ID, meta); err != nil {
+					appLogger.Warn("failed to send judging submission form released notification", slog.String("user_id", uid), slog.Any("error", err))
+				}
+			}
+		},
+	)
 	judgingHandler := judging.NewHandler(judgingService)
 
 	router.Route("/api/v3", func(r chi.Router) {

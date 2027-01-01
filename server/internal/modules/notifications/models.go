@@ -18,7 +18,10 @@ const (
 	TypeEventRegistrationStatus NotificationType = "event.registration_status"
 	TypeEventAccessGranted      NotificationType = "event.access_granted"
 	TypeFestAnnouncement        NotificationType = "fest.announcement"
-	TypeApprovalRequested       NotificationType = "approval.requested"
+	TypeApprovalRequested           NotificationType = "approval.requested"
+	TypeJudgingPanelsReleased       NotificationType = "judging.panels_released"
+	TypeJudgingLeaderboardReleased  NotificationType = "judging.leaderboard_released"
+	TypeJudgingSubmissionFormOpen   NotificationType = "judging.submission_form_released"
 )
 
 var (
@@ -127,6 +130,25 @@ type ApprovalRequestedMetadata struct {
 	TaskID      string  `json:"task_id,omitempty"`
 	Amount      float64 `json:"amount,omitempty"`
 	RequestedBy string  `json:"requested_by,omitempty"`
+}
+
+// JudgingReleaseMetadata is the strongly-typed payload for judging release notifications
+// (panels/lineup released, leaderboard released, submission form released).
+type JudgingReleaseMetadata struct {
+	FestSlug   string     `json:"fest_slug"`
+	FestName   string     `json:"fest_name,omitempty"`
+	EventID    string     `json:"event_id"`
+	EventSlug  string     `json:"event_slug"`
+	EventName  string     `json:"event_name"`
+	RoundID    string     `json:"round_id"`
+	RoundName  string     `json:"round_name"`
+	TrackID    string     `json:"track_id,omitempty"`
+	TrackName  string     `json:"track_name,omitempty"`
+	PanelName  string     `json:"panel_name,omitempty"`
+	Venue      string     `json:"venue,omitempty"`
+	ETA        *time.Time `json:"eta,omitempty"`
+	FormID     string     `json:"form_id,omitempty"`
+	Role       string     `json:"role,omitempty"` // "participant" | "judge"
 }
 
 type Notification struct {

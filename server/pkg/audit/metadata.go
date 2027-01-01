@@ -14,6 +14,22 @@ type Metadata interface {
 	MetadataKind() string
 }
 
+// JudgingMetadata captures structured audit details for all judging mutations.
+type JudgingMetadata struct {
+	FestID    string         `json:"fest_id"`
+	EventID   string         `json:"event_id,omitempty"`
+	EventSlug string         `json:"event_slug,omitempty"`
+	TrackID   string         `json:"track_id,omitempty"`
+	RoundID   string         `json:"round_id,omitempty"`
+	PanelID   string         `json:"panel_id,omitempty"`
+	EntityID  string         `json:"entity_id,omitempty"`
+	Scope     string         `json:"scope,omitempty"`
+	Details   map[string]any `json:"details,omitempty"`
+}
+
+func (JudgingMetadata) auditMetadata()       {}
+func (JudgingMetadata) MetadataKind() string { return "judging" }
+
 // AuthLoginMetadata captures structured details for auth login events.
 type AuthLoginMetadata struct {
 	Provider string `json:"provider"`

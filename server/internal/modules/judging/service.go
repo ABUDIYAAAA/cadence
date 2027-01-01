@@ -3,11 +3,14 @@ package judging
 import (
 	"context"
 	"crypto/rand"
+	"fmt"
 	"math/big"
 	"strings"
+	"time"
 
 	"devclubxnst.com/cadence/internal/modules/fests"
 	"devclubxnst.com/cadence/internal/realtime"
+	pkgAudit "devclubxnst.com/cadence/pkg/audit"
 )
 
 // EventOrganiserChecker reports whether userID is an Event Organiser for the given event.
@@ -18,11 +21,28 @@ type RealtimePublisher interface {
 	Publish(ctx context.Context, topic string, env realtime.Envelope) error
 }
 
+// PanelsReleasedRecipient describes one participant or judge notified when panels/lineup are released.
+type PanelsReleasedRecipient struct {
+	UserID    string
+	Role      string // "participant" | "judge"
+	PanelName string
+	Venue     string
+	ETA       *time.Time
+}
+
+type PanelsReleasedNotifier func(ctx context.Context, fest *fests.Fest, ev *EventInfo, round *Round, recipients []PanelsReleasedRecipient)
+type LeaderboardReleasedNotifier func(ctx context.Context, fest *fests.Fest, ev *EventInfo, round *Round, userIDs []string)
+type SubmissionFormReleasedNotifier func(ctx context.Context, fest *fests.Fest, ev *EventInfo, round *Round, userIDs []string)
+
 type Service struct {
-	repo             *Repository
-	festsSvc         *fests.Service
-	isEventOrganiser EventOrganiserChecker
-	publisher        RealtimePublisher
+	repo                    *Repository
+	festsSvc                *fests.Service
+	isEventOrganiser        EventOrganiserChecker
+	publisher               RealtimePublisher
+	auditor                 pkgAudit.Recorder
+	panelsReleasedNotifier  PanelsReleasedNotifier
+	leaderboardRelNotifier  LeaderboardReleasedNotifier
+	submissionFormNotifier  SubmissionFormReleasedNotifier
 }
 
 func NewService(repo *Repository, festsSvc *fests.Service) *Service {
@@ -39,6 +59,26 @@ func (s *Service) WithEventOrganiserChecker(fn EventOrganiserChecker) *Service {
 
 func (s *Service) WithRealtimePublisher(pub RealtimePublisher) *Service {
 	s.publisher = pub
+	return s
+}
+
+func (s *Service) WithAuditor(rec pkgAudit.Recorder) *Service {
+	s.auditor = rec
+	return s
+}
+
+func (s *Service) WithPanelsReleasedNotifier(fn PanelsReleasedNotifier) *Service {
+	s.panelsReleasedNotifier = fn
+	return s
+}
+
+func (s *Service) WithLeaderboardReleasedNotifier(fn LeaderboardReleasedNotifier) *Service {
+	s.leaderboardRelNotifier = fn
+	return s
+}
+
+func (s *Service) WithSubmissionFormReleasedNotifier(fn SubmissionFormReleasedNotifier) *Service {
+	s.submissionFormNotifier = fn
 	return s
 }
 
@@ -156,7 +196,7 @@ func (s *Service) CreateTrack(ctx context.Context, festSlug, eventSlug, userID s
 		return nil, ErrInvalidTrackName
 	}
 	createdBy := userID
-	return s.repo.CreateTrack(ctx, Track{
+	tr, err := s.repo.CreateTrack(ctx, Track{
 		FestID:      fest.ID,
 		EventID:     ev.ID,
 		Name:        name,
@@ -165,10 +205,18 @@ func (s *Service) CreateTrack(ctx context.Context, festSlug, eventSlug, userID s
 		SortOrder:   req.SortOrder,
 		CreatedBy:   &createdBy,
 	})
+	if err != nil {
+		return nil, err
+	}
+	s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionJudgingTrackCreated, pkgAudit.TargetJudgingTrack, tr.ID,
+		fmt.Sprintf("Created track %q in %s", tr.Name, ev.Slug),
+		pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, TrackID: tr.ID, Details: map[string]any{"name": tr.Name, "waiting_room": tr.WaitingRoom}},
+	)
+	return tr, nil
 }
 
 func (s *Service) UpdateTrack(ctx context.Context, festSlug, eventSlug, trackID, userID string, req UpdateTrackRequest) (*Track, error) {
-	_, ev, err := s.authorizeEventJudgingManage(ctx, festSlug, eventSlug, userID)
+	fest, ev, err := s.authorizeEventJudgingManage(ctx, festSlug, eventSlug, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -192,15 +240,30 @@ func (s *Service) UpdateTrack(ctx context.Context, festSlug, eventSlug, trackID,
 	if req.SortOrder != nil {
 		existing.SortOrder = *req.SortOrder
 	}
-	return s.repo.UpdateTrack(ctx, *existing)
+	updated, err := s.repo.UpdateTrack(ctx, *existing)
+	if err != nil {
+		return nil, err
+	}
+	s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionJudgingTrackUpdated, pkgAudit.TargetJudgingTrack, updated.ID,
+		fmt.Sprintf("Updated track %q in %s", updated.Name, ev.Slug),
+		pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, TrackID: updated.ID, Details: map[string]any{"name": updated.Name, "waiting_room": updated.WaitingRoom}},
+	)
+	return updated, nil
 }
 
 func (s *Service) DeleteTrack(ctx context.Context, festSlug, eventSlug, trackID, userID string) error {
-	_, ev, err := s.authorizeEventJudgingManage(ctx, festSlug, eventSlug, userID)
+	fest, ev, err := s.authorizeEventJudgingManage(ctx, festSlug, eventSlug, userID)
 	if err != nil {
 		return err
 	}
-	return s.repo.DeleteTrack(ctx, ev.ID, trackID)
+	if err := s.repo.DeleteTrack(ctx, ev.ID, trackID); err != nil {
+		return err
+	}
+	s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionJudgingTrackDeleted, pkgAudit.TargetJudgingTrack, trackID,
+		fmt.Sprintf("Deleted track %s from %s", trackID, ev.Slug),
+		pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, TrackID: trackID},
+	)
+	return nil
 }
 
 func (s *Service) ListTrackEntries(ctx context.Context, festSlug, eventSlug, trackID, userID string) ([]TrackEntry, error) {
@@ -268,15 +331,26 @@ func (s *Service) AssignTrackEntries(ctx context.Context, festSlug, eventSlug, t
 		existingMap[key] = trackID
 		res.AssignedCount++
 	}
+	s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionJudgingTrackEntriesAssigned, pkgAudit.TargetJudgingTrack, trackID,
+		fmt.Sprintf("Assigned %d / moved %d entries to track %s", res.AssignedCount, res.MovedCount, trackID),
+		pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, TrackID: trackID, Details: map[string]any{"assigned": res.AssignedCount, "moved": res.MovedCount}},
+	)
 	return res, nil
 }
 
 func (s *Service) RemoveTrackEntry(ctx context.Context, festSlug, eventSlug, trackID, entryID, userID string) error {
-	_, ev, err := s.authorizeEventJudgingManage(ctx, festSlug, eventSlug, userID)
+	fest, ev, err := s.authorizeEventJudgingManage(ctx, festSlug, eventSlug, userID)
 	if err != nil {
 		return err
 	}
-	return s.repo.DeleteTrackEntry(ctx, ev.ID, trackID, entryID)
+	if err := s.repo.DeleteTrackEntry(ctx, ev.ID, trackID, entryID); err != nil {
+		return err
+	}
+	s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionJudgingTrackEntryRemoved, pkgAudit.TargetJudgingTrack, trackID,
+		fmt.Sprintf("Removed entry %s from track %s", entryID, trackID),
+		pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, TrackID: trackID, EntityID: entryID},
+	)
+	return nil
 }
 
 func (s *Service) ImportSingleTrackEntries(ctx context.Context, festSlug, eventSlug, trackID, userID string, raw []byte, columnName string) (*TrackImportResult, error) {
@@ -291,7 +365,14 @@ func (s *Service) ImportSingleTrackEntries(ctx context.Context, festSlug, eventS
 	if err != nil {
 		return nil, err
 	}
-	return s.applyParsedTrackRows(ctx, fest.ID, ev, rows, trackID, userID)
+	res, err := s.applyParsedTrackRows(ctx, fest.ID, ev, rows, trackID, userID)
+	if err == nil {
+		s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionJudgingTrackImported, pkgAudit.TargetJudgingTrack, trackID,
+			fmt.Sprintf("Imported %d entries into track %s", res.AssignedCount+res.MovedCount, trackID),
+			pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, TrackID: trackID, Details: map[string]any{"assigned": res.AssignedCount, "moved": res.MovedCount, "unmatched": len(res.Unmatched)}},
+		)
+	}
+	return res, err
 }
 
 func (s *Service) ImportMultiTrackEntries(ctx context.Context, festSlug, eventSlug, userID string, raw []byte, entryColumn, trackColumn string) (*TrackImportResult, error) {
@@ -303,7 +384,14 @@ func (s *Service) ImportMultiTrackEntries(ctx context.Context, festSlug, eventSl
 	if err != nil {
 		return nil, err
 	}
-	return s.applyParsedTrackRows(ctx, fest.ID, ev, rows, "", userID)
+	res, err := s.applyParsedTrackRows(ctx, fest.ID, ev, rows, "", userID)
+	if err == nil {
+		s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionJudgingTrackImported, pkgAudit.TargetJudgingTrack, ev.ID,
+			fmt.Sprintf("Multi-track CSV import: %d assigned, %d moved", res.AssignedCount, res.MovedCount),
+			pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, Details: map[string]any{"assigned": res.AssignedCount, "moved": res.MovedCount, "unmatched": len(res.Unmatched)}},
+		)
+	}
+	return res, err
 }
 
 func (s *Service) applyParsedTrackRows(ctx context.Context, festID string, ev *EventInfo, rows []parsedEntryRow, fixedTrackID, actorID string) (*TrackImportResult, error) {
@@ -490,6 +578,10 @@ func (s *Service) AssignTracksFromForm(ctx context.Context, festSlug, eventSlug,
 		existingMap[key] = targetTrackID
 		res.AssignedCount++
 	}
+	s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionJudgingTrackFormSynced, pkgAudit.TargetJudgingTrack, ev.ID,
+		fmt.Sprintf("Synced tracks from CanvasFlow form %s (%d assigned, %d moved)", req.FormID, res.AssignedCount, res.MovedCount),
+		pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, Details: map[string]any{"form_id": req.FormID, "assigned": res.AssignedCount, "moved": res.MovedCount}},
+	)
 	return res, nil
 }
 
@@ -564,7 +656,7 @@ func (s *Service) CreateRound(ctx context.Context, festSlug, eventSlug, userID s
 	}
 
 	createdBy := userID
-	return s.repo.CreateRound(ctx, Round{
+	created, err := s.repo.CreateRound(ctx, Round{
 		FestID:                 fest.ID,
 		EventID:                ev.ID,
 		TrackID:                trimPtr(req.TrackID),
@@ -588,6 +680,15 @@ func (s *Service) CreateRound(ctx context.Context, festSlug, eventSlug, userID s
 		TieBreakerMode:         tieMode,
 		CreatedBy:              &createdBy,
 	})
+	if err != nil {
+		return nil, err
+	}
+	s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionJudgingRoundCreated, pkgAudit.TargetJudgingRound, created.ID,
+		fmt.Sprintf("Created %s round %q in %s", created.RoundType, created.Name, ev.Slug),
+		pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, RoundID: created.ID, TrackID: derefStr(created.TrackID), Details: map[string]any{"name": created.Name, "round_type": created.RoundType, "status": created.Status}},
+	)
+	s.maybeNotifyRoundReleases(ctx, fest, ev, nil, created)
+	return created, nil
 }
 
 func (s *Service) UpdateRound(ctx context.Context, festSlug, eventSlug, roundID, userID string, req UpdateRoundRequest) (*Round, error) {
@@ -599,6 +700,7 @@ func (s *Service) UpdateRound(ctx context.Context, festSlug, eventSlug, roundID,
 	if err != nil {
 		return nil, err
 	}
+	before := *existing
 	if req.Name != nil {
 		n := strings.TrimSpace(*req.Name)
 		if len(n) < 2 || len(n) > 120 {
@@ -687,15 +789,36 @@ func (s *Service) UpdateRound(ctx context.Context, festSlug, eventSlug, roundID,
 	if err := s.validateRoundReferences(ctx, fest.ID, ev.ID, existing.TrackID, existing.FormID, existing.PreviousRoundID); err != nil {
 		return nil, err
 	}
-	return s.repo.UpdateRound(ctx, *existing)
+	updated, err := s.repo.UpdateRound(ctx, *existing)
+	if err != nil {
+		return nil, err
+	}
+	s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionJudgingRoundUpdated, pkgAudit.TargetJudgingRound, updated.ID,
+		fmt.Sprintf("Updated round %q in %s", updated.Name, ev.Slug),
+		pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, RoundID: updated.ID, TrackID: derefStr(updated.TrackID), Details: map[string]any{
+			"status":                 updated.Status,
+			"lineup_published":       updated.LineupPublished,
+			"leaderboard_visibility": updated.LeaderboardVisibility,
+			"leaderboard_live":       updated.LeaderboardLive,
+		}},
+	)
+	s.maybeNotifyRoundReleases(ctx, fest, ev, &before, updated)
+	return updated, nil
 }
 
 func (s *Service) DeleteRound(ctx context.Context, festSlug, eventSlug, roundID, userID string) error {
-	_, ev, err := s.authorizeEventJudgingManage(ctx, festSlug, eventSlug, userID)
+	fest, ev, err := s.authorizeEventJudgingManage(ctx, festSlug, eventSlug, userID)
 	if err != nil {
 		return err
 	}
-	return s.repo.DeleteRound(ctx, ev.ID, roundID)
+	if err := s.repo.DeleteRound(ctx, ev.ID, roundID); err != nil {
+		return err
+	}
+	s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionJudgingRoundDeleted, pkgAudit.TargetJudgingRound, roundID,
+		fmt.Sprintf("Deleted round %s from %s", roundID, ev.Slug),
+		pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, RoundID: roundID},
+	)
+	return nil
 }
 
 func (s *Service) validateRoundReferences(ctx context.Context, festID, eventID string, trackID, formID, prevRoundID *string) error {
@@ -747,7 +870,7 @@ func (s *Service) CreatePanel(ctx context.Context, festSlug, eventSlug, roundID,
 		return nil, ErrInvalidPanelName
 	}
 	createdBy := userID
-	return s.repo.CreatePanel(ctx, Panel{
+	p, err := s.repo.CreatePanel(ctx, Panel{
 		FestID:      fest.ID,
 		EventID:     ev.ID,
 		RoundID:     roundID,
@@ -757,10 +880,18 @@ func (s *Service) CreatePanel(ctx context.Context, festSlug, eventSlug, roundID,
 		SortOrder:   req.SortOrder,
 		CreatedBy:   &createdBy,
 	})
+	if err != nil {
+		return nil, err
+	}
+	s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionJudgingPanelCreated, pkgAudit.TargetJudgingPanel, p.ID,
+		fmt.Sprintf("Created panel %q (%s) in round %s", p.Name, p.Venue, roundID),
+		pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, RoundID: roundID, PanelID: p.ID, Details: map[string]any{"name": p.Name, "venue": p.Venue}},
+	)
+	return p, nil
 }
 
 func (s *Service) UpdatePanel(ctx context.Context, festSlug, eventSlug, roundID, panelID, userID string, req UpdatePanelRequest) (*Panel, error) {
-	_, ev, err := s.authorizeEventJudgingManage(ctx, festSlug, eventSlug, userID)
+	fest, ev, err := s.authorizeEventJudgingManage(ctx, festSlug, eventSlug, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -787,18 +918,33 @@ func (s *Service) UpdatePanel(ctx context.Context, festSlug, eventSlug, roundID,
 	if req.SortOrder != nil {
 		existing.SortOrder = *req.SortOrder
 	}
-	return s.repo.UpdatePanel(ctx, *existing)
+	updated, err := s.repo.UpdatePanel(ctx, *existing)
+	if err != nil {
+		return nil, err
+	}
+	s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionJudgingPanelUpdated, pkgAudit.TargetJudgingPanel, updated.ID,
+		fmt.Sprintf("Updated panel %q (%s)", updated.Name, updated.Venue),
+		pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, RoundID: roundID, PanelID: updated.ID, Details: map[string]any{"name": updated.Name, "venue": updated.Venue}},
+	)
+	return updated, nil
 }
 
 func (s *Service) DeletePanel(ctx context.Context, festSlug, eventSlug, roundID, panelID, userID string) error {
-	_, ev, err := s.authorizeEventJudgingManage(ctx, festSlug, eventSlug, userID)
+	fest, ev, err := s.authorizeEventJudgingManage(ctx, festSlug, eventSlug, userID)
 	if err != nil {
 		return err
 	}
 	if _, err := s.repo.GetRoundByID(ctx, ev.ID, roundID); err != nil {
 		return err
 	}
-	return s.repo.DeletePanel(ctx, roundID, panelID)
+	if err := s.repo.DeletePanel(ctx, roundID, panelID); err != nil {
+		return err
+	}
+	s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionJudgingPanelDeleted, pkgAudit.TargetJudgingPanel, panelID,
+		fmt.Sprintf("Deleted panel %s from round %s", panelID, roundID),
+		pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, RoundID: roundID, PanelID: panelID},
+	)
+	return nil
 }
 
 func (s *Service) CopyPanelsFromRound(ctx context.Context, festSlug, eventSlug, targetRoundID, sourceRoundID, userID string) ([]Panel, error) {
@@ -815,7 +961,14 @@ func (s *Service) CopyPanelsFromRound(ctx context.Context, festSlug, eventSlug, 
 	if _, err := s.repo.GetRoundByID(ctx, ev.ID, sourceRoundID); err != nil {
 		return nil, ErrCrossEventReference
 	}
-	return s.repo.CopyPanelsFromRound(ctx, fest.ID, ev.ID, sourceRoundID, targetRoundID, userID)
+	panels, err := s.repo.CopyPanelsFromRound(ctx, fest.ID, ev.ID, sourceRoundID, targetRoundID, userID)
+	if err == nil {
+		s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionJudgingPanelsCopied, pkgAudit.TargetJudgingRound, targetRoundID,
+			fmt.Sprintf("Copied %d panels from round %s to round %s", len(panels), sourceRoundID, targetRoundID),
+			pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, RoundID: targetRoundID, Details: map[string]any{"source_round_id": sourceRoundID, "panel_count": len(panels)}},
+		)
+	}
+	return panels, err
 }
 
 func (s *Service) AssignPanelJudges(ctx context.Context, festSlug, eventSlug, roundID, panelID, actorID string, req AssignJudgesRequest) (*Panel, error) {
@@ -856,11 +1009,15 @@ func (s *Service) AssignPanelJudges(ctx context.Context, festSlug, eventSlug, ro
 	if err := s.repo.AddPanelJudges(ctx, panelID, cleaned, actorID); err != nil {
 		return nil, err
 	}
+	s.recordAudit(ctx, fest.ID, actorID, pkgAudit.ActionJudgingPanelJudgesAssigned, pkgAudit.TargetJudgingPanel, panelID,
+		fmt.Sprintf("Assigned %d judge(s) to panel %s", len(cleaned), panelID),
+		pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, RoundID: roundID, PanelID: panelID, Details: map[string]any{"judge_user_ids": cleaned}},
+	)
 	return s.repo.GetPanelByID(ctx, roundID, panelID)
 }
 
 func (s *Service) RemovePanelJudge(ctx context.Context, festSlug, eventSlug, roundID, panelID, judgeUserID, actorID string) error {
-	_, ev, err := s.authorizeEventJudgingManage(ctx, festSlug, eventSlug, actorID)
+	fest, ev, err := s.authorizeEventJudgingManage(ctx, festSlug, eventSlug, actorID)
 	if err != nil {
 		return err
 	}
@@ -870,7 +1027,14 @@ func (s *Service) RemovePanelJudge(ctx context.Context, festSlug, eventSlug, rou
 	if _, err := s.repo.GetPanelByID(ctx, roundID, panelID); err != nil {
 		return err
 	}
-	return s.repo.RemovePanelJudge(ctx, panelID, judgeUserID)
+	if err := s.repo.RemovePanelJudge(ctx, panelID, judgeUserID); err != nil {
+		return err
+	}
+	s.recordAudit(ctx, fest.ID, actorID, pkgAudit.ActionJudgingPanelJudgeRemoved, pkgAudit.TargetJudgingPanel, panelID,
+		fmt.Sprintf("Removed judge %s from panel %s", judgeUserID, panelID),
+		pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, RoundID: roundID, PanelID: panelID, EntityID: judgeUserID},
+	)
+	return nil
 }
 
 // --- Panel Entries & Distribution ---
@@ -916,18 +1080,29 @@ func (s *Service) AssignPanelEntries(ctx context.Context, festSlug, eventSlug, r
 	if err := s.repo.UpsertPanelEntries(ctx, fest.ID, ev.ID, roundID, panelID, subjects, AssignedViaManual, actorID); err != nil {
 		return nil, err
 	}
+	s.recordAudit(ctx, fest.ID, actorID, pkgAudit.ActionJudgingPanelEntriesAssigned, pkgAudit.TargetJudgingPanel, panelID,
+		fmt.Sprintf("Manually assigned %d entry/entries to panel %s", len(subjects), panelID),
+		pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, RoundID: roundID, PanelID: panelID, Details: map[string]any{"count": len(subjects)}},
+	)
 	return s.repo.ListPanelEntries(ctx, roundID, panelID)
 }
 
 func (s *Service) RemovePanelEntry(ctx context.Context, festSlug, eventSlug, roundID, panelID, entryID, actorID string) error {
-	_, ev, err := s.authorizeEventJudgingManage(ctx, festSlug, eventSlug, actorID)
+	fest, ev, err := s.authorizeEventJudgingManage(ctx, festSlug, eventSlug, actorID)
 	if err != nil {
 		return err
 	}
 	if _, err := s.repo.GetRoundByID(ctx, ev.ID, roundID); err != nil {
 		return err
 	}
-	return s.repo.DeletePanelEntry(ctx, roundID, panelID, entryID)
+	if err := s.repo.DeletePanelEntry(ctx, roundID, panelID, entryID); err != nil {
+		return err
+	}
+	s.recordAudit(ctx, fest.ID, actorID, pkgAudit.ActionJudgingPanelEntryRemoved, pkgAudit.TargetJudgingPanel, panelID,
+		fmt.Sprintf("Removed entry %s from panel %s", entryID, panelID),
+		pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, RoundID: roundID, PanelID: panelID, EntityID: entryID},
+	)
+	return nil
 }
 
 func (s *Service) AutoDistributeEntries(ctx context.Context, festSlug, eventSlug, roundID, actorID string, req AutoDistributeRequest) (*AutoDistributeResult, error) {
@@ -1026,13 +1201,18 @@ func (s *Service) AutoDistributeEntries(ctx context.Context, festSlug, eventSlug
 		})
 		totalAssigned += p.EntryCount
 	}
-	return &AutoDistributeResult{
+	res := &AutoDistributeResult{
 		RoundID:            round.ID,
 		NewlyAssignedCount: len(pending),
 		TotalAssignedCount: totalAssigned,
 		SkippedExisting:    skippedExisting,
 		Panels:             summaries,
-	}, nil
+	}
+	s.recordAudit(ctx, fest.ID, actorID, pkgAudit.ActionJudgingAutoDistributed, pkgAudit.TargetJudgingRound, round.ID,
+		fmt.Sprintf("Auto-distributed %d entries across %d panels in round %s", res.NewlyAssignedCount, len(summaries), round.Name),
+		pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, RoundID: round.ID, Details: map[string]any{"newly_assigned": res.NewlyAssignedCount, "total_assigned": res.TotalAssignedCount, "reset": req.Reset, "shuffle": req.Shuffle}},
+	)
+	return res, nil
 }
 
 // ComputeBalancedDistribution assigns pending entries to panels using least-loaded selection

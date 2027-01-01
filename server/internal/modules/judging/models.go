@@ -40,6 +40,12 @@ const (
 	TieBreakerCompetition = "competition"
 	TieBreakerDense       = "dense"
 	TieBreakerRowNumber   = "row_number"
+
+	ScorecardSourceJudgeUI   = "judge_ui"
+	ScorecardSourceCSVUpload = "csv_upload"
+
+	LockReasonManual             = "manual"
+	LockReasonAllJudgesSubmitted = "all_judges_submitted"
 )
 
 var (
@@ -74,6 +80,7 @@ var (
 	ErrLineupNotPublished   = errors.New("lineup has not been published for this round yet")
 	ErrLeaderboardNotPublic = errors.New("leaderboard is not public")
 	ErrInvalidLeaderboardCfg = errors.New("invalid leaderboard visibility, ranking_metric, or tie_breaker_mode")
+	ErrScoresLocked          = errors.New("scores are locked; an organiser must unlock them before editing")
 )
 
 // EventInfo is the minimal event snapshot resolved by the judging repository.
@@ -178,6 +185,9 @@ type Round struct {
 	RankingMetric          string     `json:"ranking_metric"`
 	TieBreakerMode         string     `json:"tie_breaker_mode"`
 	PublicLeaderboardToken *string    `json:"public_leaderboard_token,omitempty"`
+	ScoresLocked           bool       `json:"scores_locked"`
+	ScoresLockedBy         *string    `json:"scores_locked_by,omitempty"`
+	ScoresLockedAt         *time.Time `json:"scores_locked_at,omitempty"`
 	PanelCount             int        `json:"panel_count"`
 	AssignedEntryCount     int        `json:"assigned_entry_count"`
 	CreatedBy              *string    `json:"created_by,omitempty"`
@@ -221,9 +231,13 @@ type PanelEntry struct {
 	UserEmail     string     `json:"user_email,omitempty"`
 	QueuePosition int        `json:"queue_position"`
 	QueueStatus   string     `json:"queue_status"`
-	StartedAt     *time.Time `json:"started_at,omitempty"`
-	CompletedAt   *time.Time `json:"completed_at,omitempty"`
-	AssignedVia   string     `json:"assigned_via"`
+	StartedAt          *time.Time `json:"started_at,omitempty"`
+	CompletedAt        *time.Time `json:"completed_at,omitempty"`
+	ScoresLocked       bool       `json:"scores_locked"`
+	ScoresLockedReason string     `json:"scores_locked_reason,omitempty"`
+	ScoresLockedBy     *string    `json:"scores_locked_by,omitempty"`
+	ScoresLockedAt     *time.Time `json:"scores_locked_at,omitempty"`
+	AssignedVia        string     `json:"assigned_via"`
 	AssignedBy    *string    `json:"assigned_by,omitempty"`
 	CreatedAt     time.Time  `json:"created_at"`
 	UpdatedAt     time.Time  `json:"updated_at"`
@@ -454,6 +468,7 @@ type Scorecard struct {
 	PanelEntryID    string           `json:"panel_entry_id"`
 	JudgeUserID     string           `json:"judge_user_id"`
 	JudgeName       string           `json:"judge_name,omitempty"`
+	Source          string           `json:"source"` // "judge_ui" | "csv_upload"
 	Status          string           `json:"status"` // "draft" | "submitted"
 	TotalScore      float64          `json:"total_score"`
 	Notes           string           `json:"notes"`
@@ -624,4 +639,43 @@ type RoundAnalyticsResponse struct {
 	OverallAvgDuration float64             `json:"overall_avg_duration_seconds"`
 	Entries            []LeaderboardEntry  `json:"entries"`
 	Judges             []JudgeAnalyticsRow `json:"judges"`
+}
+
+// --- Phase 3: Locking, CSV Score Upload, Exports & Audit Logs ---
+
+type SetLockRequest struct {
+	Locked bool `json:"locked"`
+}
+
+type LockResult struct {
+	Scope         string `json:"scope"` // "entry" | "round" | "track" | "event" | "fest"
+	TargetID      string `json:"target_id"`
+	Locked        bool   `json:"locked"`
+	AffectedCount int64  `json:"affected_count"`
+}
+
+type CSVScoreImportOptions struct {
+	EntryColumn       string            `json:"entry_column"`
+	JudgeColumn       string            `json:"judge_column,omitempty"`
+	ColumnToCriterion map[string]string `json:"column_to_criterion"` // csv column header -> criterion_id
+	OverrideLocked    bool              `json:"override_locked,omitempty"`
+}
+
+type CSVScoreImportResult struct {
+	ImportedCount  int                  `json:"imported_count"`
+	SubmittedCount int                  `json:"submitted_count"`
+	DraftCount     int                  `json:"draft_count"`
+	Errors         []UnmatchedImportRow `json:"errors"`
+}
+
+type JudgingAuditLogEntry struct {
+	ID          string    `json:"id"`
+	ActorID     *string   `json:"actor_id,omitempty"`
+	ActorEmail  string    `json:"actor_email,omitempty"`
+	Action      string    `json:"action"`
+	TargetType  string    `json:"target_type"`
+	TargetID    *string   `json:"target_id,omitempty"`
+	Description string    `json:"description"`
+	Metadata    any       `json:"metadata,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
 }

@@ -348,6 +348,67 @@ func (s *Service) SendApprovalRequested(
 	return s.Send(ctx, userID, fID, TypeApprovalRequested, title, body, meta)
 }
 
+// SendJudgingPanelsReleased notifies assigned participants or judges when a round's lineup/panels are released.
+func (s *Service) SendJudgingPanelsReleased(
+	ctx context.Context,
+	userID, festID string,
+	meta JudgingReleaseMetadata,
+) (*Notification, error) {
+	if userID == "" {
+		return nil, nil
+	}
+	var fID *string
+	if festID != "" {
+		fID = &festID
+	}
+	title := fmt.Sprintf("Judging panels released: %s", meta.RoundName)
+	var body string
+	if meta.Role == "judge" {
+		body = fmt.Sprintf("You are assigned to %s (%s) for %s — %s.", meta.PanelName, meta.Venue, meta.EventName, meta.RoundName)
+	} else if meta.PanelName != "" {
+		body = fmt.Sprintf("Your judging slot is ready for %s (%s): %s at %s.", meta.EventName, meta.RoundName, meta.PanelName, meta.Venue)
+	} else {
+		body = fmt.Sprintf("The judging lineup for %s — %s is now live.", meta.EventName, meta.RoundName)
+	}
+	return s.Send(ctx, userID, fID, TypeJudgingPanelsReleased, title, body, meta)
+}
+
+// SendJudgingLeaderboardReleased notifies participants when a round's leaderboard becomes public.
+func (s *Service) SendJudgingLeaderboardReleased(
+	ctx context.Context,
+	userID, festID string,
+	meta JudgingReleaseMetadata,
+) (*Notification, error) {
+	if userID == "" {
+		return nil, nil
+	}
+	var fID *string
+	if festID != "" {
+		fID = &festID
+	}
+	title := fmt.Sprintf("Leaderboard live: %s", meta.EventName)
+	body := fmt.Sprintf("The leaderboard for %s — %s has been published.", meta.EventName, meta.RoundName)
+	return s.Send(ctx, userID, fID, TypeJudgingLeaderboardReleased, title, body, meta)
+}
+
+// SendJudgingSubmissionFormReleased notifies participants when a round's submission form opens.
+func (s *Service) SendJudgingSubmissionFormReleased(
+	ctx context.Context,
+	userID, festID string,
+	meta JudgingReleaseMetadata,
+) (*Notification, error) {
+	if userID == "" {
+		return nil, nil
+	}
+	var fID *string
+	if festID != "" {
+		fID = &festID
+	}
+	title := fmt.Sprintf("Submission form open: %s", meta.RoundName)
+	body := fmt.Sprintf("Submissions are now open for %s — %s.", meta.EventName, meta.RoundName)
+	return s.Send(ctx, userID, fID, TypeJudgingSubmissionFormOpen, title, body, meta)
+}
+
 // RunDeadlineRemindersOnce finds tasks due within 24h and sends idempotent reminders.
 func (s *Service) RunDeadlineRemindersOnce(ctx context.Context) error {
 	due, err := s.repo.ClaimDueTaskDeadlineReminders(ctx)

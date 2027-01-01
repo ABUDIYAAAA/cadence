@@ -14,12 +14,17 @@ func RegisterRoutes(r chi.Router, h *Handler, authMiddleware func(http.Handler) 
 		r.Use(authMiddleware)
 		r.Get("/judges", h.HandleListFestJudges)
 		r.Get("/my-panels", h.HandleListMyPanels)
+		r.Post("/lock", h.HandleSetFestLock)
+		r.Get("/audit-logs", h.HandleListJudgingAuditLogs)
 	})
 
 	r.Route("/fests/{slug}/events/{eventSlug}", func(r chi.Router) {
 		r.Use(authMiddleware)
 
-		// Tracks & track entry assignments (manual, TXT/CSV, CanvasFlow form) + track leaderboard
+		// Event-wide score lock/unlock across all tracks/rounds
+		r.Post("/judging/lock", h.HandleSetEventLock)
+
+		// Tracks & track entry assignments (manual, TXT/CSV, CanvasFlow form) + track leaderboard/lock/export
 		r.Route("/tracks", func(r chi.Router) {
 			r.Get("/", h.HandleListTracks)
 			r.Post("/", h.HandleCreateTrack)
@@ -29,15 +34,17 @@ func RegisterRoutes(r chi.Router, h *Handler, authMiddleware func(http.Handler) 
 			r.Route("/{trackId}", func(r chi.Router) {
 				r.Patch("/", h.HandleUpdateTrack)
 				r.Delete("/", h.HandleDeleteTrack)
+				r.Post("/lock", h.HandleSetTrackLock)
 				r.Get("/entries", h.HandleListTrackEntries)
 				r.Post("/entries", h.HandleAssignTrackEntries)
 				r.Delete("/entries/{entryId}", h.HandleRemoveTrackEntry)
 				r.Post("/import", h.HandleImportSingleTrack)
 				r.Get("/leaderboard", h.HandleGetTrackLeaderboard)
+				r.Get("/leaderboard/export.csv", h.HandleExportTrackLeaderboardCSV)
 			})
 		})
 
-		// Judging / submission / hybrid rounds, rubrics, lineup/ETA, scoring, analytics & leaderboards
+		// Judging / submission / hybrid rounds, rubrics, lineup/ETA, scoring, locking, CSV import, analytics & exports
 		r.Route("/rounds", func(r chi.Router) {
 			r.Get("/", h.HandleListRounds)
 			r.Post("/", h.HandleCreateRound)
@@ -45,6 +52,7 @@ func RegisterRoutes(r chi.Router, h *Handler, authMiddleware func(http.Handler) 
 			r.Route("/{roundId}", func(r chi.Router) {
 				r.Patch("/", h.HandleUpdateRound)
 				r.Delete("/", h.HandleDeleteRound)
+				r.Post("/lock", h.HandleSetRoundLock)
 
 				// Rubrics
 				r.Get("/rubric", h.HandleGetRubric)
@@ -58,8 +66,14 @@ func RegisterRoutes(r chi.Router, h *Handler, authMiddleware func(http.Handler) 
 				r.Get("/lineup", h.HandleGetRoundLineup)
 				r.Get("/my-lineup", h.HandleGetMyLineup)
 
-				// Analytics & leaderboards
+				// CSV score upload & raw scorecard export
+				r.Post("/scores/import-csv", h.HandleImportScoresCSV)
+				r.Get("/scores/export.csv", h.HandleExportRawScorecardsCSV)
+
+				// Analytics, leaderboards & exports
 				r.Get("/analytics", h.HandleGetRoundAnalytics)
+				r.Get("/analytics/export.csv", h.HandleExportRoundAnalyticsCSV)
+				r.Get("/analytics/judges/export.csv", h.HandleExportJudgeAnalyticsCSV)
 				r.Get("/leaderboard", h.HandleGetRoundLeaderboard)
 				r.Post("/leaderboard/public-token", h.HandleRotatePublicLeaderboardToken)
 
@@ -82,6 +96,7 @@ func RegisterRoutes(r chi.Router, h *Handler, authMiddleware func(http.Handler) 
 						r.Patch("/entries/{entryId}/status", h.HandleUpdateQueueStatus)
 						r.Post("/entries/{entryId}/start", h.HandleStartScoringEntry)
 						r.Put("/entries/{entryId}/score", h.HandleSubmitScorecard)
+						r.Post("/entries/{entryId}/lock", h.HandleSetPanelEntryLock)
 					})
 				})
 			})

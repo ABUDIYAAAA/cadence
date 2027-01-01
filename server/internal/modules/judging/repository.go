@@ -511,6 +511,7 @@ func (r *Repository) ListRounds(ctx context.Context, eventID string, trackID *st
 		       rd.expected_minutes_per_team, rd.on_call_count, rd.waiting_room,
 		       rd.lineup_published, rd.leaderboard_visibility, rd.leaderboard_live,
 		       rd.ranking_metric, rd.tie_breaker_mode, rd.public_leaderboard_token,
+		       rd.scores_locked, rd.scores_locked_by::text, rd.scores_locked_at,
 		       (SELECT COUNT(*) FROM judging_panels p WHERE p.round_id = rd.id) AS panel_count,
 		       (SELECT COUNT(*) FROM judging_panel_entries pe WHERE pe.round_id = rd.id) AS assigned_entry_count,
 		       rd.created_by::text, rd.created_at, rd.updated_at
@@ -545,6 +546,7 @@ func (r *Repository) ListRounds(ctx context.Context, eventID string, trackID *st
 			&rd.ExpectedMinutesPerTeam, &rd.OnCallCount, &rd.WaitingRoom,
 			&rd.LineupPublished, &rd.LeaderboardVisibility, &rd.LeaderboardLive,
 			&rd.RankingMetric, &rd.TieBreakerMode, &rd.PublicLeaderboardToken,
+			&rd.ScoresLocked, &rd.ScoresLockedBy, &rd.ScoresLockedAt,
 			&rd.PanelCount, &rd.AssignedEntryCount,
 			&rd.CreatedBy, &rd.CreatedAt, &rd.UpdatedAt,
 		); err != nil {
@@ -567,6 +569,7 @@ func (r *Repository) GetRoundByID(ctx context.Context, eventID, roundID string) 
 		       rd.expected_minutes_per_team, rd.on_call_count, rd.waiting_room,
 		       rd.lineup_published, rd.leaderboard_visibility, rd.leaderboard_live,
 		       rd.ranking_metric, rd.tie_breaker_mode, rd.public_leaderboard_token,
+		       rd.scores_locked, rd.scores_locked_by::text, rd.scores_locked_at,
 		       (SELECT COUNT(*) FROM judging_panels p WHERE p.round_id = rd.id) AS panel_count,
 		       (SELECT COUNT(*) FROM judging_panel_entries pe WHERE pe.round_id = rd.id) AS assigned_entry_count,
 		       rd.created_by::text, rd.created_at, rd.updated_at
@@ -584,6 +587,7 @@ func (r *Repository) GetRoundByID(ctx context.Context, eventID, roundID string) 
 		&rd.ExpectedMinutesPerTeam, &rd.OnCallCount, &rd.WaitingRoom,
 		&rd.LineupPublished, &rd.LeaderboardVisibility, &rd.LeaderboardLive,
 		&rd.RankingMetric, &rd.TieBreakerMode, &rd.PublicLeaderboardToken,
+		&rd.ScoresLocked, &rd.ScoresLockedBy, &rd.ScoresLockedAt,
 		&rd.PanelCount, &rd.AssignedEntryCount,
 		&rd.CreatedBy, &rd.CreatedAt, &rd.UpdatedAt,
 	)
@@ -895,6 +899,7 @@ func (r *Repository) ListPanelEntries(ctx context.Context, roundID, panelID stri
 		       pe.team_id::text, COALESCE(t.name, ''),
 		       pe.user_id::text, COALESCE(u.name, ''), COALESCE(u.email, ''),
 		       pe.queue_position, pe.queue_status, pe.started_at, pe.completed_at,
+		       pe.scores_locked, pe.scores_locked_reason, pe.scores_locked_by::text, pe.scores_locked_at,
 		       pe.assigned_via, pe.assigned_by::text, pe.created_at, pe.updated_at
 		FROM judging_panel_entries pe
 		JOIN judging_panels p ON p.id = pe.panel_id
@@ -916,6 +921,7 @@ func (r *Repository) ListPanelEntries(ctx context.Context, roundID, panelID stri
 			&item.TeamID, &item.TeamName,
 			&item.UserID, &item.UserName, &item.UserEmail,
 			&item.QueuePosition, &item.QueueStatus, &item.StartedAt, &item.CompletedAt,
+			&item.ScoresLocked, &item.ScoresLockedReason, &item.ScoresLockedBy, &item.ScoresLockedAt,
 			&item.AssignedVia, &item.AssignedBy, &item.CreatedAt, &item.UpdatedAt,
 		); err != nil {
 			return nil, err

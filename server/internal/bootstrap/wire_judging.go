@@ -1,0 +1,192 @@
+package bootstrap
+
+import (
+	"context"
+	"log/slog"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"devclubxnst.com/cadence/internal/modules/canvasflow"
+	"devclubxnst.com/cadence/internal/modules/events"
+	"devclubxnst.com/cadence/internal/modules/fests"
+	"devclubxnst.com/cadence/internal/modules/judging"
+	"devclubxnst.com/cadence/internal/modules/notifications"
+	"devclubxnst.com/cadence/internal/realtime"
+	pkgAudit "devclubxnst.com/cadence/pkg/audit"
+)
+
+func wireJudging(
+	dbPool *pgxpool.Pool,
+	festsRepo *fests.Repository,
+	festsService *fests.Service,
+	eventsRepo *events.Repository,
+	cfRepo *canvasflow.Repository,
+	notifService *notifications.Service,
+	wsHub *realtime.Hub,
+	auditRecorder pkgAudit.Recorder,
+	appLogger *slog.Logger,
+) *judging.Handler {
+	judgingRepo := judging.NewRepository(dbPool).WithExternalReaders(judging.ExternalSeamReaders{
+		IsFestJudge: func(rCtx context.Context, festID, userID string) (bool, error) {
+			return festsRepo.UserHasSystemRole(rCtx, festID, userID, fests.SystemGroupJudge)
+		},
+		ListFestJudges: func(rCtx context.Context, festID string) ([]judging.FestJudgeMember, error) {
+			members, err := festsRepo.ListMembersBySystemRole(rCtx, festID, fests.SystemGroupJudge)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]judging.FestJudgeMember, 0, len(members))
+			for _, m := range members {
+				out = append(out, judging.FestJudgeMember{
+					MemberID: m.MemberID,
+					UserID:   m.UserID,
+					Name:     m.Name,
+					Email:    m.Email,
+				})
+			}
+			return out, nil
+		},
+		ListEligibleEntries: func(rCtx context.Context, ev *judging.EventInfo) ([]judging.EligibleEntry, error) {
+			snaps, err := eventsRepo.ListConfirmedEntrySnapshots(rCtx, ev.ID, ev.ParticipationMode)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]judging.EligibleEntry, 0, len(snaps))
+			for _, s := range snaps {
+				out = append(out, judging.EligibleEntry{
+					TeamID:       s.TeamID,
+					TeamName:     s.TeamName,
+					UserID:       s.UserID,
+					UserName:     s.UserName,
+					UserEmail:    s.UserEmail,
+					LeaderEmail:  s.LeaderEmail,
+					MemberEmails: s.MemberEmails,
+				})
+			}
+			return out, nil
+		},
+		ListTeamMembersMap: func(rCtx context.Context, eventID string) (map[string][]judging.TeamMemberContact, error) {
+			snaps, err := eventsRepo.ListTeamContactSnapshots(rCtx, eventID)
+			if err != nil {
+				return nil, err
+			}
+			out := make(map[string][]judging.TeamMemberContact, len(snaps))
+			for tid, list := range snaps {
+				for _, c := range list {
+					out[tid] = append(out[tid], judging.TeamMemberContact{
+						UserID:   c.UserID,
+						Name:     c.Name,
+						Email:    c.Email,
+						IsLeader: c.IsLeader,
+					})
+				}
+			}
+			return out, nil
+		},
+		ListUserTeamIDsInEvent:   eventsRepo.ListUserTeamIDs,
+		FormBelongsToFest:        cfRepo.FormBelongsToFest,
+		ListSubmittedSubjectKeys: cfRepo.ListSubmittedSubjectKeys,
+		ListFormResponses: func(rCtx context.Context, festID, formID string, onlyShortlisted bool) ([]judging.FormResponseSnapshot, error) {
+			rows, err := cfRepo.ListResponsesForMatching(rCtx, festID, formID, onlyShortlisted)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]judging.FormResponseSnapshot, 0, len(rows))
+			for _, row := range rows {
+				answers := make([]judging.FormAnswer, 0, len(row.Answers))
+				for _, a := range row.Answers {
+					answers = append(answers, judging.FormAnswer{
+						FieldID: a.FieldID,
+						Status:  a.Status,
+						Value:   a.Value,
+					})
+				}
+				out = append(out, judging.FormResponseSnapshot{
+					ID:              row.ID,
+					ExternalID:      row.ExternalID,
+					TeamID:          row.TeamID,
+					UserID:          row.UserID,
+					ShortlistStatus: row.ShortlistStatus,
+					Answers:         answers,
+				})
+			}
+			return out, nil
+		},
+	})
+
+	judgingService := judging.NewService(judgingRepo, festsService).WithEventOrganiserChecker(
+		eventsRepo.IsEventOrganiser,
+	).WithRealtimePublisher(wsHub).WithAuditor(auditRecorder).WithPanelsReleasedNotifier(
+		func(notifyCtx context.Context, fest *fests.Fest, ev *judging.EventInfo, round *judging.Round, recipients []judging.PanelsReleasedRecipient) {
+			for _, rec := range recipients {
+				meta := notifications.JudgingReleaseMetadata{
+					FestSlug:  fest.Slug,
+					FestName:  fest.Name,
+					EventID:   ev.ID,
+					EventSlug: ev.Slug,
+					EventName: ev.Name,
+					RoundID:   round.ID,
+					RoundName: round.Name,
+					PanelName: rec.PanelName,
+					Venue:     rec.Venue,
+					ETA:       rec.ETA,
+					Role:      rec.Role,
+				}
+				if round.TrackID != nil {
+					meta.TrackID = *round.TrackID
+					meta.TrackName = round.TrackName
+				}
+				if _, err := notifService.SendJudgingPanelsReleased(notifyCtx, rec.UserID, fest.ID, meta); err != nil {
+					appLogger.Warn("failed to send judging panels released notification", slog.String("user_id", rec.UserID), slog.Any("error", err))
+				}
+			}
+		},
+	).WithLeaderboardReleasedNotifier(
+		func(notifyCtx context.Context, fest *fests.Fest, ev *judging.EventInfo, round *judging.Round, userIDs []string) {
+			meta := notifications.JudgingReleaseMetadata{
+				FestSlug:  fest.Slug,
+				FestName:  fest.Name,
+				EventID:   ev.ID,
+				EventSlug: ev.Slug,
+				EventName: ev.Name,
+				RoundID:   round.ID,
+				RoundName: round.Name,
+			}
+			if round.TrackID != nil {
+				meta.TrackID = *round.TrackID
+				meta.TrackName = round.TrackName
+			}
+			for _, uid := range userIDs {
+				if _, err := notifService.SendJudgingLeaderboardReleased(notifyCtx, uid, fest.ID, meta); err != nil {
+					appLogger.Warn("failed to send judging leaderboard released notification", slog.String("user_id", uid), slog.Any("error", err))
+				}
+			}
+		},
+	).WithSubmissionFormReleasedNotifier(
+		func(notifyCtx context.Context, fest *fests.Fest, ev *judging.EventInfo, round *judging.Round, userIDs []string) {
+			meta := notifications.JudgingReleaseMetadata{
+				FestSlug:  fest.Slug,
+				FestName:  fest.Name,
+				EventID:   ev.ID,
+				EventSlug: ev.Slug,
+				EventName: ev.Name,
+				RoundID:   round.ID,
+				RoundName: round.Name,
+			}
+			if round.TrackID != nil {
+				meta.TrackID = *round.TrackID
+				meta.TrackName = round.TrackName
+			}
+			if round.FormID != nil {
+				meta.FormID = *round.FormID
+			}
+			for _, uid := range userIDs {
+				if _, err := notifService.SendJudgingSubmissionFormReleased(notifyCtx, uid, fest.ID, meta); err != nil {
+					appLogger.Warn("failed to send judging submission form released notification", slog.String("user_id", uid), slog.Any("error", err))
+				}
+			}
+		},
+	)
+
+	return judging.NewHandler(judgingService)
+}

@@ -37,6 +37,15 @@ type SystemRoleMember struct {
 	Email    string
 }
 
+// GetSlugByID returns a fest's slug from its ID (used by cross-module adapters such as CanvasFlow auto-sync).
+func (r *Repository) GetSlugByID(ctx context.Context, festID string) (string, error) {
+	var slug string
+	if err := r.db.QueryRow(ctx, `SELECT slug FROM fests WHERE id = $1::uuid`, festID).Scan(&slug); err != nil {
+		return "", err
+	}
+	return slug, nil
+}
+
 // IsMemberIDInFest reports whether memberID belongs to festID.
 func (r *Repository) IsMemberIDInFest(ctx context.Context, festID, memberID string) (bool, error) {
 	var ok bool

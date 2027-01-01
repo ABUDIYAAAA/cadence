@@ -1,0 +1,111 @@
+package bootstrap
+
+import (
+	"context"
+	"log/slog"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
+
+	"devclubxnst.com/cadence/internal/config"
+	"devclubxnst.com/cadence/internal/modules/canvasflow"
+	"devclubxnst.com/cadence/internal/modules/events"
+	"devclubxnst.com/cadence/internal/modules/fests"
+	"devclubxnst.com/cadence/internal/outbox"
+)
+
+func wireCanvasFlow(
+	cfg *config.Config,
+	dbPool *pgxpool.Pool,
+	outboxWriter *outbox.Writer,
+	redisClient *redis.Client,
+	festsRepo *fests.Repository,
+	festsService *fests.Service,
+	eventsRepo *events.Repository,
+	appLogger *slog.Logger,
+) (*canvasflow.Repository, *canvasflow.Handler) {
+	cfRepo := canvasflow.NewRepository(dbPool, outboxWriter)
+	var cfClient *canvasflow.Client
+	var cfTokens *canvasflow.TokenManager
+	var cfCipher *canvasflow.TokenCipher
+	if cfg.CanvasFlowEnabled() {
+		var cErr error
+		cfCipher, cErr = canvasflow.NewTokenCipher(cfg.CanvasFlowTokenEncryptionKey())
+		if cErr != nil {
+			appLogger.Warn("canvasflow disabled: invalid token encryption key", slog.Any("error", cErr))
+		} else {
+			cfClient = canvasflow.NewClient(cfg.GetCanvasFlowAPIOrigin(), cfg.CanvasFlowClientID, cfg.CanvasFlowClientSecret)
+			cfTokens = canvasflow.NewTokenManager(dbPool, cfClient, cfCipher)
+		}
+	}
+	cfService := canvasflow.NewService(
+		cfRepo,
+		cfClient,
+		cfTokens,
+		cfCipher,
+		festsService,
+		redisClient,
+		cfg.GetCanvasFlowRedirectURI(),
+		cfg.FrontendURL,
+		cfg.CanvasFlowWebhookSecretList(),
+		appLogger,
+	).WithAutoSyncHooks(canvasflow.AutoSyncHooks{
+		FestSlugByID: festsRepo.GetSlugByID,
+		AddFestMember: func(hookCtx context.Context, festSlug, actorUserID, email, name, roleID string) (*string, error) {
+			groupIDs := []string{}
+			if roleID != "" {
+				groupIDs = []string{roleID}
+			}
+			nameCopy := name
+			m, err := festsService.AddMember(hookCtx, festSlug, actorUserID, fests.AddMemberRequest{
+				Email:    email,
+				Name:     &nameCopy,
+				GroupIDs: groupIDs,
+			})
+			if err != nil {
+				if err == fests.ErrMemberAlreadyExists {
+					return nil, nil
+				}
+				return nil, err
+			}
+			return m.UserID, nil
+		},
+		IsEventOrganiser: eventsRepo.IsEventOrganiser,
+		GetEventCapacity: func(hookCtx context.Context, festID, eventID string) (*canvasflow.EventCapacitySnapshot, error) {
+			info, err := eventsRepo.GetEventCapacityInfo(hookCtx, festID, eventID)
+			if err != nil {
+				return nil, err
+			}
+			return &canvasflow.EventCapacitySnapshot{
+				EventID:           info.EventID,
+				EventSlug:         info.EventSlug,
+				ParticipationMode: info.ParticipationMode,
+				MaxCapacity:       info.MaxCapacity,
+				ConfirmedCount:    info.ConfirmedCount,
+			}, nil
+		},
+		RegisterSoloWithMode: func(hookCtx context.Context, festID, eventID, actorUserID, email, name, status string) (*string, error) {
+			slug, err := festsRepo.GetSlugByID(hookCtx, festID)
+			if err != nil {
+				return nil, err
+			}
+			nameCopy := name
+			var resolvedUID *string
+			if m, mErr := festsService.AddMember(hookCtx, slug, actorUserID, fests.AddMemberRequest{
+				Email: email,
+				Name:  &nameCopy,
+			}); mErr == nil && m != nil {
+				resolvedUID = m.UserID
+			}
+			if err := eventsRepo.UpsertSoloRegistrationFromImport(hookCtx, eventID, resolvedUID, email, status); err != nil {
+				return nil, err
+			}
+			return resolvedUID, nil
+		},
+		SyncEventRegEnd: func(hookCtx context.Context, festID, eventID string, regEnd *time.Time) error {
+			return eventsRepo.SyncEventRegEnd(hookCtx, festID, eventID, regEnd)
+		},
+	})
+	return cfRepo, canvasflow.NewHandler(cfService, cfg.FrontendURL)
+}

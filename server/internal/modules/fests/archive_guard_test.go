@@ -34,10 +34,27 @@ func TestIsAllowedWhenArchived(t *testing.T) {
 		{http.MethodPost, "/api/v3/fests/hackx/chat/channels/ch1/messages", false},
 	}
 
+	cfg := ArchivedFreezeConfig{
+		FestPathPrefix:     "/api/v3/fests/",
+		AllowedSubPrefixes: []string{"/forms"},
+	}
+
 	for _, tc := range cases {
-		if got := isAllowedWhenArchived(tc.method, tc.path); got != tc.want {
+		if got := isAllowedWhenArchived(tc.method, tc.path, cfg); got != tc.want {
 			t.Errorf("isAllowedWhenArchived(%s %s) = %v, want %v", tc.method, tc.path, got, tc.want)
 		}
+	}
+
+	// Verify API version prefix and exemptions are genuinely driven by config.
+	v4Cfg := ArchivedFreezeConfig{
+		FestPathPrefix:     "/api/v4/fests/",
+		AllowedSubPrefixes: []string{"/feedback"},
+	}
+	if !isAllowedWhenArchived(http.MethodPost, "/api/v4/fests/hackx/feedback/123", v4Cfg) {
+		t.Error("expected configured /feedback sub-prefix on /api/v4/fests/ to be allowed")
+	}
+	if isAllowedWhenArchived(http.MethodPost, "/api/v4/fests/hackx/forms", v4Cfg) {
+		t.Error("expected /forms NOT to be allowed when omitted from AllowedSubPrefixes")
 	}
 }
 

@@ -76,16 +76,33 @@ func (w *AutoArchiveWorker) Run(ctx context.Context) error {
 	}
 }
 
+// ArchivedFreezeConfig declares the fest route mount prefix and any sub-route prefixes
+// owned by other modules that remain writable while a fest is archived.
+type ArchivedFreezeConfig struct {
+	FestPathPrefix     string   // e.g. "/api/v3/fests/"
+	AllowedSubPrefixes []string // e.g. []string{"/forms"}
+}
+
+func (c ArchivedFreezeConfig) normalizedPrefix() string {
+	p := strings.TrimSpace(c.FestPathPrefix)
+	if p == "" {
+		return "/fests/"
+	}
+	if !strings.HasSuffix(p, "/") {
+		p += "/"
+	}
+	return p
+}
+
 // isAllowedWhenArchived returns true for read-only requests, fest restore/delete,
-// and CanvasFlow post-event feedback form operations.
-func isAllowedWhenArchived(method, path string) bool {
+// and any sub-route prefixes explicitly exempted by ArchivedFreezeConfig.
+func isAllowedWhenArchived(method, path string, cfg ArchivedFreezeConfig) bool {
 	switch method {
 	case http.MethodGet, http.MethodHead, http.MethodOptions:
 		return true
 	}
 
-	// Expect paths like /api/v3/fests/{slug} or /api/v3/fests/{slug}/...
-	const prefix = "/api/v3/fests/"
+	prefix := cfg.normalizedPrefix()
 	if !strings.HasPrefix(path, prefix) {
 		return true
 	}
@@ -100,23 +117,29 @@ func isAllowedWhenArchived(method, path string) bool {
 		return method == http.MethodPatch || method == http.MethodDelete
 	}
 	sub := "/" + strings.TrimSuffix(parts[1], "/")
-	// Keep post-event feedback forms & response collection open while fest is archived.
-	if sub == "/forms" || strings.HasPrefix(sub, "/forms/") {
-		return true
+	for _, allowed := range cfg.AllowedSubPrefixes {
+		clean := "/" + strings.Trim(strings.TrimSpace(allowed), "/")
+		if clean == "/" {
+			continue
+		}
+		if sub == clean || strings.HasPrefix(sub, clean+"/") {
+			return true
+		}
 	}
 	return false
 }
 
 // ArchivedFreezeMiddleware blocks mutating requests (423 Locked) on archived fests except
-// bringing the fest back to draft and operating post-event feedback forms.
-func ArchivedFreezeMiddleware(db *pgxpool.Pool) func(http.Handler) http.Handler {
+// bringing the fest back to draft and any sub-route prefixes declared in cfg.
+func ArchivedFreezeMiddleware(db *pgxpool.Pool, cfg ArchivedFreezeConfig) func(http.Handler) http.Handler {
+	prefix := cfg.normalizedPrefix()
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if db == nil || isAllowedWhenArchived(r.Method, r.URL.Path) {
+			if db == nil || isAllowedWhenArchived(r.Method, r.URL.Path, cfg) {
 				next.ServeHTTP(w, r)
 				return
 			}
-			slug := strings.TrimPrefix(r.URL.Path, "/api/v3/fests/")
+			slug := strings.TrimPrefix(r.URL.Path, prefix)
 			if idx := strings.IndexByte(slug, '/'); idx >= 0 {
 				slug = slug[:idx]
 			}

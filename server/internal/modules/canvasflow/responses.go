@@ -1,0 +1,340 @@
+package canvasflow
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"strings"
+	"time"
+
+	"devclubxnst.com/cadence/internal/modules/fests"
+)
+
+func (s *Service) ListResponses(ctx context.Context, festSlug, formID, userID, shortlistFilter, syncFilter string, limit, offset int) ([]ResponseRecord, error) {
+	fest, form, err := s.authorizeEventFormAccess(ctx, festSlug, formID, userID, fests.PermFestFormsRead)
+	if err != nil {
+		return nil, err
+	}
+	return s.repo.ListResponses(ctx, fest.ID, form.ID, shortlistFilter, syncFilter, limit, offset)
+}
+
+func (s *Service) UpdateResponseShortlist(ctx context.Context, festSlug, formID, responseID, userID string, req UpdateResponseShortlistRequest) (*ResponseRecord, error) {
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestFormsManage)
+	if err != nil {
+		return nil, err
+	}
+	status := strings.ToLower(strings.TrimSpace(req.ShortlistStatus))
+	if status != ShortlistPending && status != ShortlistShortlisted && status != ShortlistWaitlisted && status != ShortlistRejected {
+		return nil, ErrInvalidShortlist
+	}
+	return s.repo.UpdateResponseShortlist(ctx, fest.ID, formID, responseID, status, strings.TrimSpace(req.ShortlistNote))
+}
+
+func (s *Service) RetryResponseSync(ctx context.Context, festSlug, formID, responseID, userID string) (*ResponseRecord, error) {
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestFormsManage)
+	if err != nil {
+		return nil, err
+	}
+	form, err := s.repo.GetFormByID(ctx, fest.ID, formID)
+	if err != nil {
+		return nil, err
+	}
+	rec, err := s.repo.GetResponseByID(ctx, fest.ID, formID, responseID)
+	if err != nil {
+		return nil, err
+	}
+	s.runAutoSync(ctx, form, rec)
+	return s.repo.GetResponseByID(ctx, fest.ID, formID, responseID)
+}
+
+// ImportResponsesAsMembers selectively imports chosen (or shortlisted) CanvasFlow responses
+// into fest_members via festsService.BulkAddMembers, supporting a default role dropdown plus
+// inline per-response role overrides.
+
+func (s *Service) ConfirmSubmission(ctx context.Context, festSlug, formID, userID, remoteResponseID string) (*ResponseRecord, error) {
+	if !s.IsConfigured() {
+		return nil, ErrNotConfigured
+	}
+	remoteResponseID = strings.TrimSpace(remoteResponseID)
+	if remoteResponseID == "" {
+		return nil, ErrResponseNotFound
+	}
+	fest, err := s.festsSvc.GetFestPublicBySlug(ctx, festSlug)
+	if err != nil {
+		return nil, err
+	}
+	form, err := s.repo.GetFormByID(ctx, fest.ID, formID)
+	if err != nil {
+		return nil, err
+	}
+	if !form.IsActive {
+		return nil, ErrFormInactive
+	}
+	if form.Deadline != nil && time.Now().UTC().After(*form.Deadline) {
+		return nil, ErrFormClosed
+	}
+	if (form.AccessMode == AccessModeSignedIn || form.AccessMode == AccessModeTeam || form.AccessMode == AccessModeOrganisers) && userID == "" {
+		return nil, ErrSignInRequired
+	}
+	if form.AccessMode == AccessModeOrganisers {
+		_, access, aErr := s.festsSvc.GetFestWithAccess(ctx, festSlug, userID)
+		if aErr != nil {
+			return nil, aErr
+		}
+		if access == nil || !access.IsOrganiser {
+			return nil, ErrForbidden
+		}
+	}
+
+	var remote *RemoteResponse
+	if err := s.withAccessTokenRetry(ctx, form.ConnectionID, func(tok string) error {
+		var gErr error
+		remote, gErr = s.client.GetResponse(ctx, tok, form.RemoteFormID, remoteResponseID)
+		return gErr
+	}); err != nil {
+		return nil, err
+	}
+	if remote == nil {
+		return nil, ErrResponseNotFound
+	}
+	return s.persistAndAutoSync(ctx, form, remote)
+}
+
+// SyncFormResponses pulls all responses for a single form on demand (ideal when webhooks are
+// disabled or immediately after attaching an existing CanvasFlow form with historical responses).
+func (s *Service) SyncFormResponses(ctx context.Context, festSlug, formID, userID string) (int, error) {
+	if !s.IsConfigured() {
+		return 0, ErrNotConfigured
+	}
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestFormsManage)
+	if err != nil {
+		return 0, err
+	}
+	form, err := s.repo.GetFormByID(ctx, fest.ID, formID)
+	if err != nil {
+		return 0, err
+	}
+
+	synced := 0
+	var cursor string
+	for pages := 0; pages < 25; pages++ {
+		var page *RemoteResponsesPage
+		if err := s.withAccessTokenRetry(ctx, form.ConnectionID, func(tok string) error {
+			var pErr error
+			page, pErr = s.client.ListResponses(ctx, tok, form.RemoteFormID, cursor)
+			return pErr
+		}); err != nil {
+			return synced, err
+		}
+		for i := range page.Responses {
+			if _, err := s.persistAndAutoSync(ctx, form, &page.Responses[i]); err == nil {
+				synced++
+			}
+		}
+		if page.NextCursor == nil || *page.NextCursor == "" {
+			break
+		}
+		cursor = *page.NextCursor
+	}
+	return synced, nil
+}
+
+// --- Webhook Processing & Auto-Sync Pipeline ---
+
+func (s *Service) IngestWebhook(ctx context.Context, ev *WebhookEvent, rawPayload []byte) error {
+	_, err := s.repo.RecordWebhookAndEnqueueSync(ctx, ev, rawPayload)
+	return err
+}
+
+// SyncRemoteResponse fetches a response from CanvasFlow, persists it into canvasflow_responses,
+// and runs the form's configured automatic sync pipeline.
+func (s *Service) SyncRemoteResponse(ctx context.Context, job SyncJob) error {
+	forms, err := s.repo.GetFormsByRemoteID(ctx, job.RemoteFormID)
+	if err != nil {
+		return err
+	}
+	if len(forms) == 0 {
+		_ = s.repo.MarkWebhookProcessed(ctx, job.EventID)
+		return nil
+	}
+
+	for i := range forms {
+		form := &forms[i]
+		var remote *RemoteResponse
+		if err := s.withAccessTokenRetry(ctx, form.ConnectionID, func(tok string) error {
+			var gErr error
+			remote, gErr = s.client.GetResponse(ctx, tok, form.RemoteFormID, job.RemoteResponseID)
+			return gErr
+		}); err != nil {
+			return err
+		}
+		if remote == nil {
+			continue
+		}
+		if _, err := s.persistAndAutoSync(ctx, form, remote); err != nil {
+			return err
+		}
+	}
+	return s.repo.MarkWebhookProcessed(ctx, job.EventID)
+}
+
+func (s *Service) persistAndAutoSync(ctx context.Context, form *Form, remote *RemoteResponse) (*ResponseRecord, error) {
+	answersRaw, _ := json.Marshal(remote.Answers)
+	filesRaw, _ := json.Marshal(remote.Files)
+
+	userID, teamID := parseExternalID(remote.ExternalID)
+	submittedAt := remote.CreatedAt
+	if submittedAt.IsZero() {
+		submittedAt = time.Now().UTC()
+	}
+
+	saved, err := s.repo.UpsertResponse(ctx, ResponseRecord{
+		FormID:           form.ID,
+		FestID:           form.FestID,
+		RemoteResponseID: remote.ID,
+		ExternalID:       remote.ExternalID,
+		UserID:           userID,
+		TeamID:           teamID,
+		AnswersJSON:      answersRaw,
+		FilesJSON:        filesRaw,
+		ShortlistStatus:  ShortlistPending,
+		SyncStatus:       SyncStatusSkipped,
+		SubmittedAt:      submittedAt,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if form.AutoSyncAction != "" && form.AutoSyncAction != AutoSyncNone {
+		s.runAutoSync(ctx, form, saved)
+		if refreshed, gErr := s.repo.GetResponseByID(ctx, form.FestID, form.ID, saved.ID); gErr == nil {
+			return refreshed, nil
+		}
+	}
+	return saved, nil
+}
+
+func (s *Service) runAutoSync(ctx context.Context, form *Form, rec *ResponseRecord) {
+	if form.AutoSyncAction == "" || form.AutoSyncAction == AutoSyncNone {
+		return
+	}
+	var answers []RemoteAnswer
+	_ = json.Unmarshal(rec.AnswersJSON, &answers)
+
+	email, name := ExtractMappedIdentity(answers, form.FieldMappings)
+	if email == "" {
+		msg := "auto-sync skipped: mapped email field was empty or missing"
+		_ = s.repo.UpdateResponseSyncStatus(ctx, rec.ID, SyncStatusFailed, &msg, nil)
+		return
+	}
+	if name == "" {
+		name = strings.Split(email, "@")[0]
+	}
+
+	actorID := ""
+	if form.CreatedBy != nil {
+		actorID = *form.CreatedBy
+	}
+
+	var (
+		resolvedUserID *string
+		syncErr        error
+	)
+	switch form.AutoSyncAction {
+	case AutoSyncAddFestMember:
+		if s.hooks.AddFestMember != nil && s.hooks.FestSlugByID != nil {
+			slug, slugErr := s.hooks.FestSlugByID(ctx, form.FestID)
+			if slugErr != nil {
+				syncErr = slugErr
+			} else {
+				resolvedUserID, syncErr = s.hooks.AddFestMember(ctx, slug, actorID, email, name, form.FieldMappings.RoleID)
+			}
+		}
+	case AutoSyncAddEventUser:
+		if form.EventID == nil || *form.EventID == "" {
+			syncErr = errors.New("form is not linked to an event")
+		} else if s.hooks.AddEventUser != nil {
+			resolvedUserID, syncErr = s.hooks.AddEventUser(ctx, form.FestID, *form.EventID, actorID, email, name)
+		}
+	case AutoSyncRegisterEvent:
+		if form.EventID == nil || *form.EventID == "" {
+			syncErr = errors.New("form is not linked to an event")
+		} else if s.hooks.RegisterEvent != nil {
+			resolvedUserID, syncErr = s.hooks.RegisterEvent(ctx, form.FestID, *form.EventID, actorID, email, name)
+		}
+	}
+
+	if syncErr != nil {
+		errMsg := syncErr.Error()
+		_ = s.repo.UpdateResponseSyncStatus(ctx, rec.ID, SyncStatusFailed, &errMsg, nil)
+		return
+	}
+	_ = s.repo.UpdateResponseSyncStatus(ctx, rec.ID, SyncStatusSynced, nil, resolvedUserID)
+}
+
+// RunKeepaliveAndReconcile refreshes connections idle >30 days (preventing CanvasFlow's 90-day
+// disconnect) and pages through active forms to backfill any missed webhook responses.
+func (s *Service) RunKeepaliveAndReconcile(ctx context.Context) {
+	if !s.IsConfigured() {
+		return
+	}
+	staleIDs, err := s.repo.ListConnectionsNeedingKeepalive(ctx, 30*24*time.Hour)
+	if err != nil {
+		s.logger.Warn("canvasflow keepalive query failed", slog.Any("error", err))
+	} else {
+		for _, id := range staleIDs {
+			if _, err := s.tokens.AccessToken(ctx, id, true); err != nil {
+				s.logger.Warn("canvasflow keepalive refresh failed", slog.String("connection_id", id), slog.Any("error", err))
+			}
+		}
+	}
+
+	forms, err := s.repo.ListActiveFormsForReconcile(ctx)
+	if err != nil {
+		s.logger.Warn("canvasflow reconcile forms query failed", slog.Any("error", err))
+		return
+	}
+	for i := range forms {
+		form := &forms[i]
+		var cursor string
+		for pages := 0; pages < 10; pages++ {
+			var page *RemoteResponsesPage
+			if err := s.withAccessTokenRetry(ctx, form.ConnectionID, func(tok string) error {
+				var pErr error
+				page, pErr = s.client.ListResponses(ctx, tok, form.RemoteFormID, cursor)
+				return pErr
+			}); err != nil {
+				break
+			}
+			for j := range page.Responses {
+				_, _ = s.persistAndAutoSync(ctx, form, &page.Responses[j])
+			}
+			if page.NextCursor == nil || *page.NextCursor == "" {
+				break
+			}
+			cursor = *page.NextCursor
+		}
+	}
+}
+
+func (s *Service) withAccessTokenRetry(ctx context.Context, connectionID string, fn func(accessToken string) error) error {
+	tok, err := s.tokens.AccessToken(ctx, connectionID, false)
+	if err != nil {
+		return err
+	}
+	err = fn(tok)
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr.Status == 401 {
+		tok, rErr := s.tokens.AccessToken(ctx, connectionID, true)
+		if rErr != nil {
+			return rErr
+		}
+		return fn(tok)
+	}
+	return err
+}
+
+// --- Helpers ---
+
+// ExtractMappedIdentity extracts normalized email and name values from CanvasFlow answers using FieldMappings.

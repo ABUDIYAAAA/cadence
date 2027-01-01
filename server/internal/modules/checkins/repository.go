@@ -369,10 +369,7 @@ func (r *Repository) GetFestAnalytics(ctx context.Context, festID string) (*Fest
 
 // GetGateAnalyticsWithRosters computes gate analytics using event team rosters supplied by the events owner seam.
 func (r *Repository) GetGateAnalyticsWithRosters(ctx context.Context, gate *Gate, rosters []EventTeamRoster) (*GateAnalytics, error) {
-	// Skip the internal event_teams SQL path by temporarily clearing EventID on a copy.
-	gateCopy := *gate
-	gateCopy.EventID = nil
-	out, err := r.GetGateAnalytics(ctx, &gateCopy)
+	out, err := r.GetGateAnalytics(ctx, gate)
 	if err != nil {
 		return nil, err
 	}
@@ -462,40 +459,44 @@ func (r *Repository) GetGateAnalytics(ctx context.Context, gate *Gate) (*GateAna
 		hourRows.Close()
 	}
 
-	// If gate is linked to an event, return team-level check-in progress breakdown.
-	if gate.EventID != nil && *gate.EventID != "" {
-		tRows, err := r.db.Query(ctx, `
-			SELECT t.id::text, t.name,
-			       COUNT(tm.user_id)::int AS total_members,
-			       COUNT(cr.id)::int AS checked_in_count
-			FROM event_teams t
-			JOIN event_team_members tm ON tm.team_id = t.id
-			LEFT JOIN checkin_records cr ON cr.gate_id = $1::uuid AND cr.user_id = tm.user_id
-			WHERE t.event_id = $2::uuid
-			GROUP BY t.id, t.name
-			ORDER BY checked_in_count DESC, t.name ASC
-		`, gate.ID, *gate.EventID)
-		if err == nil {
-			out.Teams = make([]TeamCheckinStatus, 0)
-			for tRows.Next() {
-				var ts TeamCheckinStatus
-				if tRows.Scan(&ts.TeamID, &ts.TeamName, &ts.TotalMembers, &ts.CheckedInCount) == nil {
-					switch {
-					case ts.CheckedInCount == 0:
-						ts.Status = "pending"
-					case ts.CheckedInCount >= ts.TotalMembers:
-						ts.Status = "complete"
-					default:
-						ts.Status = "partial"
-					}
-					out.Teams = append(out.Teams, ts)
-				}
-			}
-			tRows.Close()
+	return out, nil
+}
+
+// ValidateOptionalGateLinks verifies that optional timeline_item_id and task_id belong to festID.
+func (r *Repository) ValidateOptionalGateLinks(ctx context.Context, festID string, timelineItemID, taskID *string) error {
+	if timelineItemID != nil && strings.TrimSpace(*timelineItemID) != "" {
+		var ok bool
+		err := r.db.QueryRow(ctx, `
+			SELECT EXISTS(
+				SELECT 1
+				FROM event_timeline_items ti
+				JOIN events e ON e.id = ti.event_id
+				WHERE ti.id = $1::uuid AND e.fest_id = $2::uuid
+			)
+		`, strings.TrimSpace(*timelineItemID), festID).Scan(&ok)
+		if err != nil {
+			return fmt.Errorf("validate gate timeline_item_id: %w", err)
+		}
+		if !ok {
+			return ErrForbidden
 		}
 	}
-
-	return out, nil
+	if taskID != nil && strings.TrimSpace(*taskID) != "" {
+		var ok bool
+		err := r.db.QueryRow(ctx, `
+			SELECT EXISTS(
+				SELECT 1 FROM fest_tasks
+				WHERE id = $1::uuid AND fest_id = $2::uuid
+			)
+		`, strings.TrimSpace(*taskID), festID).Scan(&ok)
+		if err != nil {
+			return fmt.Errorf("validate gate task_id: %w", err)
+		}
+		if !ok {
+			return ErrForbidden
+		}
+	}
+	return nil
 }
 
 // TimelineGateRow is a narrow check-in gate window projection for the fest-level unified timeline.

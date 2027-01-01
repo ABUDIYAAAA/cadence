@@ -183,6 +183,9 @@ func (s *Service) CreateGate(ctx context.Context, festSlug, userID string, req C
 	if err := s.validateGateEventInFest(ctx, fest.ID, req.EventID); err != nil {
 		return nil, err
 	}
+	if err := s.repo.ValidateOptionalGateLinks(ctx, fest.ID, req.TimelineItemID, req.TaskID); err != nil {
+		return nil, err
+	}
 
 	isActive := true
 	if req.IsActive != nil {
@@ -257,6 +260,9 @@ func (s *Service) UpdateGate(ctx context.Context, festSlug, gateID, userID strin
 		return nil, ErrTeamEventRequired
 	}
 	if err := s.validateGateEventInFest(ctx, fest.ID, existing.EventID); err != nil {
+		return nil, err
+	}
+	if err := s.repo.ValidateOptionalGateLinks(ctx, fest.ID, existing.TimelineItemID, existing.TaskID); err != nil {
 		return nil, err
 	}
 	if req.RequiresGateID != nil {

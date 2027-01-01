@@ -758,11 +758,12 @@ func validateAssignableGroupsTx(ctx context.Context, tx pgx.Tx, festID string, g
 	return groups, nil
 }
 
-// RemoveMember removes a non-owner member from a fest (enforcing caller role dominance) and audits the removal.
-func (r *Repository) RemoveMember(ctx context.Context, fest *Fest, memberID string, caller *MemberAccess) error {
+// RemoveMember removes a non-owner member from a fest (enforcing caller role dominance), audits the removal,
+// and returns the removed member's user_id (nil if pending invite) for live WS revocation.
+func (r *Repository) RemoveMember(ctx context.Context, fest *Fest, memberID string, caller *MemberAccess) (*string, error) {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("begin remove member tx: %w", err)
+		return nil, fmt.Errorf("begin remove member tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
@@ -771,9 +772,9 @@ func (r *Repository) RemoveMember(ctx context.Context, fest *Fest, memberID stri
 	var liveOwnerID string
 	if err := tx.QueryRow(ctx, `SELECT owner_id FROM fests WHERE id = $1 FOR SHARE`, fest.ID).Scan(&liveOwnerID); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrFestNotFound
+			return nil, ErrFestNotFound
 		}
-		return fmt.Errorf("lock fest for remove member: %w", err)
+		return nil, fmt.Errorf("lock fest for remove member: %w", err)
 	}
 
 	var (
@@ -784,19 +785,19 @@ func (r *Repository) RemoveMember(ctx context.Context, fest *Fest, memberID stri
 		Scan(&targetUserID, &targetEmail)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrMemberNotFound
+			return nil, ErrMemberNotFound
 		}
-		return fmt.Errorf("lookup fest member: %w", err)
+		return nil, fmt.Errorf("lookup fest member: %w", err)
 	}
 	if targetUserID != nil && *targetUserID == liveOwnerID {
-		return ErrCannotRemoveOwner
+		return nil, ErrCannotRemoveOwner
 	}
 	if err := ensureCallerDominatesMemberRolesTx(ctx, tx, memberID, caller); err != nil {
-		return err
+		return nil, err
 	}
 
 	if _, err := tx.Exec(ctx, `DELETE FROM fest_members WHERE id = $1 AND fest_id = $2`, memberID, fest.ID); err != nil {
-		return fmt.Errorf("delete fest member: %w", err)
+		return nil, fmt.Errorf("delete fest member: %w", err)
 	}
 
 	if r.auditor != nil {
@@ -808,17 +809,17 @@ func (r *Repository) RemoveMember(ctx context.Context, fest *Fest, memberID stri
 			pkgAudit.FestMemberMetadata{FestID: fest.ID, Slug: fest.Slug, Email: targetEmail},
 		)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if err := r.auditor.RecordTx(ctx, tx, ev); err != nil {
-			return fmt.Errorf("record remove member audit: %w", err)
+			return nil, fmt.Errorf("record remove member audit: %w", err)
 		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit remove member tx: %w", err)
+		return nil, fmt.Errorf("commit remove member tx: %w", err)
 	}
-	return nil
+	return targetUserID, nil
 }
 
 // ClaimPendingMemberships binds any lazy/pending email invites matching email to userID.

@@ -38,6 +38,14 @@ type Service struct {
 	store                storage.ObjectStore
 	announcementNotifier AnnouncementNotifier
 	approvalNotifier     ApprovalNotifier
+	onMemberRemoved      func(ctx context.Context, festID, userID string)
+}
+
+// WithMemberRemovedHook registers a callback invoked after a bound user is removed from a fest
+// (used to revoke live WebSocket subscriptions).
+func (s *Service) WithMemberRemovedHook(fn func(ctx context.Context, festID, userID string)) *Service {
+	s.onMemberRemoved = fn
+	return s
 }
 
 func NewService(repo *Repository, store storage.ObjectStore) *Service {
@@ -541,7 +549,14 @@ func (s *Service) RemoveMember(ctx context.Context, slug, memberID, userID strin
 	if err != nil {
 		return err
 	}
-	return s.repo.RemoveMember(ctx, fest, memberID, access)
+	removedUserID, err := s.repo.RemoveMember(ctx, fest, memberID, access)
+	if err != nil {
+		return err
+	}
+	if s.onMemberRemoved != nil && removedUserID != nil && *removedUserID != "" {
+		s.onMemberRemoved(ctx, fest.ID, *removedUserID)
+	}
+	return nil
 }
 
 // ClaimPendingMemberships binds pending email invites to userID on Kael sign-in.

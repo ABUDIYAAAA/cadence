@@ -31,8 +31,15 @@ type Service struct {
 	kael        *KaelClient
 	cfg         *config.Config
 	auditor     pkgAudit.Recorder
-	logger      *slog.Logger
-	onAuthHooks []authHook
+	logger             *slog.Logger
+	onAuthHooks        []authHook
+	onUserDisconnected func(ctx context.Context, userID string)
+}
+
+// WithUserDisconnectHook registers a callback invoked on logout / revoke-all-sessions to close live WS connections.
+func (s *Service) WithUserDisconnectHook(fn func(ctx context.Context, userID string)) *Service {
+	s.onUserDisconnected = fn
+	return s
 }
 
 func NewService(repo *Repository, kael *KaelClient, cfg *config.Config) *Service {
@@ -223,6 +230,11 @@ func (s *Service) Logout(ctx context.Context, rawRefreshToken string) error {
 		"",
 		"User logged out",
 	))
+	if s.onUserDisconnected != nil {
+		if uid, ok := GetUserID(ctx); ok && uid != "" {
+			s.onUserDisconnected(ctx, uid)
+		}
+	}
 	return nil
 }
 
@@ -268,6 +280,9 @@ func (s *Service) RevokeOtherSessions(ctx context.Context, userID, keepDeviceID 
 			s.recordAudit(ctx, ev)
 		}
 	}
+	if s.onUserDisconnected != nil {
+		s.onUserDisconnected(ctx, userID)
+	}
 	return n, nil
 }
 
@@ -287,6 +302,9 @@ func (s *Service) RevokeAllSessions(ctx context.Context, userID string) (int64, 
 		); evErr == nil {
 			s.recordAudit(ctx, ev)
 		}
+	}
+	if s.onUserDisconnected != nil {
+		s.onUserDisconnected(ctx, userID)
 	}
 	return n, nil
 }

@@ -220,6 +220,11 @@ func (h *Handler) HandleSendMessage(w http.ResponseWriter, r *http.Request) {
 
 	ct := strings.ToLower(r.Header.Get("Content-Type"))
 	if strings.HasPrefix(ct, "multipart/form-data") {
+		// Authorize before buffering up to 75 MiB of multipart attachments in memory/disk.
+		if err := h.service.AuthorizeSendMessage(r.Context(), chi.URLParam(r, "slug"), channelID, userID); err != nil {
+			writeError(w, err)
+			return
+		}
 		// Allow slow links and sequential R2 uploads (up to 5x15 MB) to finish beyond the global 15s server timeout.
 		rc := http.NewResponseController(w)
 		deadline := time.Now().Add(2 * time.Minute)

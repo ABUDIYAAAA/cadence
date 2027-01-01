@@ -301,7 +301,7 @@ func (s *Service) AssignTracksFromForm(ctx context.Context, festSlug, eventSlug,
 	if strings.TrimSpace(req.FormID) == "" || strings.TrimSpace(req.TrackFieldID) == "" {
 		return nil, ErrInvalidImportData
 	}
-	belongs, err := s.repo.FormBelongsToFest(ctx, fest.ID, req.FormID)
+	belongs, err := s.repo.FormBelongsToEvent(ctx, fest.ID, ev.ID, req.FormID)
 	if err != nil {
 		return nil, err
 	}

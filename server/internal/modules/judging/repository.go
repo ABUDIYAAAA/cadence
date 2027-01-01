@@ -22,6 +22,7 @@ type ExternalSeamReaders struct {
 	ListTeamMembersMap       func(ctx context.Context, eventID string) (map[string][]TeamMemberContact, error)
 	ListUserTeamIDsInEvent   func(ctx context.Context, eventID, userID string) (map[string]bool, error)
 	FormBelongsToFest        func(ctx context.Context, festID, formID string) (bool, error)
+	FormBelongsToEvent       func(ctx context.Context, festID, eventID, formID string) (bool, error)
 	ListFormResponses        func(ctx context.Context, festID, formID string, onlyShortlisted bool) ([]FormResponseSnapshot, error)
 	ListSubmittedSubjectKeys func(ctx context.Context, festID, formID string) (map[string]bool, error)
 }
@@ -345,6 +346,13 @@ type FormAnswer struct {
 	FieldID string `json:"fieldId"`
 	Status  string `json:"status"`
 	Value   any    `json:"value"`
+}
+
+func (r *Repository) FormBelongsToEvent(ctx context.Context, festID, eventID, formID string) (bool, error) {
+	if r.readers.FormBelongsToEvent != nil {
+		return r.readers.FormBelongsToEvent(ctx, festID, eventID, formID)
+	}
+	return false, errors.New("judging: FormBelongsToEvent seam reader not wired")
 }
 
 func (r *Repository) FormBelongsToFest(ctx context.Context, festID, formID string) (bool, error) {

@@ -3,14 +3,17 @@ package judging
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
 
 	"devclubxnst.com/cadence/internal/modules/auth"
+	"devclubxnst.com/cadence/internal/modules/fests"
 	pkgAudit "devclubxnst.com/cadence/pkg/audit"
 	"devclubxnst.com/cadence/pkg/utils"
 	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5"
 )
 
 // ShouldAutoLockPanelEntry reports whether all assigned judges on a panel have submitted scores.
@@ -89,22 +92,46 @@ func (r *Repository) SetPanelEntryLock(ctx context.Context, festID, eventID, rou
 	return tag.RowsAffected(), nil
 }
 
-func (r *Repository) SetRoundLock(ctx context.Context, eventID, roundID string, locked bool, actorID string) (int64, error) {
+func (r *Repository) SetRoundLock(ctx context.Context, eventID, roundID string, locked, canOverrideFestLock bool, actorID string) (int64, error) {
 	now := time.Now().UTC()
 	var lockedBy *string
 	var lockedAt *time.Time
+	var lockScope *string
 	if locked {
 		lockedBy = &actorID
 		lockedAt = &now
+		sc := "event"
+		lockScope = &sc
+	}
+	if !locked && !canOverrideFestLock {
+		var curScope *string
+		err := r.db.QueryRow(ctx, `
+			SELECT scores_lock_scope FROM event_judging_rounds
+			WHERE event_id = $1::uuid AND id = $2::uuid
+		`, eventID, roundID).Scan(&curScope)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return 0, ErrRoundNotFound
+			}
+			return 0, fmt.Errorf("check round lock scope: %w", err)
+		}
+		if curScope != nil && *curScope == "fest" {
+			return 0, ErrForbidden
+		}
 	}
 	tag, err := r.db.Exec(ctx, `
 		UPDATE event_judging_rounds
 		SET scores_locked = $3,
 		    scores_locked_by = $4::uuid,
 		    scores_locked_at = $5,
+		    scores_lock_scope = CASE
+		        WHEN $3 = FALSE THEN NULL
+		        WHEN scores_lock_scope = 'fest' THEN 'fest'
+		        ELSE $6
+		    END,
 		    updated_at = CURRENT_TIMESTAMP
 		WHERE event_id = $1::uuid AND id = $2::uuid
-	`, eventID, roundID, locked, lockedBy, lockedAt)
+	`, eventID, roundID, locked, lockedBy, lockedAt, lockScope)
 	if err != nil {
 		return 0, fmt.Errorf("set round lock: %w", err)
 	}
@@ -114,44 +141,68 @@ func (r *Repository) SetRoundLock(ctx context.Context, eventID, roundID string, 
 	return tag.RowsAffected(), nil
 }
 
-func (r *Repository) SetTrackRoundsLock(ctx context.Context, eventID, trackID string, locked bool, actorID string) (int64, error) {
+func (r *Repository) SetTrackRoundsLock(ctx context.Context, eventID, trackID string, locked, canOverrideFestLock bool, actorID string) (int64, error) {
 	now := time.Now().UTC()
 	var lockedBy *string
 	var lockedAt *time.Time
+	var lockScope *string
 	if locked {
 		lockedBy = &actorID
 		lockedAt = &now
+		sc := "event"
+		lockScope = &sc
 	}
-	tag, err := r.db.Exec(ctx, `
+	query := `
 		UPDATE event_judging_rounds
 		SET scores_locked = $3,
 		    scores_locked_by = $4::uuid,
 		    scores_locked_at = $5,
+		    scores_lock_scope = CASE
+		        WHEN $3 = FALSE THEN NULL
+		        WHEN scores_lock_scope = 'fest' THEN 'fest'
+		        ELSE $6
+		    END,
 		    updated_at = CURRENT_TIMESTAMP
 		WHERE event_id = $1::uuid AND track_id = $2::uuid
-	`, eventID, trackID, locked, lockedBy, lockedAt)
+	`
+	if !locked && !canOverrideFestLock {
+		query += ` AND COALESCE(scores_lock_scope, '') <> 'fest'`
+	}
+	tag, err := r.db.Exec(ctx, query, eventID, trackID, locked, lockedBy, lockedAt, lockScope)
 	if err != nil {
 		return 0, fmt.Errorf("set track lock: %w", err)
 	}
 	return tag.RowsAffected(), nil
 }
 
-func (r *Repository) SetEventRoundsLock(ctx context.Context, eventID string, locked bool, actorID string) (int64, error) {
+func (r *Repository) SetEventRoundsLock(ctx context.Context, eventID string, locked, canOverrideFestLock bool, actorID string) (int64, error) {
 	now := time.Now().UTC()
 	var lockedBy *string
 	var lockedAt *time.Time
+	var lockScope *string
 	if locked {
 		lockedBy = &actorID
 		lockedAt = &now
+		sc := "event"
+		lockScope = &sc
 	}
-	tag, err := r.db.Exec(ctx, `
+	query := `
 		UPDATE event_judging_rounds
 		SET scores_locked = $2,
 		    scores_locked_by = $3::uuid,
 		    scores_locked_at = $4,
+		    scores_lock_scope = CASE
+		        WHEN $2 = FALSE THEN NULL
+		        WHEN scores_lock_scope = 'fest' THEN 'fest'
+		        ELSE $5
+		    END,
 		    updated_at = CURRENT_TIMESTAMP
 		WHERE event_id = $1::uuid
-	`, eventID, locked, lockedBy, lockedAt)
+	`
+	if !locked && !canOverrideFestLock {
+		query += ` AND COALESCE(scores_lock_scope, '') <> 'fest'`
+	}
+	tag, err := r.db.Exec(ctx, query, eventID, locked, lockedBy, lockedAt, lockScope)
 	if err != nil {
 		return 0, fmt.Errorf("set event lock: %w", err)
 	}
@@ -162,18 +213,22 @@ func (r *Repository) SetFestRoundsLock(ctx context.Context, festID string, locke
 	now := time.Now().UTC()
 	var lockedBy *string
 	var lockedAt *time.Time
+	var lockScope *string
 	if locked {
 		lockedBy = &actorID
 		lockedAt = &now
+		sc := "fest"
+		lockScope = &sc
 	}
 	tag, err := r.db.Exec(ctx, `
 		UPDATE event_judging_rounds
 		SET scores_locked = $2,
 		    scores_locked_by = $3::uuid,
 		    scores_locked_at = $4,
+		    scores_lock_scope = $5,
 		    updated_at = CURRENT_TIMESTAMP
 		WHERE fest_id = $1::uuid
-	`, festID, locked, lockedBy, lockedAt)
+	`, festID, locked, lockedBy, lockedAt, lockScope)
 	if err != nil {
 		return 0, fmt.Errorf("set fest lock: %w", err)
 	}
@@ -208,12 +263,17 @@ func (s *Service) SetPanelEntryLock(ctx context.Context, festSlug, eventSlug, ro
 	return &LockResult{Scope: "entry", TargetID: entryID, Locked: locked, AffectedCount: n}, nil
 }
 
+func (s *Service) hasFestJudgingManage(ctx context.Context, festSlug, actorID string) bool {
+	_, _, err := s.festsSvc.Authorize(ctx, festSlug, actorID, fests.PermFestJudgingManage)
+	return err == nil
+}
+
 func (s *Service) SetRoundLock(ctx context.Context, festSlug, eventSlug, roundID, actorID string, locked bool) (*LockResult, error) {
 	fest, ev, err := s.authorizeEventJudgingManage(ctx, festSlug, eventSlug, actorID)
 	if err != nil {
 		return nil, err
 	}
-	n, err := s.repo.SetRoundLock(ctx, ev.ID, roundID, locked, actorID)
+	n, err := s.repo.SetRoundLock(ctx, ev.ID, roundID, locked, s.hasFestJudgingManage(ctx, festSlug, actorID), actorID)
 	if err != nil {
 		return nil, err
 	}
@@ -232,7 +292,7 @@ func (s *Service) SetTrackLock(ctx context.Context, festSlug, eventSlug, trackID
 	if _, err := s.repo.GetTrackByID(ctx, ev.ID, trackID); err != nil {
 		return nil, err
 	}
-	n, err := s.repo.SetTrackRoundsLock(ctx, ev.ID, trackID, locked, actorID)
+	n, err := s.repo.SetTrackRoundsLock(ctx, ev.ID, trackID, locked, s.hasFestJudgingManage(ctx, festSlug, actorID), actorID)
 	if err != nil {
 		return nil, err
 	}
@@ -248,7 +308,7 @@ func (s *Service) SetEventLock(ctx context.Context, festSlug, eventSlug, actorID
 	if err != nil {
 		return nil, err
 	}
-	n, err := s.repo.SetEventRoundsLock(ctx, ev.ID, locked, actorID)
+	n, err := s.repo.SetEventRoundsLock(ctx, ev.ID, locked, s.hasFestJudgingManage(ctx, festSlug, actorID), actorID)
 	if err != nil {
 		return nil, err
 	}

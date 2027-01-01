@@ -87,6 +87,7 @@ func wireJudging(
 		},
 		ListUserTeamIDsInEvent:   eventsRepo.ListUserTeamIDs,
 		FormBelongsToFest:        cfRepo.FormBelongsToFest,
+		FormBelongsToEvent:       cfRepo.FormBelongsToEvent,
 		ListSubmittedSubjectKeys: cfRepo.ListSubmittedSubjectKeys,
 		ListFormResponses: func(rCtx context.Context, festID, formID string, onlyShortlisted bool) ([]judging.FormResponseSnapshot, error) {
 			rows, err := cfRepo.ListResponsesForMatching(rCtx, festID, formID, onlyShortlisted)

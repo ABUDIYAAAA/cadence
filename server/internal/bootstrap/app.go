@@ -388,8 +388,18 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	notifyApprovers := wireNotificationsAndFinance(festsService, eventsService, tasksService, pnlService, notifService, appLogger)
 
 	// Mini-Discord Chat module (Postgres + transactional outbox for mention fan-out, Redis perm cache/PubSub)
-	chatService := chat.NewService(chatRepo, festsService, mediaStore, limiter, wsHub, appLogger).WithAuditor(auditRecorder)
+	chatService := chat.NewService(chatRepo, festsService, mediaStore, limiter, wsHub, appLogger).
+		WithAuditor(auditRecorder).
+		WithChannelRevokeHook(func(revokeCtx context.Context, userID, channelID string) {
+			wsHub.RevokeUserTopic(revokeCtx, userID, "chat:"+channelID)
+		})
 	chatHandler := chat.NewHandler(chatService)
+
+	// Wire active WebSocket revocation hooks (AUD-015) across auth and fests.
+	authService.WithUserDisconnectHook(wsHub.DisconnectUser)
+	festsService.WithMemberRemovedHook(func(revokeCtx context.Context, festID, userID string) {
+		wsHub.RevokeUserTopic(revokeCtx, userID, "fest:"+festID)
+	})
 
 	// CanvasFlow first-class forms integration (OAuth PKCE, AES-256-GCM tokens, fill links, webhooks)
 	cfRepo, cfHandler := wireCanvasFlow(cfg, dbPool, outboxWriter, redisClient, festsRepo, festsService, eventsRepo, appLogger)

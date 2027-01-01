@@ -33,6 +33,18 @@ func (r *Repository) FormBelongsToFest(ctx context.Context, festID, formID strin
 	return ok, err
 }
 
+// FormBelongsToEvent reports whether formID is owned by festID and explicitly linked to eventID.
+func (r *Repository) FormBelongsToEvent(ctx context.Context, festID, eventID, formID string) (bool, error) {
+	var ok bool
+	err := r.db.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM canvasflow_forms
+			WHERE fest_id = $1::uuid AND event_id = $2::uuid AND id = $3::uuid
+		)
+	`, festID, eventID, formID).Scan(&ok)
+	return ok, err
+}
+
 // ListResponsesForMatching returns response metadata & answers for matching inside downstream modules.
 func (r *Repository) ListResponsesForMatching(ctx context.Context, festID, formID string, onlyShortlisted bool) ([]ResponseMatchSnapshot, error) {
 	q := `

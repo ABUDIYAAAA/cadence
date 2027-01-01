@@ -26,8 +26,16 @@ type Service struct {
 	store     storage.ObjectStore
 	limiter   *ratelimit.Limiter
 	publisher Publisher
-	logger    *slog.Logger
-	auditor   pkgAudit.Recorder
+	logger           *slog.Logger
+	auditor          pkgAudit.Recorder
+	onChannelRevoked func(ctx context.Context, userID, channelID string)
+}
+
+// WithChannelRevokeHook registers a callback invoked when a user loses read access to a chat channel
+// (used to immediately revoke live WebSocket subscriptions).
+func (s *Service) WithChannelRevokeHook(fn func(ctx context.Context, userID, channelID string)) *Service {
+	s.onChannelRevoked = fn
+	return s
 }
 
 func NewService(
@@ -338,6 +346,9 @@ func (s *Service) UpsertMember(ctx context.Context, festSlug, channelID, actorID
 	}); err != nil {
 		return err
 	}
+	if !canRead && s.onChannelRevoked != nil {
+		s.onChannelRevoked(ctx, req.UserID, channelID)
+	}
 	s.recordAudit(ctx, fest.ID, actorID, pkgAudit.ActionChatMemberUpserted, pkgAudit.TargetChatChannel, channelID,
 		fmt.Sprintf("Updated explicit member override for user %s in channel %s", req.UserID, channelID),
 		map[string]any{"target_user_id": req.UserID, "can_read": canRead, "can_send": canSend, "can_mention_everyone": canMention},
@@ -355,6 +366,9 @@ func (s *Service) RemoveMember(ctx context.Context, festSlug, channelID, actorID
 	}
 	if err := s.repo.RemoveMember(ctx, channelID, targetUserID); err != nil {
 		return err
+	}
+	if s.onChannelRevoked != nil {
+		s.onChannelRevoked(ctx, targetUserID, channelID)
 	}
 	s.recordAudit(ctx, fest.ID, actorID, pkgAudit.ActionChatMemberRemoved, pkgAudit.TargetChatChannel, channelID,
 		fmt.Sprintf("Removed member override for user %s from channel %s", targetUserID, channelID),
@@ -374,6 +388,19 @@ func (s *Service) ListMessages(ctx context.Context, festSlug, channelID, userID,
 		return nil, ErrForbidden
 	}
 	return s.repo.ListMessages(ctx, channelID, userID, beforeCursor, limit)
+}
+
+// AuthorizeSendMessage verifies the caller has permission to send messages in channelID
+// before the HTTP handler buffers a large multipart attachment upload.
+func (s *Service) AuthorizeSendMessage(ctx context.Context, festSlug, channelID, userID string) error {
+	_, _, chAccess, err := s.authorizeChannel(ctx, festSlug, channelID, userID)
+	if err != nil {
+		return err
+	}
+	if !chAccess.CanSend && !chAccess.CanModerate {
+		return ErrForbidden
+	}
+	return nil
 }
 
 func (s *Service) SendMessage(ctx context.Context, festSlug, channelID, userID string, req SendMessageRequest, uploads []UploadedAttachment) (*Message, error) {

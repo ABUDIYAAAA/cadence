@@ -51,6 +51,7 @@ func RegisterRoutes(r chi.Router, h *Handler, authMiddleware func(http.Handler) 
 
 			r.Route("/files", func(r chi.Router) {
 				r.Get("/", h.HandleListEventFiles)
+				r.Get("/{fileId}/download", h.HandleDownloadEventFile)
 				r.Post("/", h.HandleUploadEventFile)
 				r.Delete("/{fileId}", h.HandleDeleteEventFile)
 			})

@@ -51,6 +51,24 @@ type EventFilesResponse struct {
 
 // --- Repository ---
 
+func (r *Repository) GetEventFileByID(ctx context.Context, eventID, fileID string) (*EventFile, error) {
+	var f EventFile
+	err := r.db.QueryRow(ctx, `
+		SELECT id, event_id, name, file_url, file_key, content_type, size_bytes, uploaded_by, created_at
+		FROM event_files
+		WHERE event_id = $1::uuid AND id = $2::uuid
+	`, eventID, fileID).Scan(
+		&f.ID, &f.EventID, &f.Name, &f.FileURL, &f.FileKey, &f.ContentType, &f.SizeBytes, &f.UploadedBy, &f.CreatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrEventFileNotFound
+		}
+		return nil, fmt.Errorf("get event file: %w", err)
+	}
+	return &f, nil
+}
+
 func (r *Repository) ListEventFiles(ctx context.Context, eventID string) ([]EventFile, error) {
 	rows, err := r.db.Query(ctx, `
 		SELECT id, event_id, name, file_url, file_key, content_type, size_bytes, uploaded_by, created_at
@@ -185,12 +203,53 @@ func (r *Repository) DeleteEventFile(ctx context.Context, fest *fests.Fest, ev *
 
 // --- Service ---
 
+func eventFileDownloadURL(festSlug, eventSlug, fileID string) string {
+	return fmt.Sprintf("/api/v3/fests/%s/events/%s/files/%s/download", festSlug, eventSlug, fileID)
+}
+
 func (s *Service) ListEventFiles(ctx context.Context, festSlug, eventSlug, userID, userEmail string) ([]EventFile, error) {
-	_, _, ev, err := s.resolveEventForViewer(ctx, festSlug, eventSlug, userID, userEmail)
+	fest, _, ev, err := s.resolveEventForViewer(ctx, festSlug, eventSlug, userID, userEmail)
 	if err != nil {
 		return nil, err
 	}
-	return s.repo.ListEventFiles(ctx, ev.ID)
+	files, err := s.repo.ListEventFiles(ctx, ev.ID)
+	if err != nil {
+		return nil, err
+	}
+	for i := range files {
+		files[i].FileURL = eventFileDownloadURL(fest.Slug, ev.Slug, files[i].ID)
+	}
+	return files, nil
+}
+
+// DownloadEventFile authorizes the caller via resolveEventForViewer and opens the file stream from storage.
+func (s *Service) DownloadEventFile(ctx context.Context, festSlug, eventSlug, fileID, userID, userEmail string) (*EventFile, io.ReadCloser, error) {
+	if s.store == nil {
+		return nil, nil, ErrMediaNotConfigured
+	}
+	_, _, ev, err := s.resolveEventForViewer(ctx, festSlug, eventSlug, userID, userEmail)
+	if err != nil {
+		return nil, nil, err
+	}
+	rec, err := s.repo.GetEventFileByID(ctx, ev.ID, fileID)
+	if err != nil {
+		return nil, nil, err
+	}
+	obj, err := s.store.Get(ctx, rec.FileKey)
+	if err != nil {
+		return nil, nil, ErrEventFileNotFound
+	}
+	return rec, obj, nil
+}
+
+// AuthorizeUploadEventFile verifies storage availability and event-manager permission
+// before the HTTP handler buffers up to 25 MiB of multipart file upload data.
+func (s *Service) AuthorizeUploadEventFile(ctx context.Context, festSlug, eventSlug, userID string) error {
+	if s.store == nil {
+		return ErrMediaNotConfigured
+	}
+	_, _, err := s.authorizeEventManager(ctx, festSlug, eventSlug, userID, fests.PermFestEventsUpdate)
+	return err
 }
 
 func (s *Service) UploadEventFile(ctx context.Context, festSlug, eventSlug, userID, displayName, origFilename string, rawBytes []byte) (*EventFile, error) {
@@ -223,7 +282,7 @@ func (s *Service) UploadEventFile(ctx context.Context, festSlug, eventSlug, user
 	fileID := uuid.NewString()
 	key := fmt.Sprintf("fests/%s/events/%s/files/%s-%s%s", fest.ID, ev.ID, fileID, safeBase, ext)
 
-	if err := s.store.Put(ctx, key, bytes.NewReader(rawBytes), int64(len(rawBytes)), contentType, immutableCacheHeader); err != nil {
+	if err := s.store.Put(ctx, key, bytes.NewReader(rawBytes), int64(len(rawBytes)), contentType, "private, no-store"); err != nil {
 		return nil, fmt.Errorf("upload event file to storage: %w", err)
 	}
 
@@ -232,7 +291,7 @@ func (s *Service) UploadEventFile(ctx context.Context, festSlug, eventSlug, user
 		ID:          fileID,
 		EventID:     ev.ID,
 		Name:        name,
-		FileURL:     s.store.PublicURL(key),
+		FileURL:     eventFileDownloadURL(fest.Slug, ev.Slug, fileID),
 		FileKey:     key,
 		ContentType: contentType,
 		SizeBytes:   int64(len(rawBytes)),
@@ -256,6 +315,57 @@ func (s *Service) DeleteEventFile(ctx context.Context, festSlug, eventSlug, file
 
 // --- Handlers ---
 
+func sanitizeDownloadFilename(name string) string {
+	clean := strings.Map(func(r rune) rune {
+		if r == '"' || r == '\\' || r == '\r' || r == '\n' {
+			return '_'
+		}
+		return r
+	}, strings.TrimSpace(path.Base(name)))
+	if clean == "" || clean == "." || clean == "/" {
+		return "download"
+	}
+	return clean
+}
+
+// HandleDownloadEventFile streams an event document after verifying viewer authorization via resolveEventForViewer.
+func (h *Handler) HandleDownloadEventFile(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.GetUserClaims(r.Context())
+	if !ok || claims == nil || claims.UserID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	fileID := chi.URLParam(r, "fileId")
+	if _, err := uuid.Parse(fileID); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid file id")
+		return
+	}
+	rec, obj, err := h.service.DownloadEventFile(
+		r.Context(),
+		chi.URLParam(r, "slug"),
+		chi.URLParam(r, "eventSlug"),
+		fileID,
+		claims.UserID,
+		claims.Email,
+	)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	defer func() { _ = obj.Close() }()
+
+	ct := strings.TrimSpace(rec.ContentType)
+	if ct == "" {
+		ct = "application/octet-stream"
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, sanitizeDownloadFilename(rec.Name)))
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, obj)
+}
+
 func (h *Handler) HandleListEventFiles(w http.ResponseWriter, r *http.Request) {
 	claims, ok := auth.GetUserClaims(r.Context())
 	if !ok || claims == nil || claims.UserID == "" {
@@ -274,6 +384,11 @@ func (h *Handler) HandleUploadEventFile(w http.ResponseWriter, r *http.Request) 
 	userID, ok := auth.GetUserID(r.Context())
 	if !ok || userID == "" {
 		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	// Authorize before buffering up to 25 MiB of multipart upload data.
+	if err := h.service.AuthorizeUploadEventFile(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "eventSlug"), userID); err != nil {
+		writeServiceError(w, err)
 		return
 	}
 

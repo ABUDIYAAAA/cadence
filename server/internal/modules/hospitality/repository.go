@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"devclubxnst.com/cadence/internal/modules/pnl"
@@ -654,6 +655,121 @@ func scanBudgetItems(rows pgx.Rows) ([]BudgetItem, error) {
 		out = append(out, b)
 	}
 	return out, rows.Err()
+}
+
+// TimelineEntryRow is a narrow hospitality schedule projection for the fest-level unified timeline.
+type TimelineEntryRow struct {
+	ID          string
+	GuestID     string
+	Title       string
+	Description string
+	Venue       string
+	StartTime   time.Time
+	EndTime     *time.Time
+	Status      string
+}
+
+// ListItemsForFestTimeline returns both guest itinerary items (hospitality_timeline_items)
+// and guest arrival/departure timestamps within the optional [from, to] window.
+func (r *Repository) ListItemsForFestTimeline(ctx context.Context, festID string, from, to *time.Time) ([]TimelineEntryRow, error) {
+	out := make([]TimelineEntryRow, 0)
+
+	// 1. Scheduled guest itinerary items.
+	where := []string{"ti.fest_id = $1::uuid"}
+	args := []any{festID}
+	idx := 2
+	if from != nil {
+		where = append(where, fmt.Sprintf("COALESCE(ti.end_at, ti.scheduled_at) >= $%d", idx))
+		args = append(args, *from)
+		idx++
+	}
+	if to != nil {
+		where = append(where, fmt.Sprintf("ti.scheduled_at <= $%d", idx))
+		args = append(args, *to)
+		idx++
+	}
+	q := fmt.Sprintf(`
+		SELECT ti.id::text, ti.guest_id::text, g.name || ': ' || ti.title,
+		       COALESCE(ti.description, ''), COALESCE(ti.location, ''),
+		       ti.scheduled_at, ti.end_at, ti.status
+		FROM hospitality_timeline_items ti
+		JOIN hospitality_guests g ON g.id = ti.guest_id
+		WHERE %s
+		ORDER BY ti.scheduled_at ASC
+	`, strings.Join(where, " AND "))
+
+	rows, err := r.db.Query(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list hospitality timeline items for fest timeline: %w", err)
+	}
+	for rows.Next() {
+		var row TimelineEntryRow
+		if err := rows.Scan(&row.ID, &row.GuestID, &row.Title, &row.Description, &row.Venue, &row.StartTime, &row.EndTime, &row.Status); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("scan hospitality timeline item: %w", err)
+		}
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	// 2. Guest arrival & departure markers.
+	gWhere := []string{"fest_id = $1::uuid", "(arriving_at IS NOT NULL OR departing_at IS NOT NULL)"}
+	gArgs := []any{festID}
+	gRows, err := r.db.Query(ctx, fmt.Sprintf(`
+		SELECT id::text, name, COALESCE(accommodation, ''), COALESCE(travel_details, ''),
+		       arriving_at, departing_at, status
+		FROM hospitality_guests
+		WHERE %s
+	`, strings.Join(gWhere, " AND ")), gArgs...)
+	if err != nil {
+		return nil, fmt.Errorf("list hospitality guests for fest timeline: %w", err)
+	}
+	defer gRows.Close()
+
+	inWindow := func(t time.Time) bool {
+		if from != nil && t.Before(*from) {
+			return false
+		}
+		if to != nil && t.After(*to) {
+			return false
+		}
+		return true
+	}
+
+	for gRows.Next() {
+		var id, name, accommodation, travel, status string
+		var arrivingAt, departingAt *time.Time
+		if err := gRows.Scan(&id, &name, &accommodation, &travel, &arrivingAt, &departingAt, &status); err != nil {
+			return nil, fmt.Errorf("scan hospitality guest for fest timeline: %w", err)
+		}
+		if arrivingAt != nil && inWindow(*arrivingAt) {
+			out = append(out, TimelineEntryRow{
+				ID:          id + ":arrival",
+				GuestID:     id,
+				Title:       "Arrival: " + name,
+				Description: travel,
+				Venue:       accommodation,
+				StartTime:   *arrivingAt,
+				Status:      status,
+			})
+		}
+		if departingAt != nil && inWindow(*departingAt) {
+			out = append(out, TimelineEntryRow{
+				ID:          id + ":departure",
+				GuestID:     id,
+				Title:       "Departure: " + name,
+				Description: travel,
+				Venue:       accommodation,
+				StartTime:   *departingAt,
+				Status:      status,
+			})
+		}
+	}
+	return out, gRows.Err()
 }
 
 func isUniqueViolation(err error) bool {

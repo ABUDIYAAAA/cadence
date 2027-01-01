@@ -16,9 +16,12 @@ import (
 )
 
 const (
-	TimelineKindEvent        = "event"
-	TimelineKindTimelineItem = "timeline_item"
-	TimelineKindTask         = "task"
+	TimelineKindEvent           = "event"
+	TimelineKindTimelineItem    = "timeline_item"
+	TimelineKindTask            = "task"
+	TimelineKindJudgingRound    = "judging_round"
+	TimelineKindHospitalityItem = "hospitality_item"
+	TimelineKindCheckinGate     = "checkin_gate"
 
 	TimelineConflictVenue = "venue"
 	TimelineConflictTime  = "time"
@@ -50,6 +53,68 @@ type FestTasksProvider func(
 	includeUnscheduled bool,
 ) ([]FestTimelineTask, error)
 
+// FestTimelineJudgingRound is a narrow judging round projection supplied via FestJudgingRoundsProvider.
+type FestTimelineJudgingRound struct {
+	ID          string
+	EventID     string
+	EventSlug   string
+	EventName   string
+	Title       string
+	Description string
+	Venue       string
+	Venues      []string
+	StartTime   time.Time
+	EndTime     *time.Time
+	Status      string
+}
+
+// FestJudgingRoundsProvider fetches scheduled judging rounds visible to the caller.
+type FestJudgingRoundsProvider func(
+	ctx context.Context,
+	festID string,
+	canReadAll bool,
+	organiserEventIDs []string,
+	from, to *time.Time,
+) ([]FestTimelineJudgingRound, error)
+
+// FestTimelineHospitalityItem is a narrow hospitality itinerary/arrival/departure projection.
+type FestTimelineHospitalityItem struct {
+	ID          string
+	Title       string
+	Description string
+	Venue       string
+	StartTime   time.Time
+	EndTime     *time.Time
+	Status      string
+	LinkedType  *string
+	LinkedID    *string
+}
+
+// FestHospitalityProvider fetches hospitality schedule items for authorized callers.
+type FestHospitalityProvider func(ctx context.Context, festID string, from, to *time.Time) ([]FestTimelineHospitalityItem, error)
+
+// FestTimelineCheckinGate is a narrow check-in gate window projection.
+type FestTimelineCheckinGate struct {
+	ID             string
+	Title          string
+	Description    string
+	EventID        *string
+	TimelineItemID *string
+	TaskID         *string
+	StartTime      time.Time
+	EndTime        *time.Time
+	Status         string
+}
+
+// FestCheckinGatesProvider fetches check-in gates with open/close windows visible to the caller.
+type FestCheckinGatesProvider func(
+	ctx context.Context,
+	festID string,
+	canReadAll bool,
+	organiserEventIDs []string,
+	from, to *time.Time,
+) ([]FestTimelineCheckinGate, error)
+
 type FestTimelineEntry struct {
 	Kind             string     `json:"kind"`
 	ID               string     `json:"id"`
@@ -68,6 +133,7 @@ type FestTimelineEntry struct {
 	SortOrder        int        `json:"sort_order,omitempty"`
 	HasVenueConflict bool       `json:"has_venue_conflict,omitempty"`
 	HasTimeOverlap   bool       `json:"has_time_overlap,omitempty"`
+	extraVenues      []string
 }
 
 type TimelineConflictRef struct {
@@ -92,12 +158,15 @@ type TimelineConflict struct {
 }
 
 type FestTimelineSummary struct {
-	TotalEvents        int      `json:"total_events"`
-	TotalTimelineItems int      `json:"total_timeline_items"`
-	TotalTasks         int      `json:"total_tasks"`
-	VenueConflictCount int      `json:"venue_conflict_count"`
-	TimeOverlapCount   int      `json:"time_overlap_count"`
-	Venues             []string `json:"venues"`
+	TotalEvents           int      `json:"total_events"`
+	TotalTimelineItems    int      `json:"total_timeline_items"`
+	TotalTasks            int      `json:"total_tasks"`
+	TotalJudgingRounds    int      `json:"total_judging_rounds"`
+	TotalHospitalityItems int      `json:"total_hospitality_items"`
+	TotalCheckinGates     int      `json:"total_checkin_gates"`
+	VenueConflictCount    int      `json:"venue_conflict_count"`
+	TimeOverlapCount      int      `json:"time_overlap_count"`
+	Venues                []string `json:"venues"`
 }
 
 type FestTimelineResponse struct {
@@ -118,6 +187,9 @@ type FestTimelineFilter struct {
 	IncludeEvents      bool
 	IncludeItems       bool
 	IncludeTasks       bool
+	IncludeJudging     bool
+	IncludeHospitality bool
+	IncludeCheckins    bool
 	IncludeUnscheduled bool
 	Venue              string
 	ConflictsOnly      bool
@@ -428,6 +500,98 @@ func (s *Service) GetFestTimeline(ctx context.Context, festSlug, userID, userEma
 		}
 	}
 
+	canReadAllJudging := access.IsOwner || access.IsOrganiser ||
+		access.HasPermission(fests.PermFestJudgingManage) ||
+		access.HasPermission(fests.PermFestJudgingCoordinate)
+	canReadJudging := canReadAllJudging || access.HasPermission(fests.PermFestJudgingScore) || len(organiserEventIDs) > 0
+	if filter.IncludeJudging && s.judgingRoundsProvider != nil && canReadJudging {
+		rounds, err := s.judgingRoundsProvider(ctx, fest.ID, canReadAllJudging || access.HasPermission(fests.PermFestJudgingScore), organiserEventIDs, filter.From, filter.To)
+		if err != nil {
+			return nil, err
+		}
+		for _, rd := range rounds {
+			st := rd.StartTime
+			entries = append(entries, FestTimelineEntry{
+				Kind:        TimelineKindJudgingRound,
+				ID:          rd.ID,
+				Title:       rd.Title,
+				Description: rd.Description,
+				Venue:       rd.Venue,
+				StartTime:   &st,
+				EndTime:     rd.EndTime,
+				Status:      rd.Status,
+				EventID:     rd.EventID,
+				EventSlug:   rd.EventSlug,
+				EventName:   rd.EventName,
+				extraVenues: rd.Venues,
+			})
+		}
+	}
+
+	canReadHospitality := access.IsOwner || access.IsOrganiser ||
+		access.HasPermission(fests.PermFestHospitalityManage) ||
+		access.HasPermission(fests.PermFestHospitalityCoord)
+	if filter.IncludeHospitality && s.hospitalityProvider != nil && canReadHospitality {
+		hospItems, err := s.hospitalityProvider(ctx, fest.ID, filter.From, filter.To)
+		if err != nil {
+			return nil, err
+		}
+		for _, h := range hospItems {
+			st := h.StartTime
+			entries = append(entries, FestTimelineEntry{
+				Kind:        TimelineKindHospitalityItem,
+				ID:          h.ID,
+				Title:       h.Title,
+				Description: h.Description,
+				Venue:       h.Venue,
+				StartTime:   &st,
+				EndTime:     h.EndTime,
+				Status:      h.Status,
+				LinkedType:  h.LinkedType,
+				LinkedID:    h.LinkedID,
+			})
+		}
+	}
+
+	canReadAllCheckins := access.IsOwner || access.IsOrganiser ||
+		access.HasPermission(fests.PermFestCheckinsManage) ||
+		access.HasPermission(fests.PermFestCheckinsScan)
+	if filter.IncludeCheckins && s.checkinGatesProvider != nil && (canReadAllCheckins || len(organiserEventIDs) > 0) {
+		gates, err := s.checkinGatesProvider(ctx, fest.ID, canReadAllCheckins, organiserEventIDs, filter.From, filter.To)
+		if err != nil {
+			return nil, err
+		}
+		for _, g := range gates {
+			st := g.StartTime
+			entry := FestTimelineEntry{
+				Kind:        TimelineKindCheckinGate,
+				ID:          g.ID,
+				Title:       g.Title,
+				Description: g.Description,
+				StartTime:   &st,
+				EndTime:     g.EndTime,
+				Status:      g.Status,
+			}
+			if g.EventID != nil {
+				entry.EventID = *g.EventID
+				if ev, ok := eventMetaByID[*g.EventID]; ok {
+					entry.EventSlug = ev.Slug
+					entry.EventName = ev.Name
+				}
+			}
+			if g.TimelineItemID != nil {
+				lt := TimelineKindTimelineItem
+				entry.LinkedType = &lt
+				entry.LinkedID = g.TimelineItemID
+			} else if g.TaskID != nil {
+				lt := TimelineKindTask
+				entry.LinkedType = &lt
+				entry.LinkedID = g.TaskID
+			}
+			entries = append(entries, entry)
+		}
+	}
+
 	sort.SliceStable(entries, func(i, j int) bool {
 		a, b := entries[i], entries[j]
 		if a.StartTime != nil && b.StartTime != nil && !a.StartTime.Equal(*b.StartTime) {
@@ -490,11 +654,25 @@ func detectTimelineConflicts(entries []FestTimelineEntry) ([]TimelineConflict, F
 			summary.TotalTimelineItems++
 		case TimelineKindTask:
 			summary.TotalTasks++
+		case TimelineKindJudgingRound:
+			summary.TotalJudgingRounds++
+		case TimelineKindHospitalityItem:
+			summary.TotalHospitalityItems++
+		case TimelineKindCheckinGate:
+			summary.TotalCheckinGates++
 		}
 		if v := strings.TrimSpace(e.Venue); v != "" {
 			norm := strings.ToLower(v)
 			if _, ok := venueSeen[norm]; !ok {
 				venueSeen[norm] = v
+			}
+		}
+		for _, ev := range e.extraVenues {
+			if v := strings.TrimSpace(ev); v != "" {
+				norm := strings.ToLower(v)
+				if _, ok := venueSeen[norm]; !ok {
+					venueSeen[norm] = v
+				}
 			}
 		}
 	}
@@ -503,25 +681,41 @@ func detectTimelineConflicts(entries []FestTimelineEntry) ([]TimelineConflict, F
 	}
 	sort.Strings(summary.Venues)
 
+	isVenueConflictCandidate := func(kind string) bool {
+		return kind == TimelineKindEvent || kind == TimelineKindTimelineItem || kind == TimelineKindJudgingRound
+	}
+	collectNormVenues := func(e *FestTimelineEntry) map[string]struct{} {
+		set := make(map[string]struct{})
+		if v := strings.ToLower(strings.TrimSpace(e.Venue)); v != "" {
+			set[v] = struct{}{}
+		}
+		for _, raw := range e.extraVenues {
+			if v := strings.ToLower(strings.TrimSpace(raw)); v != "" {
+				set[v] = struct{}{}
+			}
+		}
+		return set
+	}
+
 	for i := 0; i < len(entries); i++ {
 		a := &entries[i]
-		if a.Kind != TimelineKindEvent && a.Kind != TimelineKindTimelineItem {
+		if !isVenueConflictCandidate(a.Kind) {
 			continue
 		}
 		if a.StartTime == nil || a.EndTime == nil || !a.EndTime.After(*a.StartTime) {
 			continue
 		}
-		normVenueA := strings.ToLower(strings.TrimSpace(a.Venue))
+		venuesA := collectNormVenues(a)
 
 		for j := i + 1; j < len(entries); j++ {
 			b := &entries[j]
-			if b.Kind != TimelineKindEvent && b.Kind != TimelineKindTimelineItem {
+			if !isVenueConflictCandidate(b.Kind) {
 				continue
 			}
 			if b.StartTime == nil || b.EndTime == nil || !b.EndTime.After(*b.StartTime) {
 				continue
 			}
-			// Do not flag a timeline item against its own parent event.
+			// Do not flag a timeline item or judging round against its own parent event.
 			if a.Kind != b.Kind && a.EventID != "" && a.EventID == b.EventID {
 				continue
 			}
@@ -539,8 +733,14 @@ func detectTimelineConflicts(entries []FestTimelineEntry) ([]TimelineConflict, F
 				overlapEnd = *b.EndTime
 			}
 
-			normVenueB := strings.ToLower(strings.TrimSpace(b.Venue))
-			sameVenue := normVenueA != "" && normVenueA == normVenueB
+			sharedVenue := ""
+			for v := range collectNormVenues(b) {
+				if _, ok := venuesA[v]; ok {
+					sharedVenue = v
+					break
+				}
+			}
+			sameVenue := sharedVenue != ""
 
 			refA := TimelineConflictRef{
 				Kind:      a.Kind,
@@ -570,9 +770,9 @@ func detectTimelineConflicts(entries []FestTimelineEntry) ([]TimelineConflict, F
 				b.HasVenueConflict = true
 				summary.VenueConflictCount++
 				conflicts = append(conflicts, TimelineConflict{
-					ID:           fmt.Sprintf("venue:%s:%s:%s", a.ID, b.ID, normVenueA),
+					ID:           fmt.Sprintf("venue:%s:%s:%s", a.ID, b.ID, sharedVenue),
 					Type:         TimelineConflictVenue,
-					Venue:        venueSeen[normVenueA],
+					Venue:        venueSeen[sharedVenue],
 					OverlapStart: overlapStart,
 					OverlapEnd:   overlapEnd,
 					Entries:      []TimelineConflictRef{refA, refB},
@@ -607,10 +807,16 @@ func kindRank(kind string) int {
 		return 0
 	case TimelineKindTimelineItem:
 		return 1
-	case TimelineKindTask:
+	case TimelineKindJudgingRound:
 		return 2
-	default:
+	case TimelineKindCheckinGate:
 		return 3
+	case TimelineKindHospitalityItem:
+		return 4
+	case TimelineKindTask:
+		return 5
+	default:
+		return 6
 	}
 }
 
@@ -648,6 +854,9 @@ func (h *Handler) HandleGetFestTimeline(w http.ResponseWriter, r *http.Request) 
 		IncludeEvents:      true,
 		IncludeItems:       true,
 		IncludeTasks:       true,
+		IncludeJudging:     true,
+		IncludeHospitality: true,
+		IncludeCheckins:    true,
 		IncludeUnscheduled: strings.EqualFold(strings.TrimSpace(q.Get("include_unscheduled")), "true"),
 		Venue:              strings.TrimSpace(q.Get("venue")),
 		ConflictsOnly:      strings.EqualFold(strings.TrimSpace(q.Get("conflicts_only")), "true"),
@@ -656,6 +865,9 @@ func (h *Handler) HandleGetFestTimeline(w http.ResponseWriter, r *http.Request) 
 		filter.IncludeEvents = false
 		filter.IncludeItems = false
 		filter.IncludeTasks = false
+		filter.IncludeJudging = false
+		filter.IncludeHospitality = false
+		filter.IncludeCheckins = false
 		for _, tok := range strings.Split(rawTypes, ",") {
 			switch strings.ToLower(strings.TrimSpace(tok)) {
 			case TimelineKindEvent, "events":
@@ -664,9 +876,15 @@ func (h *Handler) HandleGetFestTimeline(w http.ResponseWriter, r *http.Request) 
 				filter.IncludeItems = true
 			case TimelineKindTask, "tasks":
 				filter.IncludeTasks = true
+			case TimelineKindJudgingRound, "judging_rounds", "judging":
+				filter.IncludeJudging = true
+			case TimelineKindHospitalityItem, "hospitality_items", "hospitality":
+				filter.IncludeHospitality = true
+			case TimelineKindCheckinGate, "checkin_gates", "checkins":
+				filter.IncludeCheckins = true
 			case "":
 			default:
-				utils.ErrorJSON(w, http.StatusBadRequest, "invalid types filter; allowed: event, timeline_item, task")
+				utils.ErrorJSON(w, http.StatusBadRequest, "invalid types filter; allowed: event, timeline_item, task, judging_round, hospitality_item, checkin_gate")
 				return
 			}
 		}

@@ -497,3 +497,83 @@ func (r *Repository) GetGateAnalytics(ctx context.Context, gate *Gate) (*GateAna
 
 	return out, nil
 }
+
+// TimelineGateRow is a narrow check-in gate window projection for the fest-level unified timeline.
+type TimelineGateRow struct {
+	ID             string
+	Title          string
+	Description    string
+	EventID        *string
+	TimelineItemID *string
+	TaskID         *string
+	StartTime      time.Time
+	EndTime        *time.Time
+	Status         string
+}
+
+// ListGatesForFestTimeline returns check-in gates with opens_at or closes_at timestamps
+// scoped to festID (or restricted to eventIDs when !canReadAll).
+func (r *Repository) ListGatesForFestTimeline(
+	ctx context.Context,
+	festID string,
+	canReadAll bool,
+	eventIDs []string,
+	from, to *time.Time,
+) ([]TimelineGateRow, error) {
+	if !canReadAll && len(eventIDs) == 0 {
+		return []TimelineGateRow{}, nil
+	}
+	where := []string{
+		"fest_id = $1::uuid",
+		"(opens_at IS NOT NULL OR closes_at IS NOT NULL)",
+	}
+	args := []any{festID}
+	idx := 2
+
+	if !canReadAll {
+		where = append(where, fmt.Sprintf("event_id = ANY($%d::uuid[])", idx))
+		args = append(args, eventIDs)
+		idx++
+	}
+	if from != nil {
+		where = append(where, fmt.Sprintf("COALESCE(closes_at, opens_at) >= $%d", idx))
+		args = append(args, *from)
+		idx++
+	}
+	if to != nil {
+		where = append(where, fmt.Sprintf("COALESCE(opens_at, closes_at) <= $%d", idx))
+		args = append(args, *to)
+		idx++
+	}
+
+	q := fmt.Sprintf(`
+		SELECT id::text, name, COALESCE(description, ''),
+		       event_id::text, timeline_item_id::text, task_id::text,
+		       COALESCE(opens_at, closes_at) AS start_time,
+		       CASE WHEN opens_at IS NOT NULL THEN closes_at ELSE NULL END AS end_time,
+		       CASE WHEN is_active THEN 'active' ELSE 'inactive' END AS status
+		FROM checkin_gates
+		WHERE %s
+		ORDER BY COALESCE(opens_at, closes_at) ASC, name ASC
+	`, strings.Join(where, " AND "))
+
+	rows, err := r.db.Query(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list checkin gates for fest timeline: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]TimelineGateRow, 0)
+	for rows.Next() {
+		var row TimelineGateRow
+		if err := rows.Scan(
+			&row.ID, &row.Title, &row.Description,
+			&row.EventID, &row.TimelineItemID, &row.TaskID,
+			&row.StartTime, &row.EndTime, &row.Status,
+		); err != nil {
+			return nil, fmt.Errorf("scan checkin gate for fest timeline: %w", err)
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}

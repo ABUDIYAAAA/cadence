@@ -77,3 +77,59 @@ func TestDetectTimelineConflicts(t *testing.T) {
 		t.Fatalf("expected ev3 to have HasTimeOverlap=true")
 	}
 }
+
+func TestDetectTimelineConflicts_CrossModuleKinds(t *testing.T) {
+	base := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+	at := func(h, m int) *time.Time {
+		ts := base.Add(time.Duration(h)*time.Hour + time.Duration(m)*time.Minute)
+		return &ts
+	}
+
+	entries := []FestTimelineEntry{
+		{
+			Kind: TimelineKindEvent, ID: "ev1", Title: "Hackathon", Venue: "Room 101",
+			EventID: "ev1", StartTime: at(0, 0), EndTime: at(4, 0),
+		},
+		// Judging round belonging to ev1 in Room 101 -> NOT a conflict with parent ev1.
+		{
+			Kind: TimelineKindJudgingRound, ID: "rd1", Title: "Finals", Venue: "Room 101",
+			EventID: "ev1", StartTime: at(1, 0), EndTime: at(2, 0),
+		},
+		// Judging round belonging to ev2 using panel room "Room 101" (via extraVenues) -> VENUE CONFLICT with ev1!
+		{
+			Kind: TimelineKindJudgingRound, ID: "rd2", Title: "Design Pitch", Venue: "Lobby",
+			extraVenues: []string{"room 101", "Room 102"},
+			EventID:     "ev2", StartTime: at(2, 0), EndTime: at(3, 0),
+		},
+		// Hospitality item and check-in gate overlap ev1 in time & venue, but must NOT trigger venue/time conflicts.
+		{
+			Kind: TimelineKindHospitalityItem, ID: "h1", Title: "VIP Arrival", Venue: "Room 101",
+			StartTime: at(0, 30), EndTime: at(1, 30),
+		},
+		{
+			Kind: TimelineKindCheckinGate, ID: "g1", Title: "Main Gate", Venue: "Room 101",
+			StartTime: at(0, 0), EndTime: at(2, 0),
+		},
+	}
+
+	conflicts, summary := detectTimelineConflicts(entries)
+
+	if summary.TotalJudgingRounds != 2 || summary.TotalHospitalityItems != 1 || summary.TotalCheckinGates != 1 {
+		t.Fatalf("unexpected summary counts: %+v", summary)
+	}
+	if summary.VenueConflictCount != 1 {
+		t.Fatalf("VenueConflictCount = %d, want 1 (conflicts: %+v)", summary.VenueConflictCount, conflicts)
+	}
+	if summary.TimeOverlapCount != 0 {
+		t.Fatalf("TimeOverlapCount = %d, want 0", summary.TimeOverlapCount)
+	}
+	if entries[1].HasVenueConflict {
+		t.Fatalf("expected rd1 not to conflict with its own parent event ev1")
+	}
+	if !entries[2].HasVenueConflict || !entries[0].HasVenueConflict {
+		t.Fatalf("expected rd2 (extraVenues) and ev1 to flag a venue conflict")
+	}
+	if entries[3].HasVenueConflict || entries[4].HasVenueConflict {
+		t.Fatalf("expected hospitality/check-in entries never to flag venue conflicts")
+	}
+}

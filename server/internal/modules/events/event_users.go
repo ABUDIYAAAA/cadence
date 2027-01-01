@@ -258,6 +258,31 @@ func (r *Repository) addSingleEventUser(
 	}
 }
 
+// UpsertAllowlistUserFromImport idempotently adds a user (or pending email) to event_allowed_users
+// from an external import / CanvasFlow auto-sync hook.
+func (r *Repository) UpsertAllowlistUserFromImport(ctx context.Context, eventID string, resolvedUID *string, email string) error {
+	norm := strings.ToLower(strings.TrimSpace(email))
+	if norm == "" {
+		return errors.New("email is required")
+	}
+	var exists bool
+	if err := r.db.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM event_allowed_users WHERE event_id = $1::uuid AND LOWER(email) = $2)
+	`, eventID, norm).Scan(&exists); err != nil {
+		return fmt.Errorf("check event allowlist: %w", err)
+	}
+	if exists {
+		return nil
+	}
+	if _, err := r.db.Exec(ctx, `
+		INSERT INTO event_allowed_users (event_id, user_id, email)
+		VALUES ($1::uuid, $2, $3)
+	`, eventID, resolvedUID, norm); err != nil {
+		return fmt.Errorf("insert event allowlist user: %w", err)
+	}
+	return nil
+}
+
 func (r *Repository) RemoveEventUser(ctx context.Context, eventID, allowID string) error {
 	ct, err := r.db.Exec(ctx, `DELETE FROM event_allowed_users WHERE id = $1 AND event_id = $2`, allowID, eventID)
 	if err != nil {

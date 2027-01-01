@@ -27,7 +27,7 @@ func wireJudging(
 	wsHub *realtime.Hub,
 	auditRecorder pkgAudit.Recorder,
 	appLogger *slog.Logger,
-) *judging.Handler {
+) (*judging.Repository, *judging.Handler) {
 	judgingRepo := judging.NewRepository(dbPool).WithExternalReaders(judging.ExternalSeamReaders{
 		IsFestJudge: func(rCtx context.Context, festID, userID string) (bool, error) {
 			return festsRepo.UserHasSystemRole(rCtx, festID, userID, fests.SystemGroupJudge)
@@ -232,5 +232,5 @@ func wireJudging(
 		},
 	)
 
-	return judging.NewHandler(judgingService)
+	return judgingRepo, judging.NewHandler(judgingService)
 }

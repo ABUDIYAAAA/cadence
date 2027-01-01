@@ -424,10 +424,93 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	checkinsHandler := checkins.NewHandler(checkinsService)
 
 	// Event Judging (tracks, rounds, rubrics, judge panels, queue/ETA, scoring, locking, CSV import, exports, audit & live leaderboards)
-	judgingHandler := wireJudging(dbPool, festsRepo, festsService, eventsRepo, cfRepo, notifService, wsHub, auditRecorder, appLogger)
+	judgingRepo, judgingHandler := wireJudging(dbPool, festsRepo, festsService, eventsRepo, cfRepo, notifService, wsHub, auditRecorder, appLogger)
 
 	// Fest Hospitality (guest records, organiser/volunteer POCs, arrival timelines & guest-linked budget items)
 	hospRepo := hospitality.NewRepository(dbPool)
+
+	// Wire cross-module unified fest timeline providers (events never imports judging, hospitality, or checkins).
+	eventsService.WithFestJudgingRoundsProvider(func(
+		rCtx context.Context,
+		festID string,
+		canReadAll bool,
+		organiserEventIDs []string,
+		from, to *time.Time,
+	) ([]events.FestTimelineJudgingRound, error) {
+		rows, err := judgingRepo.ListRoundsForFestTimeline(rCtx, festID, canReadAll, organiserEventIDs, from, to)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]events.FestTimelineJudgingRound, 0, len(rows))
+		for _, row := range rows {
+			out = append(out, events.FestTimelineJudgingRound{
+				ID:          row.ID,
+				EventID:     row.EventID,
+				EventSlug:   row.EventSlug,
+				EventName:   row.EventName,
+				Title:       row.Title,
+				Description: row.Description,
+				Venue:       row.Venue,
+				Venues:      row.Venues,
+				StartTime:   row.StartTime,
+				EndTime:     row.EndTime,
+				Status:      row.Status,
+			})
+		}
+		return out, nil
+	}).WithFestHospitalityProvider(func(
+		rCtx context.Context,
+		festID string,
+		from, to *time.Time,
+	) ([]events.FestTimelineHospitalityItem, error) {
+		rows, err := hospRepo.ListItemsForFestTimeline(rCtx, festID, from, to)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]events.FestTimelineHospitalityItem, 0, len(rows))
+		for _, row := range rows {
+			lt := "hospitality_guest"
+			lid := row.GuestID
+			out = append(out, events.FestTimelineHospitalityItem{
+				ID:          row.ID,
+				Title:       row.Title,
+				Description: row.Description,
+				Venue:       row.Venue,
+				StartTime:   row.StartTime,
+				EndTime:     row.EndTime,
+				Status:      row.Status,
+				LinkedType:  &lt,
+				LinkedID:    &lid,
+			})
+		}
+		return out, nil
+	}).WithFestCheckinGatesProvider(func(
+		rCtx context.Context,
+		festID string,
+		canReadAll bool,
+		organiserEventIDs []string,
+		from, to *time.Time,
+	) ([]events.FestTimelineCheckinGate, error) {
+		rows, err := checkinsRepo.ListGatesForFestTimeline(rCtx, festID, canReadAll, organiserEventIDs, from, to)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]events.FestTimelineCheckinGate, 0, len(rows))
+		for _, row := range rows {
+			out = append(out, events.FestTimelineCheckinGate{
+				ID:             row.ID,
+				Title:          row.Title,
+				Description:    row.Description,
+				EventID:        row.EventID,
+				TimelineItemID: row.TimelineItemID,
+				TaskID:         row.TaskID,
+				StartTime:      row.StartTime,
+				EndTime:        row.EndTime,
+				Status:         row.Status,
+			})
+		}
+		return out, nil
+	})
 	hospService := hospitality.NewService(hospRepo, festsService).WithAuditor(auditRecorder).WithMemberResolver(
 		func(rCtx context.Context, festID, memberID string) (*hospitality.MemberSnapshot, error) {
 			m, err := festsRepo.ResolveEligibleMember(rCtx, festID, memberID)

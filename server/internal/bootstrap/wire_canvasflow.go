@@ -73,6 +73,48 @@ func NewCanvasFlowService(
 			}
 			return m.UserID, nil
 		},
+		AddEventUser: func(hookCtx context.Context, festID, eventID, actorUserID, email, name string) (*string, error) {
+			slug, err := festsRepo.GetSlugByID(hookCtx, festID)
+			if err != nil {
+				return nil, err
+			}
+			nameCopy := name
+			var resolvedUID *string
+			if m, mErr := festsService.AddMember(hookCtx, slug, actorUserID, fests.AddMemberRequest{
+				Email: email,
+				Name:  &nameCopy,
+			}); mErr == nil && m != nil {
+				resolvedUID = m.UserID
+			}
+			if err := eventsRepo.UpsertAllowlistUserFromImport(hookCtx, eventID, resolvedUID, email); err != nil {
+				return nil, err
+			}
+			return resolvedUID, nil
+		},
+		RegisterEvent: func(hookCtx context.Context, festID, eventID, actorUserID, email, name string) (*string, error) {
+			slug, err := festsRepo.GetSlugByID(hookCtx, festID)
+			if err != nil {
+				return nil, err
+			}
+			nameCopy := name
+			var resolvedUID *string
+			if m, mErr := festsService.AddMember(hookCtx, slug, actorUserID, fests.AddMemberRequest{
+				Email: email,
+				Name:  &nameCopy,
+			}); mErr == nil && m != nil {
+				resolvedUID = m.UserID
+			}
+			status := "confirmed"
+			if info, capErr := eventsRepo.GetEventCapacityInfo(hookCtx, festID, eventID); capErr == nil && info != nil {
+				if info.MaxCapacity != nil && info.ConfirmedCount >= *info.MaxCapacity {
+					status = "waitlisted"
+				}
+			}
+			if err := eventsRepo.UpsertSoloRegistrationFromImport(hookCtx, eventID, resolvedUID, email, status); err != nil {
+				return nil, err
+			}
+			return resolvedUID, nil
+		},
 		IsEventOrganiser: eventsRepo.IsEventOrganiser,
 		GetEventCapacity: func(hookCtx context.Context, festID, eventID string) (*canvasflow.EventCapacitySnapshot, error) {
 			info, err := eventsRepo.GetEventCapacityInfo(hookCtx, festID, eventID)

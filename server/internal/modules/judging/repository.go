@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"devclubxnst.com/cadence/internal/modules/fests"
 	"github.com/jackc/pgx/v5"
@@ -909,6 +910,101 @@ func upsertPanelEntryTx(ctx context.Context, tx pgx.Tx, festID, eventID, roundID
 		return err
 	}
 	return ErrInvalidSubject
+}
+
+// TimelineRoundRow is a narrow judging round projection for the fest-level unified timeline.
+type TimelineRoundRow struct {
+	ID          string
+	EventID     string
+	EventSlug   string
+	EventName   string
+	Title       string
+	Description string
+	Venue       string
+	Venues      []string
+	StartTime   time.Time
+	EndTime     *time.Time
+	Status      string
+}
+
+// ListRoundsForFestTimeline returns scheduled judging rounds (and their panel/waiting-room venues)
+// scoped to festID (or restricted to eventIDs when !canReadAll).
+func (r *Repository) ListRoundsForFestTimeline(
+	ctx context.Context,
+	festID string,
+	canReadAll bool,
+	eventIDs []string,
+	from, to *time.Time,
+) ([]TimelineRoundRow, error) {
+	if !canReadAll && len(eventIDs) == 0 {
+		return []TimelineRoundRow{}, nil
+	}
+	where := []string{
+		"rd.fest_id = $1::uuid",
+		"rd.start_time IS NOT NULL",
+	}
+	args := []any{festID}
+	idx := 2
+
+	if !canReadAll {
+		where = append(where, fmt.Sprintf("rd.event_id = ANY($%d::uuid[])", idx))
+		args = append(args, eventIDs)
+		idx++
+	}
+	if from != nil {
+		where = append(where, fmt.Sprintf("COALESCE(rd.end_time, rd.start_time) >= $%d", idx))
+		args = append(args, *from)
+		idx++
+	}
+	if to != nil {
+		where = append(where, fmt.Sprintf("rd.start_time <= $%d", idx))
+		args = append(args, *to)
+		idx++
+	}
+
+	q := fmt.Sprintf(`
+		SELECT rd.id::text, rd.event_id::text, e.slug, e.name,
+		       rd.name, COALESCE(rd.description, ''), COALESCE(rd.waiting_room, ''),
+		       rd.start_time, rd.end_time, rd.status,
+		       COALESCE(
+		           (SELECT array_agg(DISTINCT NULLIF(TRIM(p.venue), ''))
+		            FROM judging_panels p
+		            WHERE p.round_id = rd.id AND NULLIF(TRIM(p.venue), '') IS NOT NULL),
+		           ARRAY[]::text[]
+		       ) AS panel_venues
+		FROM event_judging_rounds rd
+		JOIN events e ON e.id = rd.event_id
+		WHERE %s
+		ORDER BY rd.start_time ASC, rd.round_order ASC
+	`, strings.Join(where, " AND "))
+
+	rows, err := r.db.Query(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list judging rounds for fest timeline: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]TimelineRoundRow, 0)
+	for rows.Next() {
+		var row TimelineRoundRow
+		var waitingRoom string
+		var panelVenues []string
+		if err := rows.Scan(
+			&row.ID, &row.EventID, &row.EventSlug, &row.EventName,
+			&row.Title, &row.Description, &waitingRoom,
+			&row.StartTime, &row.EndTime, &row.Status, &panelVenues,
+		); err != nil {
+			return nil, fmt.Errorf("scan judging round for fest timeline: %w", err)
+		}
+		if strings.TrimSpace(waitingRoom) != "" {
+			row.Venue = strings.TrimSpace(waitingRoom)
+		} else if len(panelVenues) > 0 {
+			row.Venue = strings.Join(panelVenues, ", ")
+		}
+		row.Venues = panelVenues
+		out = append(out, row)
+	}
+	return out, rows.Err()
 }
 
 func isUniqueViolation(err error) bool {

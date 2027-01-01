@@ -53,8 +53,11 @@ type Service struct {
 	repo                 *Repository
 	festsSvc             *fests.Service
 	store                storage.ObjectStore
-	tasksProvider        FestTasksProvider
-	announcementNotifier AnnouncementNotifier
+	tasksProvider         FestTasksProvider
+	judgingRoundsProvider FestJudgingRoundsProvider
+	hospitalityProvider   FestHospitalityProvider
+	checkinGatesProvider  FestCheckinGatesProvider
+	announcementNotifier  AnnouncementNotifier
 	regStatusNotifier    RegistrationStatusNotifier
 	eventAccessNotifier  EventAccessNotifier
 	approvalNotifier     ApprovalNotifier
@@ -72,6 +75,27 @@ func NewService(repo *Repository, festsSvc *fests.Service, store storage.ObjectS
 // includes tasks without events importing the tasks package.
 func (s *Service) WithFestTasksProvider(fn FestTasksProvider) *Service {
 	s.tasksProvider = fn
+	return s
+}
+
+// WithFestJudgingRoundsProvider injects a narrow read callback so the fest-level unified timeline
+// includes judging rounds (and participates in venue conflict detection) without importing judging.
+func (s *Service) WithFestJudgingRoundsProvider(fn FestJudgingRoundsProvider) *Service {
+	s.judgingRoundsProvider = fn
+	return s
+}
+
+// WithFestHospitalityProvider injects a narrow read callback so the fest-level unified timeline
+// includes hospitality guest itinerary items and arrival/departure markers without importing hospitality.
+func (s *Service) WithFestHospitalityProvider(fn FestHospitalityProvider) *Service {
+	s.hospitalityProvider = fn
+	return s
+}
+
+// WithFestCheckinGatesProvider injects a narrow read callback so the fest-level unified timeline
+// includes check-in gate open/close windows without importing checkins.
+func (s *Service) WithFestCheckinGatesProvider(fn FestCheckinGatesProvider) *Service {
+	s.checkinGatesProvider = fn
 	return s
 }
 

@@ -513,11 +513,15 @@ func writeError(w http.ResponseWriter, err error) {
 		errors.Is(err, ErrRoundNotFound),
 		errors.Is(err, ErrPanelNotFound),
 		errors.Is(err, ErrEntryNotFound),
-		errors.Is(err, ErrFormNotFound):
+		errors.Is(err, ErrFormNotFound),
+		errors.Is(err, ErrRubricNotFound):
 		utils.ErrorJSON(w, http.StatusNotFound, err.Error())
-	case errors.Is(err, ErrForbidden), errors.Is(err, fests.ErrForbidden):
+	case errors.Is(err, ErrForbidden), errors.Is(err, fests.ErrForbidden), errors.Is(err, ErrLeaderboardNotPublic):
 		utils.ErrorJSON(w, http.StatusForbidden, err.Error())
-	case errors.Is(err, ErrDuplicateTrackName), errors.Is(err, ErrDuplicatePanelName):
+	case errors.Is(err, ErrDuplicateTrackName),
+		errors.Is(err, ErrDuplicatePanelName),
+		errors.Is(err, ErrRoundNotActive),
+		errors.Is(err, ErrLineupNotPublished):
 		utils.ErrorJSON(w, http.StatusConflict, err.Error())
 	case errors.Is(err, ErrInvalidTrackName),
 		errors.Is(err, ErrInvalidRoundName),
@@ -530,7 +534,13 @@ func writeError(w http.ResponseWriter, err error) {
 		errors.Is(err, ErrEntryNotConfirmed),
 		errors.Is(err, ErrNoPanelsToDistribute),
 		errors.Is(err, ErrInvalidImportData),
-		errors.Is(err, ErrSameRoundCopy):
+		errors.Is(err, ErrSameRoundCopy),
+		errors.Is(err, ErrInvalidRubric),
+		errors.Is(err, ErrInvalidScoringMode),
+		errors.Is(err, ErrInvalidQueueStatus),
+		errors.Is(err, ErrInvalidScoreValue),
+		errors.Is(err, ErrMissingRequiredScore),
+		errors.Is(err, ErrInvalidLeaderboardCfg):
 		utils.ErrorJSON(w, http.StatusBadRequest, err.Error())
 	default:
 		utils.ErrorJSON(w, http.StatusInternalServerError, "internal server error")

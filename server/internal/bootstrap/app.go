@@ -756,13 +756,13 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	checkinsService := checkins.NewService(checkinsRepo, festsService, checkinsSigner)
 	checkinsHandler := checkins.NewHandler(checkinsService)
 
-	// Event Judging Phase 1 (tracks, rounds, judge panels, and manual + balanced auto-distribution)
+	// Event Judging (tracks, rounds, rubrics, judge panels, queue/ETA, scoring, analytics & live leaderboards)
 	judgingRepo := judging.NewRepository(dbPool)
 	judgingService := judging.NewService(judgingRepo, festsService).WithEventOrganiserChecker(
 		func(checkCtx context.Context, festID, eventID, userID string) (bool, error) {
 			return eventsRepo.IsEventOrganiser(checkCtx, festID, eventID, userID)
 		},
-	)
+	).WithRealtimePublisher(wsHub)
 	judgingHandler := judging.NewHandler(judgingService)
 
 	router.Route("/api/v3", func(r chi.Router) {

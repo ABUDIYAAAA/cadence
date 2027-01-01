@@ -1,0 +1,950 @@
+package judging
+
+import (
+	"context"
+	"sort"
+	"strings"
+	"time"
+
+	"devclubxnst.com/cadence/internal/modules/fests"
+	"devclubxnst.com/cadence/internal/realtime"
+)
+
+// authorizeEventCoordinator allows volunteers and above (fest.judging.coordinate, fest.judging.manage,
+// fest.events.update, or event organisers) — explicitly denying judges and participants.
+func (s *Service) authorizeEventCoordinator(ctx context.Context, festSlug, eventSlug, userID string) (*fests.Fest, *EventInfo, error) {
+	fest, access, err := s.festsSvc.GetFestWithAccess(ctx, festSlug, userID)
+	if err != nil {
+		return nil, nil, mapFestErr(err)
+	}
+	if access == nil {
+		return nil, nil, ErrForbidden
+	}
+	ev, err := s.repo.GetEventBySlug(ctx, fest.ID, eventSlug)
+	if err != nil {
+		return nil, nil, err
+	}
+	if access.HasPermission(fests.PermFestJudgingCoordinate) ||
+		access.HasPermission(fests.PermFestJudgingManage) ||
+		access.HasPermission(fests.PermFestEventsUpdate) {
+		return fest, ev, nil
+	}
+	if s.isEventOrganiser != nil {
+		if ok, oErr := s.isEventOrganiser(ctx, fest.ID, ev.ID, userID); oErr == nil && ok {
+			return fest, ev, nil
+		}
+	}
+	return nil, nil, ErrForbidden
+}
+
+// --- Rubrics ---
+
+func (s *Service) GetRubric(ctx context.Context, festSlug, eventSlug, roundID, userID string) (*Rubric, error) {
+	fest, access, err := s.festsSvc.GetFestWithAccess(ctx, festSlug, userID)
+	if err != nil {
+		return nil, mapFestErr(err)
+	}
+	if access == nil {
+		return nil, ErrForbidden
+	}
+	ev, err := s.repo.GetEventBySlug(ctx, fest.ID, eventSlug)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.repo.GetRoundByID(ctx, ev.ID, roundID); err != nil {
+		return nil, err
+	}
+
+	allowed := access.HasPermission(fests.PermFestJudgingManage) ||
+		access.HasPermission(fests.PermFestJudgingCoordinate) ||
+		access.HasPermission(fests.PermFestEventsUpdate)
+	if !allowed && s.isEventOrganiser != nil {
+		if ok, oErr := s.isEventOrganiser(ctx, fest.ID, ev.ID, userID); oErr == nil && ok {
+			allowed = true
+		}
+	}
+	if !allowed {
+		// Allow judges assigned to any panel in this round to view the rubric.
+		panels, pErr := s.repo.ListPanels(ctx, roundID)
+		if pErr == nil {
+			for _, p := range panels {
+				for _, j := range p.Judges {
+					if j.UserID == userID {
+						allowed = true
+						break
+					}
+				}
+			}
+		}
+	}
+	if !allowed {
+		return nil, ErrForbidden
+	}
+	return s.repo.GetRubricByRound(ctx, roundID)
+}
+
+func (s *Service) UpsertRubric(ctx context.Context, festSlug, eventSlug, roundID, userID string, req UpsertRubricRequest) (*Rubric, error) {
+	fest, ev, err := s.authorizeEventJudgingManage(ctx, festSlug, eventSlug, userID)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.repo.GetRoundByID(ctx, ev.ID, roundID); err != nil {
+		return nil, err
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(req.ScoringMode))
+	if mode == "" {
+		mode = ScoringModeSimple
+	}
+	if mode != ScoringModeSimple && mode != ScoringModeWeighted {
+		return nil, ErrInvalidScoringMode
+	}
+	targetMax := req.TargetMaxScore
+	if targetMax <= 0 {
+		targetMax = 100
+	}
+	if len(req.Criteria) == 0 {
+		return nil, ErrInvalidRubric
+	}
+
+	criteria := make([]RubricCriterion, 0, len(req.Criteria))
+	for idx, in := range req.Criteria {
+		name := strings.TrimSpace(in.Name)
+		if name == "" || in.MaxScore <= 0 {
+			return nil, ErrInvalidRubric
+		}
+		minScore := 0.0
+		if in.MinScore != nil {
+			minScore = *in.MinScore
+		} else if req.NegativeMarking {
+			minScore = -in.MaxScore
+		}
+		if !req.NegativeMarking && minScore < 0 {
+			minScore = 0
+		}
+		if minScore >= in.MaxScore {
+			return nil, ErrInvalidRubric
+		}
+		weight := 1.0
+		if in.Weight != nil && *in.Weight >= 0 {
+			weight = *in.Weight
+		}
+		allowEmpty := req.AllowEmptyDefault
+		if in.AllowEmpty != nil {
+			allowEmpty = *in.AllowEmpty
+		}
+		defVal := 0.0
+		if in.DefaultValue != nil {
+			defVal = *in.DefaultValue
+		}
+		if defVal < minScore || defVal > in.MaxScore {
+			return nil, ErrInvalidRubric
+		}
+		sortOrder := in.SortOrder
+		if sortOrder == 0 {
+			sortOrder = idx + 1
+		}
+		criteria = append(criteria, RubricCriterion{
+			Name:         name,
+			Description:  strings.TrimSpace(in.Description),
+			MinScore:     minScore,
+			MaxScore:     in.MaxScore,
+			Weight:       weight,
+			AllowEmpty:   allowEmpty,
+			DefaultValue: defVal,
+			SortOrder:    sortOrder,
+		})
+	}
+
+	createdBy := userID
+	return s.repo.UpsertRubric(ctx, Rubric{
+		FestID:            fest.ID,
+		EventID:           ev.ID,
+		RoundID:           roundID,
+		ScoringMode:       mode,
+		TargetMaxScore:    targetMax,
+		AllowEmptyDefault: req.AllowEmptyDefault,
+		NegativeMarking:   req.NegativeMarking,
+		Criteria:          criteria,
+		CreatedBy:         &createdBy,
+	})
+}
+
+func (s *Service) CopyRubricFromRound(ctx context.Context, festSlug, eventSlug, targetRoundID, sourceRoundID, userID string) (*Rubric, error) {
+	fest, ev, err := s.authorizeEventJudgingManage(ctx, festSlug, eventSlug, userID)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(sourceRoundID) == "" || sourceRoundID == targetRoundID {
+		return nil, ErrSameRoundCopy
+	}
+	if _, err := s.repo.GetRoundByID(ctx, ev.ID, targetRoundID); err != nil {
+		return nil, err
+	}
+	if _, err := s.repo.GetRoundByID(ctx, ev.ID, sourceRoundID); err != nil {
+		return nil, ErrCrossEventReference
+	}
+	src, err := s.repo.GetRubricByRound(ctx, sourceRoundID)
+	if err != nil {
+		return nil, err
+	}
+	createdBy := userID
+	return s.repo.UpsertRubric(ctx, Rubric{
+		FestID:            fest.ID,
+		EventID:           ev.ID,
+		RoundID:           targetRoundID,
+		ScoringMode:       src.ScoringMode,
+		TargetMaxScore:    src.TargetMaxScore,
+		AllowEmptyDefault: src.AllowEmptyDefault,
+		NegativeMarking:   src.NegativeMarking,
+		Criteria:          src.Criteria,
+		CreatedBy:         &createdBy,
+	})
+}
+
+// --- Move / Advance Teams Between Rounds ---
+
+func (s *Service) AdvanceEntriesToRound(ctx context.Context, festSlug, eventSlug, targetRoundID, actorID string, req AdvanceEntriesRequest) (*AdvanceEntriesResult, error) {
+	fest, ev, err := s.authorizeEventJudgingManage(ctx, festSlug, eventSlug, actorID)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.repo.GetRoundByID(ctx, ev.ID, targetRoundID); err != nil {
+		return nil, err
+	}
+	panels, err := s.repo.ListPanels(ctx, targetRoundID)
+	if err != nil {
+		return nil, err
+	}
+	if len(panels) == 0 {
+		return nil, ErrNoPanelsToDistribute
+	}
+
+	var subjects []EntrySubject
+	if req.TopN > 0 {
+		if strings.TrimSpace(req.SourceRoundID) == "" {
+			return nil, ErrInvalidImportData
+		}
+		srcRound, err := s.repo.GetRoundByID(ctx, ev.ID, req.SourceRoundID)
+		if err != nil {
+			return nil, ErrCrossEventReference
+		}
+		lb, err := s.buildRoundLeaderboard(ctx, srcRound)
+		if err != nil {
+			return nil, err
+		}
+		limit := req.TopN
+		if limit > len(lb.Entries) {
+			limit = len(lb.Entries)
+		}
+		for i := 0; i < limit; i++ {
+			subjects = append(subjects, EntrySubject{
+				TeamID: lb.Entries[i].TeamID,
+				UserID: lb.Entries[i].UserID,
+			})
+		}
+	} else {
+		subjects, err = normalizeSubjectsForEvent(ev, AssignEntriesRequest{
+			TeamIDs: req.TeamIDs,
+			UserIDs: req.UserIDs,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if len(subjects) == 0 {
+		return &AdvanceEntriesResult{TargetRoundID: targetRoundID, MovedCount: 0}, nil
+	}
+
+	if req.TargetPanelID != nil && strings.TrimSpace(*req.TargetPanelID) != "" {
+		if _, err := s.repo.GetPanelByID(ctx, targetRoundID, *req.TargetPanelID); err != nil {
+			return nil, err
+		}
+		if err := s.repo.UpsertPanelEntries(ctx, fest.ID, ev.ID, targetRoundID, *req.TargetPanelID, subjects, AssignedViaManual, actorID); err != nil {
+			return nil, err
+		}
+		return &AdvanceEntriesResult{TargetRoundID: targetRoundID, MovedCount: len(subjects)}, nil
+	}
+
+	existing, err := s.repo.GetRoundPanelAssignments(ctx, targetRoundID)
+	if err != nil {
+		return nil, err
+	}
+	existingCounts := make(map[string]int, len(panels))
+	for _, pid := range existing {
+		existingCounts[pid]++
+	}
+	plan := ComputeBalancedDistribution(panels, subjects, existingCounts, false, nil)
+	if err := s.repo.ApplyDistributionPlan(ctx, fest.ID, ev.ID, targetRoundID, false, plan, actorID); err != nil {
+		return nil, err
+	}
+	return &AdvanceEntriesResult{TargetRoundID: targetRoundID, MovedCount: len(subjects)}, nil
+}
+
+// --- Queue, Lineup, Dynamic ETA & Waiting Rooms ---
+
+func effectiveWaitingRoom(round *Round) string {
+	if strings.TrimSpace(round.TrackWaitingRoom) != "" {
+		return strings.TrimSpace(round.TrackWaitingRoom)
+	}
+	return strings.TrimSpace(round.WaitingRoom)
+}
+
+func (s *Service) GetRoundLineup(ctx context.Context, festSlug, eventSlug, roundID, userID string) (*RoundLineupResponse, error) {
+	_, ev, err := s.authorizeEventCoordinator(ctx, festSlug, eventSlug, userID)
+	if err != nil {
+		return nil, err
+	}
+	round, err := s.repo.GetRoundByID(ctx, ev.ID, roundID)
+	if err != nil {
+		return nil, err
+	}
+	return s.buildRoundLineup(ctx, ev, round, true)
+}
+
+func (s *Service) GetMyLineup(ctx context.Context, festSlug, eventSlug, roundID, userID string) (*MyLineupEntry, error) {
+	fest, access, err := s.festsSvc.GetFestWithAccess(ctx, festSlug, userID)
+	if err != nil {
+		return nil, mapFestErr(err)
+	}
+	if access == nil {
+		return nil, ErrForbidden
+	}
+	ev, err := s.repo.GetEventBySlug(ctx, fest.ID, eventSlug)
+	if err != nil {
+		return nil, err
+	}
+	round, err := s.repo.GetRoundByID(ctx, ev.ID, roundID)
+	if err != nil {
+		return nil, err
+	}
+	if !round.LineupPublished {
+		return nil, ErrLineupNotPublished
+	}
+
+	userTeams, err := s.repo.ListUserTeamIDsInEvent(ctx, ev.ID, userID)
+	if err != nil {
+		return nil, err
+	}
+	lineup, err := s.buildRoundLineup(ctx, ev, round, false)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, panel := range lineup.Panels {
+		for _, entry := range panel.Entries {
+			matched := false
+			if entry.UserID != nil && *entry.UserID == userID {
+				matched = true
+			}
+			if !matched && entry.TeamID != nil && userTeams[*entry.TeamID] {
+				matched = true
+			}
+			if matched {
+				wr := ""
+				if entry.IsOnCall {
+					wr = entry.WaitingRoom
+				}
+				return &MyLineupEntry{
+					RoundID:     round.ID,
+					RoundName:   round.Name,
+					PanelName:   entry.PanelName,
+					Venue:       entry.Venue,
+					WaitingRoom: wr,
+					QueueStatus: entry.QueueStatus,
+					IsOnCall:    entry.IsOnCall,
+					ETA:         entry.ETA,
+					TeamID:      entry.TeamID,
+					TeamName:    entry.TeamName,
+				}, nil
+			}
+		}
+	}
+	return nil, ErrEntryNotFound
+}
+
+func (s *Service) buildRoundLineup(ctx context.Context, ev *EventInfo, round *Round, includeContacts bool) (*RoundLineupResponse, error) {
+	panels, err := s.repo.ListPanels(ctx, round.ID)
+	if err != nil {
+		return nil, err
+	}
+	var teamContacts map[string][]TeamMemberContact
+	if includeContacts && ev.ParticipationMode == "team" {
+		teamContacts, err = s.repo.ListTeamMembersMap(ctx, ev.ID)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	waitingRoom := effectiveWaitingRoom(round)
+	now := time.Now().UTC()
+	outPanels := make([]LineupPanel, 0, len(panels))
+
+	for _, p := range panels {
+		rawEntries, err := s.repo.ListPanelEntries(ctx, round.ID, p.ID)
+		if err != nil {
+			return nil, err
+		}
+		lineupEntries := make([]LineupEntry, 0, len(rawEntries))
+		for _, e := range rawEntries {
+			le := LineupEntry{
+				PanelEntryID:  e.ID,
+				PanelID:       p.ID,
+				PanelName:     p.Name,
+				Venue:         p.Venue,
+				WaitingRoom:   waitingRoom,
+				TeamID:        e.TeamID,
+				TeamName:      e.TeamName,
+				UserID:        e.UserID,
+				UserName:      e.UserName,
+				UserEmail:     e.UserEmail,
+				QueuePosition: e.QueuePosition,
+				QueueStatus:   e.QueueStatus,
+				StartedAt:     e.StartedAt,
+				CompletedAt:   e.CompletedAt,
+			}
+			if includeContacts && e.TeamID != nil {
+				le.Members = teamContacts[*e.TeamID]
+			}
+			lineupEntries = append(lineupEntries, le)
+		}
+
+		estFinish, remaining := ComputeDynamicETAs(now, round.StartTime, round.ExpectedMinutesPerTeam, round.OnCallCount, lineupEntries)
+		outPanels = append(outPanels, LineupPanel{
+			PanelID:             p.ID,
+			PanelName:           p.Name,
+			Venue:               p.Venue,
+			WaitingRoom:         waitingRoom,
+			RemainingCount:      remaining,
+			EstimatedFinishTime: estFinish,
+			Entries:             lineupEntries,
+		})
+	}
+
+	return &RoundLineupResponse{
+		RoundID:                round.ID,
+		RoundName:              round.Name,
+		ExpectedMinutesPerTeam: round.ExpectedMinutesPerTeam,
+		OnCallCount:            round.OnCallCount,
+		WaitingRoom:            waitingRoom,
+		LineupPublished:        round.LineupPublished,
+		Panels:                 outPanels,
+	}, nil
+}
+
+func (s *Service) ReorderPanelQueue(ctx context.Context, festSlug, eventSlug, roundID, panelID, userID string, req ReorderQueueRequest) error {
+	_, ev, err := s.authorizeEventCoordinator(ctx, festSlug, eventSlug, userID)
+	if err != nil {
+		return err
+	}
+	if _, err := s.repo.GetRoundByID(ctx, ev.ID, roundID); err != nil {
+		return err
+	}
+	if _, err := s.repo.GetPanelByID(ctx, roundID, panelID); err != nil {
+		return err
+	}
+	if len(req.EntryIDs) == 0 {
+		return ErrInvalidImportData
+	}
+	return s.repo.ReorderPanelQueue(ctx, roundID, panelID, req.EntryIDs)
+}
+
+func (s *Service) UpdatePanelEntryQueueStatus(ctx context.Context, festSlug, eventSlug, roundID, panelID, entryID, userID string, req UpdateQueueStatusRequest) error {
+	_, ev, err := s.authorizeEventCoordinator(ctx, festSlug, eventSlug, userID)
+	if err != nil {
+		return err
+	}
+	round, err := s.repo.GetRoundByID(ctx, ev.ID, roundID)
+	if err != nil {
+		return err
+	}
+	if _, err := s.repo.GetPanelByID(ctx, roundID, panelID); err != nil {
+		return err
+	}
+	st := strings.ToLower(strings.TrimSpace(req.QueueStatus))
+	switch st {
+	case QueueStatusWaiting, QueueStatusOnCall, QueueStatusInProgress, QueueStatusCompleted, QueueStatusSkipped:
+	default:
+		return ErrInvalidQueueStatus
+	}
+	if err := s.repo.UpdatePanelEntryQueueStatus(ctx, roundID, panelID, entryID, st); err != nil {
+		return err
+	}
+	if round.LineupPublished {
+		s.publishEventUpdate(ctx, ev.ID, "judging.lineup_updated", map[string]any{
+			"round_id":       round.ID,
+			"panel_id":       panelID,
+			"panel_entry_id": entryID,
+			"queue_status":   st,
+		})
+	}
+	return nil
+}
+
+// --- Judge Scoring ---
+
+func (s *Service) ListPanelScorecards(ctx context.Context, festSlug, eventSlug, roundID, panelID, userID string) (*PanelScorecardsResponse, error) {
+	fest, ev, _, err := s.authorizePanelRead(ctx, festSlug, eventSlug, roundID, panelID, userID)
+	if err != nil {
+		return nil, err
+	}
+	round, err := s.repo.GetRoundByID(ctx, ev.ID, roundID)
+	if err != nil {
+		return nil, err
+	}
+	rubric, _ := s.repo.GetRubricByRound(ctx, roundID)
+
+	// Judges see only their own scorecards; managers see all scorecards on the panel.
+	onlyJudge := userID
+	if _, _, mErr := s.authorizeEventJudgingManage(ctx, festSlug, eventSlug, userID); mErr == nil {
+		onlyJudge = ""
+	}
+	_ = fest
+
+	cards, err := s.repo.ListPanelScorecards(ctx, panelID, onlyJudge)
+	if err != nil {
+		return nil, err
+	}
+	return &PanelScorecardsResponse{
+		RoundID:                round.ID,
+		PanelID:                panelID,
+		ExpectedMinutesPerTeam: round.ExpectedMinutesPerTeam,
+		Rubric:                 rubric,
+		Scorecards:             cards,
+	}, nil
+}
+
+func (s *Service) StartScoringEntry(ctx context.Context, festSlug, eventSlug, roundID, panelID, entryID, judgeUserID string) (*Scorecard, error) {
+	fest, ev, _, err := s.authorizePanelRead(ctx, festSlug, eventSlug, roundID, panelID, judgeUserID)
+	if err != nil {
+		return nil, err
+	}
+	ok, err := s.repo.IsJudgeOnPanel(ctx, panelID, judgeUserID)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, ErrForbidden
+	}
+	if _, err := s.repo.GetPanelEntryByID(ctx, roundID, panelID, entryID); err != nil {
+		return nil, err
+	}
+	return s.repo.StartScorecardTimer(ctx, fest.ID, ev.ID, roundID, panelID, entryID, judgeUserID)
+}
+
+func (s *Service) SubmitScorecard(ctx context.Context, festSlug, eventSlug, roundID, panelID, entryID, judgeUserID string, req SubmitScorecardRequest) (*Scorecard, error) {
+	fest, ev, _, err := s.authorizePanelRead(ctx, festSlug, eventSlug, roundID, panelID, judgeUserID)
+	if err != nil {
+		return nil, err
+	}
+	ok, err := s.repo.IsJudgeOnPanel(ctx, panelID, judgeUserID)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, ErrForbidden
+	}
+	round, err := s.repo.GetRoundByID(ctx, ev.ID, roundID)
+	if err != nil {
+		return nil, err
+	}
+	if round.Status != RoundStatusActive {
+		return nil, ErrRoundNotActive
+	}
+	if _, err := s.repo.GetPanelEntryByID(ctx, roundID, panelID, entryID); err != nil {
+		return nil, err
+	}
+	rubric, err := s.repo.GetRubricByRound(ctx, roundID)
+	if err != nil {
+		return nil, err
+	}
+
+	status := strings.ToLower(strings.TrimSpace(req.Status))
+	if status == "" {
+		status = ScorecardStatusSubmitted
+	}
+	if status != ScorecardStatusDraft && status != ScorecardStatusSubmitted {
+		return nil, ErrInvalidImportData
+	}
+
+	total, computed, err := ComputeScorecardTotal(rubric, req.Scores)
+	if err != nil {
+		return nil, err
+	}
+
+	sc, err := s.repo.UpsertScorecard(
+		ctx, fest.ID, ev.ID, roundID, panelID, entryID, judgeUserID,
+		status, strings.TrimSpace(req.Notes), total, req.DurationSeconds, computed,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	if status == ScorecardStatusSubmitted && round.LeaderboardLive {
+		s.publishEventUpdate(ctx, ev.ID, "judging.leaderboard_updated", map[string]any{
+			"round_id":       round.ID,
+			"track_id":       round.TrackID,
+			"panel_id":       panelID,
+			"panel_entry_id": entryID,
+		})
+	}
+	return sc, nil
+}
+
+// --- Analytics & Leaderboards ---
+
+func (s *Service) GetRoundAnalytics(ctx context.Context, festSlug, eventSlug, roundID, userID string) (*RoundAnalyticsResponse, error) {
+	_, ev, err := s.authorizeEventCoordinator(ctx, festSlug, eventSlug, userID)
+	if err != nil {
+		return nil, err
+	}
+	round, err := s.repo.GetRoundByID(ctx, ev.ID, roundID)
+	if err != nil {
+		return nil, err
+	}
+	cards, crits, err := s.repo.ListSubmittedScorecardsForRound(ctx, round.ID)
+	if err != nil {
+		return nil, err
+	}
+
+	lb, judges, overallAvg, overallDur := aggregateRoundMetrics(round, cards, crits)
+	return &RoundAnalyticsResponse{
+		RoundID:            round.ID,
+		RoundName:          round.Name,
+		TotalEntries:       round.AssignedEntryCount,
+		ScoredEntries:      len(lb.Entries),
+		TotalScorecards:    len(cards),
+		OverallAvgScore:    overallAvg,
+		OverallAvgDuration: overallDur,
+		Entries:            lb.Entries,
+		Judges:             judges,
+	}, nil
+}
+
+func (s *Service) GetRoundLeaderboard(ctx context.Context, festSlug, eventSlug, roundID, userID string) (*LeaderboardResponse, error) {
+	fest, access, err := s.festsSvc.GetFestWithAccess(ctx, festSlug, userID)
+	if err != nil {
+		return nil, mapFestErr(err)
+	}
+	if access == nil {
+		return nil, ErrForbidden
+	}
+	ev, err := s.repo.GetEventBySlug(ctx, fest.ID, eventSlug)
+	if err != nil {
+		return nil, err
+	}
+	round, err := s.repo.GetRoundByID(ctx, ev.ID, roundID)
+	if err != nil {
+		return nil, err
+	}
+
+	if round.LeaderboardVisibility != LeaderboardVisibilityPublic {
+		// Organisers-only: strictly volunteers and above (judges & participants blocked).
+		if _, _, cErr := s.authorizeEventCoordinator(ctx, festSlug, eventSlug, userID); cErr != nil {
+			return nil, ErrForbidden
+		}
+	}
+	return s.buildRoundLeaderboard(ctx, round)
+}
+
+func (s *Service) GetTrackLeaderboard(ctx context.Context, festSlug, eventSlug, trackID, userID string) (*LeaderboardResponse, error) {
+	fest, access, err := s.festsSvc.GetFestWithAccess(ctx, festSlug, userID)
+	if err != nil {
+		return nil, mapFestErr(err)
+	}
+	if access == nil {
+		return nil, ErrForbidden
+	}
+	ev, err := s.repo.GetEventBySlug(ctx, fest.ID, eventSlug)
+	if err != nil {
+		return nil, err
+	}
+	tr, err := s.repo.GetTrackByID(ctx, ev.ID, trackID)
+	if err != nil {
+		return nil, err
+	}
+	rounds, err := s.repo.ListRounds(ctx, ev.ID, &tr.ID)
+	if err != nil {
+		return nil, err
+	}
+
+	isCoordinator := false
+	if _, _, cErr := s.authorizeEventCoordinator(ctx, festSlug, eventSlug, userID); cErr == nil {
+		isCoordinator = true
+	}
+
+	// Determine visibility & preferences from the track's latest round (defaulting to organisers_only).
+	visibility := LeaderboardVisibilityOrganisers
+	isLive := false
+	metric := RankingMetricAvg
+	tieMode := TieBreakerCompetition
+	if len(rounds) > 0 {
+		last := rounds[len(rounds)-1]
+		visibility = last.LeaderboardVisibility
+		isLive = last.LeaderboardLive
+		metric = last.RankingMetric
+		tieMode = last.TieBreakerMode
+	}
+	if visibility != LeaderboardVisibilityPublic && !isCoordinator {
+		return nil, ErrForbidden
+	}
+
+	type acc struct {
+		entry      LeaderboardEntry
+		sumScore   float64
+		judgeCount int
+	}
+	bySubject := make(map[string]*acc)
+	for _, rd := range rounds {
+		if rd.LeaderboardVisibility != LeaderboardVisibilityPublic && !isCoordinator {
+			continue
+		}
+		cards, _, err := s.repo.ListSubmittedScorecardsForRound(ctx, rd.ID)
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range cards {
+			key := EntrySubject{TeamID: c.TeamID, UserID: c.UserID}.Key()
+			if key == "" {
+				continue
+			}
+			a, ok := bySubject[key]
+			if !ok {
+				tid := tr.ID
+				a = &acc{
+					entry: LeaderboardEntry{
+						TeamID:    c.TeamID,
+						TeamName:  c.TeamName,
+						UserID:    c.UserID,
+						UserName:  c.UserName,
+						TrackID:   &tid,
+						TrackName: tr.Name,
+					},
+				}
+				bySubject[key] = a
+			}
+			a.sumScore += c.TotalScore
+			a.judgeCount++
+		}
+	}
+
+	raw := make([]LeaderboardEntry, 0, len(bySubject))
+	for _, a := range bySubject {
+		e := a.entry
+		e.AggregatedScore = a.sumScore
+		e.JudgeCount = a.judgeCount
+		if a.judgeCount > 0 {
+			e.AvgScore = a.sumScore / float64(a.judgeCount)
+		}
+		raw = append(raw, e)
+	}
+	ranked := ComputeLeaderboard(raw, metric, tieMode)
+	return &LeaderboardResponse{
+		Scope:          "track",
+		TrackID:        tr.ID,
+		TrackName:      tr.Name,
+		Visibility:     visibility,
+		IsLive:         isLive,
+		RankingMetric:  metric,
+		TieBreakerMode: tieMode,
+		UpdatedAt:      time.Now().UTC(),
+		Entries:        ranked,
+	}, nil
+}
+
+func (s *Service) RotatePublicLeaderboardToken(ctx context.Context, festSlug, eventSlug, roundID, userID string) (string, error) {
+	_, ev, err := s.authorizeEventJudgingManage(ctx, festSlug, eventSlug, userID)
+	if err != nil {
+		return "", err
+	}
+	return s.repo.RotatePublicLeaderboardToken(ctx, ev.ID, roundID)
+}
+
+func (s *Service) GetPublicLeaderboardByToken(ctx context.Context, token string) (*LeaderboardResponse, error) {
+	round, err := s.repo.GetRoundByPublicToken(ctx, strings.TrimSpace(token))
+	if err != nil {
+		return nil, err
+	}
+	if round.LeaderboardVisibility != LeaderboardVisibilityPublic {
+		return nil, ErrLeaderboardNotPublic
+	}
+	return s.buildRoundLeaderboard(ctx, round)
+}
+
+func (s *Service) buildRoundLeaderboard(ctx context.Context, round *Round) (*LeaderboardResponse, error) {
+	cards, crits, err := s.repo.ListSubmittedScorecardsForRound(ctx, round.ID)
+	if err != nil {
+		return nil, err
+	}
+	lb, _, _, _ := aggregateRoundMetrics(round, cards, crits)
+	return lb, nil
+}
+
+func aggregateRoundMetrics(
+	round *Round,
+	cards []rawSubmittedScorecard,
+	crits []rawCriterionRow,
+) (*LeaderboardResponse, []JudgeAnalyticsRow, float64, float64) {
+	critsByScorecard := make(map[string][]rawCriterionRow)
+	for _, cr := range crits {
+		critsByScorecard[cr.ScorecardID] = append(critsByScorecard[cr.ScorecardID], cr)
+	}
+
+	type entryAcc struct {
+		entry      LeaderboardEntry
+		sumScore   float64
+		judgeCount int
+		critSums   map[string]float64
+		critCounts map[string]int
+	}
+	type judgeAcc struct {
+		row           JudgeAnalyticsRow
+		sumScore      float64
+		totalDuration int
+		critNames     map[string]string
+		critSums      map[string]float64
+		critCounts    map[string]int
+	}
+
+	byEntry := make(map[string]*entryAcc)
+	byJudge := make(map[string]*judgeAcc)
+	var totalScoreSum float64
+	var totalDurSum int
+
+	for _, c := range cards {
+		totalScoreSum += c.TotalScore
+		totalDurSum += c.DurationSeconds
+
+		ea, ok := byEntry[c.PanelEntryID]
+		if !ok {
+			ea = &entryAcc{
+				entry: LeaderboardEntry{
+					TeamID:    c.TeamID,
+					TeamName:  c.TeamName,
+					UserID:    c.UserID,
+					UserName:  c.UserName,
+					PanelID:   c.PanelID,
+					PanelName: c.PanelName,
+					TrackID:   c.TrackID,
+					TrackName: c.TrackName,
+				},
+				critSums:   make(map[string]float64),
+				critCounts: make(map[string]int),
+			}
+			byEntry[c.PanelEntryID] = ea
+		}
+		ea.sumScore += c.TotalScore
+		ea.judgeCount++
+
+		ja, ok := byJudge[c.JudgeUserID]
+		if !ok {
+			ja = &judgeAcc{
+				row: JudgeAnalyticsRow{
+					JudgeUserID: c.JudgeUserID,
+					JudgeName:   c.JudgeName,
+					JudgeEmail:  c.JudgeEmail,
+				},
+				critNames:  make(map[string]string),
+				critSums:   make(map[string]float64),
+				critCounts: make(map[string]int),
+			}
+			byJudge[c.JudgeUserID] = ja
+		}
+		ja.row.TeamsScored++
+		ja.sumScore += c.TotalScore
+		ja.totalDuration += c.DurationSeconds
+
+		for _, cr := range critsByScorecard[c.ScorecardID] {
+			ea.critSums[cr.CriterionName] += cr.EffectiveValue
+			ea.critCounts[cr.CriterionName]++
+
+			ja.critNames[cr.CriterionID] = cr.CriterionName
+			ja.critSums[cr.CriterionID] += cr.EffectiveValue
+			ja.critCounts[cr.CriterionID]++
+		}
+	}
+
+	rawEntries := make([]LeaderboardEntry, 0, len(byEntry))
+	for _, ea := range byEntry {
+		e := ea.entry
+		e.AggregatedScore = ea.sumScore
+		e.JudgeCount = ea.judgeCount
+		if ea.judgeCount > 0 {
+			e.AvgScore = ea.sumScore / float64(ea.judgeCount)
+		}
+		if len(ea.critSums) > 0 {
+			e.CriterionAvgs = make(map[string]float64, len(ea.critSums))
+			for cname, sum := range ea.critSums {
+				e.CriterionAvgs[cname] = round4(sum / float64(ea.critCounts[cname]))
+			}
+		}
+		rawEntries = append(rawEntries, e)
+	}
+	ranked := ComputeLeaderboard(rawEntries, round.RankingMetric, round.TieBreakerMode)
+
+	judges := make([]JudgeAnalyticsRow, 0, len(byJudge))
+	for _, ja := range byJudge {
+		r := ja.row
+		if r.TeamsScored > 0 {
+			r.AvgScoringSeconds = round2(float64(ja.totalDuration) / float64(r.TeamsScored))
+			r.OverallAvgScore = round4(ja.sumScore / float64(r.TeamsScored))
+		}
+		r.ByCriterion = make([]JudgeCriterionAvg, 0, len(ja.critSums))
+		for cid, sum := range ja.critSums {
+			cnt := ja.critCounts[cid]
+			r.ByCriterion = append(r.ByCriterion, JudgeCriterionAvg{
+				CriterionID:   cid,
+				CriterionName: ja.critNames[cid],
+				AvgScore:      round4(sum / float64(cnt)),
+				SampleCount:   cnt,
+			})
+		}
+		sort.Slice(r.ByCriterion, func(i, j int) bool {
+			return r.ByCriterion[i].CriterionName < r.ByCriterion[j].CriterionName
+		})
+		judges = append(judges, r)
+	}
+	sort.Slice(judges, func(i, j int) bool {
+		return judges[i].JudgeName < judges[j].JudgeName
+	})
+
+	var overallAvg, overallDur float64
+	if len(cards) > 0 {
+		overallAvg = round4(totalScoreSum / float64(len(cards)))
+		overallDur = round2(float64(totalDurSum) / float64(len(cards)))
+	}
+
+	lb := &LeaderboardResponse{
+		Scope:          "round",
+		RoundID:        round.ID,
+		RoundName:      round.Name,
+		TrackID:        derefStr(round.TrackID),
+		TrackName:      round.TrackName,
+		Visibility:     round.LeaderboardVisibility,
+		IsLive:         round.LeaderboardLive,
+		RankingMetric:  round.RankingMetric,
+		TieBreakerMode: round.TieBreakerMode,
+		UpdatedAt:      time.Now().UTC(),
+		Entries:        ranked,
+	}
+	return lb, judges, overallAvg, overallDur
+}
+
+func (s *Service) publishEventUpdate(ctx context.Context, eventID, eventName string, payload map[string]any) {
+	if s.publisher == nil || eventID == "" {
+		return
+	}
+	payload["event"] = eventName
+	env, err := realtime.NewEnvelope(realtime.MsgEvent, realtime.EventTopic(eventID), payload)
+	if err == nil {
+		_ = s.publisher.Publish(ctx, realtime.EventTopic(eventID), env)
+	}
+}
+
+func derefStr(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}

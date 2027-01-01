@@ -7,15 +7,22 @@ import (
 	"strings"
 
 	"devclubxnst.com/cadence/internal/modules/fests"
+	"devclubxnst.com/cadence/internal/realtime"
 )
 
 // EventOrganiserChecker reports whether userID is an Event Organiser for the given event.
 type EventOrganiserChecker func(ctx context.Context, festID, eventID, userID string) (bool, error)
 
+// RealtimePublisher is the narrow seam used to stream live leaderboard/lineup updates over WebSockets.
+type RealtimePublisher interface {
+	Publish(ctx context.Context, topic string, env realtime.Envelope) error
+}
+
 type Service struct {
 	repo             *Repository
 	festsSvc         *fests.Service
 	isEventOrganiser EventOrganiserChecker
+	publisher        RealtimePublisher
 }
 
 func NewService(repo *Repository, festsSvc *fests.Service) *Service {
@@ -27,6 +34,11 @@ func NewService(repo *Repository, festsSvc *fests.Service) *Service {
 
 func (s *Service) WithEventOrganiserChecker(fn EventOrganiserChecker) *Service {
 	s.isEventOrganiser = fn
+	return s
+}
+
+func (s *Service) WithRealtimePublisher(pub RealtimePublisher) *Service {
+	s.publisher = pub
 	return s
 }
 
@@ -149,6 +161,7 @@ func (s *Service) CreateTrack(ctx context.Context, festSlug, eventSlug, userID s
 		EventID:     ev.ID,
 		Name:        name,
 		Description: strings.TrimSpace(req.Description),
+		WaitingRoom: strings.TrimSpace(req.WaitingRoom),
 		SortOrder:   req.SortOrder,
 		CreatedBy:   &createdBy,
 	})
@@ -172,6 +185,9 @@ func (s *Service) UpdateTrack(ctx context.Context, festSlug, eventSlug, trackID,
 	}
 	if req.Description != nil {
 		existing.Description = strings.TrimSpace(*req.Description)
+	}
+	if req.WaitingRoom != nil {
+		existing.WaitingRoom = strings.TrimSpace(*req.WaitingRoom)
 	}
 	if req.SortOrder != nil {
 		existing.SortOrder = *req.SortOrder
@@ -517,22 +533,60 @@ func (s *Service) CreateRound(ctx context.Context, festSlug, eventSlug, userID s
 	if order <= 0 {
 		order = 1
 	}
+	expMins := req.ExpectedMinutesPerTeam
+	if expMins < 1 || expMins > 240 {
+		expMins = 10
+	}
+	onCall := 2
+	if req.OnCallCount != nil && *req.OnCallCount >= 0 && *req.OnCallCount <= 50 {
+		onCall = *req.OnCallCount
+	}
+	lbVis := strings.ToLower(strings.TrimSpace(req.LeaderboardVisibility))
+	if lbVis == "" {
+		lbVis = LeaderboardVisibilityOrganisers
+	}
+	if lbVis != LeaderboardVisibilityOrganisers && lbVis != LeaderboardVisibilityPublic {
+		return nil, ErrInvalidLeaderboardCfg
+	}
+	metric := strings.ToLower(strings.TrimSpace(req.RankingMetric))
+	if metric == "" {
+		metric = RankingMetricAvg
+	}
+	if metric != RankingMetricAvg && metric != RankingMetricSum {
+		return nil, ErrInvalidLeaderboardCfg
+	}
+	tieMode := strings.ToLower(strings.TrimSpace(req.TieBreakerMode))
+	if tieMode == "" {
+		tieMode = TieBreakerCompetition
+	}
+	if tieMode != TieBreakerCompetition && tieMode != TieBreakerDense && tieMode != TieBreakerRowNumber {
+		return nil, ErrInvalidLeaderboardCfg
+	}
+
 	createdBy := userID
 	return s.repo.CreateRound(ctx, Round{
-		FestID:             fest.ID,
-		EventID:            ev.ID,
-		TrackID:            trimPtr(req.TrackID),
-		FormID:             trimPtr(req.FormID),
-		PreviousRoundID:    trimPtr(req.PreviousRoundID),
-		Name:               name,
-		Description:        strings.TrimSpace(req.Description),
-		RoundType:          roundType,
-		RoundOrder:         order,
-		Status:             status,
-		StartTime:          req.StartTime,
-		EndTime:            req.EndTime,
-		SubmissionDeadline: req.SubmissionDeadline,
-		CreatedBy:          &createdBy,
+		FestID:                 fest.ID,
+		EventID:                ev.ID,
+		TrackID:                trimPtr(req.TrackID),
+		FormID:                 trimPtr(req.FormID),
+		PreviousRoundID:        trimPtr(req.PreviousRoundID),
+		Name:                   name,
+		Description:            strings.TrimSpace(req.Description),
+		RoundType:              roundType,
+		RoundOrder:             order,
+		Status:                 status,
+		StartTime:              req.StartTime,
+		EndTime:                req.EndTime,
+		SubmissionDeadline:     req.SubmissionDeadline,
+		ExpectedMinutesPerTeam: expMins,
+		OnCallCount:            onCall,
+		WaitingRoom:            strings.TrimSpace(req.WaitingRoom),
+		LineupPublished:        req.LineupPublished,
+		LeaderboardVisibility:  lbVis,
+		LeaderboardLive:        req.LeaderboardLive,
+		RankingMetric:          metric,
+		TieBreakerMode:         tieMode,
+		CreatedBy:              &createdBy,
 	})
 }
 
@@ -593,6 +647,42 @@ func (s *Service) UpdateRound(ctx context.Context, festSlug, eventSlug, roundID,
 	}
 	if req.SubmissionDeadline != nil {
 		existing.SubmissionDeadline = req.SubmissionDeadline
+	}
+	if req.ExpectedMinutesPerTeam != nil && *req.ExpectedMinutesPerTeam >= 1 && *req.ExpectedMinutesPerTeam <= 240 {
+		existing.ExpectedMinutesPerTeam = *req.ExpectedMinutesPerTeam
+	}
+	if req.OnCallCount != nil && *req.OnCallCount >= 0 && *req.OnCallCount <= 50 {
+		existing.OnCallCount = *req.OnCallCount
+	}
+	if req.WaitingRoom != nil {
+		existing.WaitingRoom = strings.TrimSpace(*req.WaitingRoom)
+	}
+	if req.LineupPublished != nil {
+		existing.LineupPublished = *req.LineupPublished
+	}
+	if req.LeaderboardVisibility != nil {
+		v := strings.ToLower(strings.TrimSpace(*req.LeaderboardVisibility))
+		if v != LeaderboardVisibilityOrganisers && v != LeaderboardVisibilityPublic {
+			return nil, ErrInvalidLeaderboardCfg
+		}
+		existing.LeaderboardVisibility = v
+	}
+	if req.LeaderboardLive != nil {
+		existing.LeaderboardLive = *req.LeaderboardLive
+	}
+	if req.RankingMetric != nil {
+		m := strings.ToLower(strings.TrimSpace(*req.RankingMetric))
+		if m != RankingMetricAvg && m != RankingMetricSum {
+			return nil, ErrInvalidLeaderboardCfg
+		}
+		existing.RankingMetric = m
+	}
+	if req.TieBreakerMode != nil {
+		tm := strings.ToLower(strings.TrimSpace(*req.TieBreakerMode))
+		if tm != TieBreakerCompetition && tm != TieBreakerDense && tm != TieBreakerRowNumber {
+			return nil, ErrInvalidLeaderboardCfg
+		}
+		existing.TieBreakerMode = tm
 	}
 	if err := s.validateRoundReferences(ctx, fest.ID, ev.ID, existing.TrackID, existing.FormID, existing.PreviousRoundID); err != nil {
 		return nil, err

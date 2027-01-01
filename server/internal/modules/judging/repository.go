@@ -217,7 +217,7 @@ func (r *Repository) ListEligibleEntries(ctx context.Context, ev *EventInfo) ([]
 
 func (r *Repository) ListTracks(ctx context.Context, eventID string) ([]Track, error) {
 	rows, err := r.db.Query(ctx, `
-		SELECT t.id::text, t.fest_id::text, t.event_id::text, t.name, t.description, t.sort_order,
+		SELECT t.id::text, t.fest_id::text, t.event_id::text, t.name, t.description, t.waiting_room, t.sort_order,
 		       (SELECT COUNT(*) FROM event_track_entries te WHERE te.track_id = t.id) AS entry_count,
 		       t.created_by::text, t.created_at, t.updated_at
 		FROM event_tracks t
@@ -233,7 +233,7 @@ func (r *Repository) ListTracks(ctx context.Context, eventID string) ([]Track, e
 	for rows.Next() {
 		var tr Track
 		if err := rows.Scan(
-			&tr.ID, &tr.FestID, &tr.EventID, &tr.Name, &tr.Description, &tr.SortOrder,
+			&tr.ID, &tr.FestID, &tr.EventID, &tr.Name, &tr.Description, &tr.WaitingRoom, &tr.SortOrder,
 			&tr.EntryCount, &tr.CreatedBy, &tr.CreatedAt, &tr.UpdatedAt,
 		); err != nil {
 			return nil, err
@@ -246,13 +246,13 @@ func (r *Repository) ListTracks(ctx context.Context, eventID string) ([]Track, e
 func (r *Repository) GetTrackByID(ctx context.Context, eventID, trackID string) (*Track, error) {
 	var tr Track
 	err := r.db.QueryRow(ctx, `
-		SELECT t.id::text, t.fest_id::text, t.event_id::text, t.name, t.description, t.sort_order,
+		SELECT t.id::text, t.fest_id::text, t.event_id::text, t.name, t.description, t.waiting_room, t.sort_order,
 		       (SELECT COUNT(*) FROM event_track_entries te WHERE te.track_id = t.id) AS entry_count,
 		       t.created_by::text, t.created_at, t.updated_at
 		FROM event_tracks t
 		WHERE t.event_id = $1::uuid AND t.id = $2::uuid
 	`, eventID, trackID).Scan(
-		&tr.ID, &tr.FestID, &tr.EventID, &tr.Name, &tr.Description, &tr.SortOrder,
+		&tr.ID, &tr.FestID, &tr.EventID, &tr.Name, &tr.Description, &tr.WaitingRoom, &tr.SortOrder,
 		&tr.EntryCount, &tr.CreatedBy, &tr.CreatedAt, &tr.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -267,10 +267,10 @@ func (r *Repository) GetTrackByID(ctx context.Context, eventID, trackID string) 
 func (r *Repository) CreateTrack(ctx context.Context, tr Track) (*Track, error) {
 	var id string
 	err := r.db.QueryRow(ctx, `
-		INSERT INTO event_tracks (fest_id, event_id, name, description, sort_order, created_by)
-		VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6::uuid)
+		INSERT INTO event_tracks (fest_id, event_id, name, description, waiting_room, sort_order, created_by)
+		VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7::uuid)
 		RETURNING id::text
-	`, tr.FestID, tr.EventID, tr.Name, tr.Description, tr.SortOrder, tr.CreatedBy).Scan(&id)
+	`, tr.FestID, tr.EventID, tr.Name, tr.Description, tr.WaitingRoom, tr.SortOrder, tr.CreatedBy).Scan(&id)
 	if err != nil {
 		if isUniqueViolation(err) {
 			return nil, ErrDuplicateTrackName
@@ -283,9 +283,9 @@ func (r *Repository) CreateTrack(ctx context.Context, tr Track) (*Track, error) 
 func (r *Repository) UpdateTrack(ctx context.Context, tr Track) (*Track, error) {
 	tag, err := r.db.Exec(ctx, `
 		UPDATE event_tracks
-		SET name = $3, description = $4, sort_order = $5, updated_at = CURRENT_TIMESTAMP
+		SET name = $3, description = $4, waiting_room = $5, sort_order = $6, updated_at = CURRENT_TIMESTAMP
 		WHERE event_id = $1::uuid AND id = $2::uuid
-	`, tr.EventID, tr.ID, tr.Name, tr.Description, tr.SortOrder)
+	`, tr.EventID, tr.ID, tr.Name, tr.Description, tr.WaitingRoom, tr.SortOrder)
 	if err != nil {
 		if isUniqueViolation(err) {
 			return nil, ErrDuplicateTrackName
@@ -503,11 +503,14 @@ func (r *Repository) ListSubmittedSubjectKeys(ctx context.Context, festID, formI
 func (r *Repository) ListRounds(ctx context.Context, eventID string, trackID *string) ([]Round, error) {
 	q := `
 		SELECT rd.id::text, rd.fest_id::text, rd.event_id::text,
-		       rd.track_id::text, COALESCE(tr.name, ''),
+		       rd.track_id::text, COALESCE(tr.name, ''), COALESCE(tr.waiting_room, ''),
 		       rd.form_id::text, COALESCE(cf.title, ''),
 		       rd.previous_round_id::text,
 		       rd.name, rd.description, rd.round_type, rd.round_order, rd.status,
 		       rd.start_time, rd.end_time, rd.submission_deadline,
+		       rd.expected_minutes_per_team, rd.on_call_count, rd.waiting_room,
+		       rd.lineup_published, rd.leaderboard_visibility, rd.leaderboard_live,
+		       rd.ranking_metric, rd.tie_breaker_mode, rd.public_leaderboard_token,
 		       (SELECT COUNT(*) FROM judging_panels p WHERE p.round_id = rd.id) AS panel_count,
 		       (SELECT COUNT(*) FROM judging_panel_entries pe WHERE pe.round_id = rd.id) AS assigned_entry_count,
 		       rd.created_by::text, rd.created_at, rd.updated_at
@@ -534,11 +537,14 @@ func (r *Repository) ListRounds(ctx context.Context, eventID string, trackID *st
 		var rd Round
 		if err := rows.Scan(
 			&rd.ID, &rd.FestID, &rd.EventID,
-			&rd.TrackID, &rd.TrackName,
+			&rd.TrackID, &rd.TrackName, &rd.TrackWaitingRoom,
 			&rd.FormID, &rd.FormTitle,
 			&rd.PreviousRoundID,
 			&rd.Name, &rd.Description, &rd.RoundType, &rd.RoundOrder, &rd.Status,
 			&rd.StartTime, &rd.EndTime, &rd.SubmissionDeadline,
+			&rd.ExpectedMinutesPerTeam, &rd.OnCallCount, &rd.WaitingRoom,
+			&rd.LineupPublished, &rd.LeaderboardVisibility, &rd.LeaderboardLive,
+			&rd.RankingMetric, &rd.TieBreakerMode, &rd.PublicLeaderboardToken,
 			&rd.PanelCount, &rd.AssignedEntryCount,
 			&rd.CreatedBy, &rd.CreatedAt, &rd.UpdatedAt,
 		); err != nil {
@@ -553,11 +559,14 @@ func (r *Repository) GetRoundByID(ctx context.Context, eventID, roundID string) 
 	var rd Round
 	err := r.db.QueryRow(ctx, `
 		SELECT rd.id::text, rd.fest_id::text, rd.event_id::text,
-		       rd.track_id::text, COALESCE(tr.name, ''),
+		       rd.track_id::text, COALESCE(tr.name, ''), COALESCE(tr.waiting_room, ''),
 		       rd.form_id::text, COALESCE(cf.title, ''),
 		       rd.previous_round_id::text,
 		       rd.name, rd.description, rd.round_type, rd.round_order, rd.status,
 		       rd.start_time, rd.end_time, rd.submission_deadline,
+		       rd.expected_minutes_per_team, rd.on_call_count, rd.waiting_room,
+		       rd.lineup_published, rd.leaderboard_visibility, rd.leaderboard_live,
+		       rd.ranking_metric, rd.tie_breaker_mode, rd.public_leaderboard_token,
 		       (SELECT COUNT(*) FROM judging_panels p WHERE p.round_id = rd.id) AS panel_count,
 		       (SELECT COUNT(*) FROM judging_panel_entries pe WHERE pe.round_id = rd.id) AS assigned_entry_count,
 		       rd.created_by::text, rd.created_at, rd.updated_at
@@ -567,11 +576,14 @@ func (r *Repository) GetRoundByID(ctx context.Context, eventID, roundID string) 
 		WHERE rd.event_id = $1::uuid AND rd.id = $2::uuid
 	`, eventID, roundID).Scan(
 		&rd.ID, &rd.FestID, &rd.EventID,
-		&rd.TrackID, &rd.TrackName,
+		&rd.TrackID, &rd.TrackName, &rd.TrackWaitingRoom,
 		&rd.FormID, &rd.FormTitle,
 		&rd.PreviousRoundID,
 		&rd.Name, &rd.Description, &rd.RoundType, &rd.RoundOrder, &rd.Status,
 		&rd.StartTime, &rd.EndTime, &rd.SubmissionDeadline,
+		&rd.ExpectedMinutesPerTeam, &rd.OnCallCount, &rd.WaitingRoom,
+		&rd.LineupPublished, &rd.LeaderboardVisibility, &rd.LeaderboardLive,
+		&rd.RankingMetric, &rd.TieBreakerMode, &rd.PublicLeaderboardToken,
 		&rd.PanelCount, &rd.AssignedEntryCount,
 		&rd.CreatedBy, &rd.CreatedAt, &rd.UpdatedAt,
 	)
@@ -590,13 +602,19 @@ func (r *Repository) CreateRound(ctx context.Context, rd Round) (*Round, error) 
 		INSERT INTO event_judging_rounds (
 			fest_id, event_id, track_id, form_id, previous_round_id,
 			name, description, round_type, round_order, status,
-			start_time, end_time, submission_deadline, created_by
+			start_time, end_time, submission_deadline,
+			expected_minutes_per_team, on_call_count, waiting_room,
+			lineup_published, leaderboard_visibility, leaderboard_live,
+			ranking_metric, tie_breaker_mode, created_by
 		)
-		VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5::uuid, $6, $7, $8, $9, $10, $11, $12, $13, $14::uuid)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5::uuid, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22::uuid)
 		RETURNING id::text
 	`, rd.FestID, rd.EventID, rd.TrackID, rd.FormID, rd.PreviousRoundID,
 		rd.Name, rd.Description, rd.RoundType, rd.RoundOrder, rd.Status,
-		rd.StartTime, rd.EndTime, rd.SubmissionDeadline, rd.CreatedBy,
+		rd.StartTime, rd.EndTime, rd.SubmissionDeadline,
+		rd.ExpectedMinutesPerTeam, rd.OnCallCount, rd.WaitingRoom,
+		rd.LineupPublished, rd.LeaderboardVisibility, rd.LeaderboardLive,
+		rd.RankingMetric, rd.TieBreakerMode, rd.CreatedBy,
 	).Scan(&id)
 	if err != nil {
 		return nil, fmt.Errorf("create round: %w", err)
@@ -609,11 +627,17 @@ func (r *Repository) UpdateRound(ctx context.Context, rd Round) (*Round, error) 
 		UPDATE event_judging_rounds
 		SET track_id = $3::uuid, form_id = $4::uuid, previous_round_id = $5::uuid,
 		    name = $6, description = $7, round_type = $8, round_order = $9, status = $10,
-		    start_time = $11, end_time = $12, submission_deadline = $13, updated_at = CURRENT_TIMESTAMP
+		    start_time = $11, end_time = $12, submission_deadline = $13,
+		    expected_minutes_per_team = $14, on_call_count = $15, waiting_room = $16,
+		    lineup_published = $17, leaderboard_visibility = $18, leaderboard_live = $19,
+		    ranking_metric = $20, tie_breaker_mode = $21, updated_at = CURRENT_TIMESTAMP
 		WHERE event_id = $1::uuid AND id = $2::uuid
 	`, rd.EventID, rd.ID, rd.TrackID, rd.FormID, rd.PreviousRoundID,
 		rd.Name, rd.Description, rd.RoundType, rd.RoundOrder, rd.Status,
 		rd.StartTime, rd.EndTime, rd.SubmissionDeadline,
+		rd.ExpectedMinutesPerTeam, rd.OnCallCount, rd.WaitingRoom,
+		rd.LineupPublished, rd.LeaderboardVisibility, rd.LeaderboardLive,
+		rd.RankingMetric, rd.TieBreakerMode,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("update round: %w", err)
@@ -870,13 +894,14 @@ func (r *Repository) ListPanelEntries(ctx context.Context, roundID, panelID stri
 		SELECT pe.id::text, pe.round_id::text, pe.panel_id::text, p.name,
 		       pe.team_id::text, COALESCE(t.name, ''),
 		       pe.user_id::text, COALESCE(u.name, ''), COALESCE(u.email, ''),
+		       pe.queue_position, pe.queue_status, pe.started_at, pe.completed_at,
 		       pe.assigned_via, pe.assigned_by::text, pe.created_at, pe.updated_at
 		FROM judging_panel_entries pe
 		JOIN judging_panels p ON p.id = pe.panel_id
 		LEFT JOIN event_teams t ON t.id = pe.team_id
 		LEFT JOIN users u ON u.id = pe.user_id
 		WHERE pe.round_id = $1::uuid AND pe.panel_id = $2::uuid
-		ORDER BY COALESCE(t.name, u.name, u.email) ASC
+		ORDER BY pe.queue_position ASC, pe.created_at ASC
 	`, roundID, panelID)
 	if err != nil {
 		return nil, fmt.Errorf("list panel entries: %w", err)
@@ -890,6 +915,7 @@ func (r *Repository) ListPanelEntries(ctx context.Context, roundID, panelID stri
 			&item.ID, &item.RoundID, &item.PanelID, &item.PanelName,
 			&item.TeamID, &item.TeamName,
 			&item.UserID, &item.UserName, &item.UserEmail,
+			&item.QueuePosition, &item.QueueStatus, &item.StartedAt, &item.CompletedAt,
 			&item.AssignedVia, &item.AssignedBy, &item.CreatedAt, &item.UpdatedAt,
 		); err != nil {
 			return nil, err

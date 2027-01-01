@@ -59,6 +59,7 @@ const (
 	PermFestCheckinsManage      = "fest.checkins.manage"
 	PermFestCheckinsScan        = "fest.checkins.scan"
 	PermFestJudgingManage       = "fest.judging.manage"
+	PermFestJudgingCoordinate   = "fest.judging.coordinate"
 	PermFestJudgingScore        = "fest.judging.score"
 )
 

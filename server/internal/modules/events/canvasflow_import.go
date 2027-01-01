@@ -40,32 +40,45 @@ func (r *Repository) GetEventCapacityInfo(ctx context.Context, festID, eventID s
 
 // UpsertSoloRegistrationFromImport creates (or leaves existing) a solo event registration with
 // explicit status ('confirmed' or 'waitlisted') for an imported CanvasFlow response.
-func (r *Repository) UpsertSoloRegistrationFromImport(ctx context.Context, festID, eventID string, userID *string, email, status string) error {
+// It locks the event row FOR UPDATE to keep capacity checks atomic under concurrency.
+func (r *Repository) UpsertSoloRegistrationFromImport(ctx context.Context, festID, eventID string, userID *string, email, status, registeredBy string) error {
 	normEmail := strings.ToLower(strings.TrimSpace(email))
 	if normEmail == "" {
 		return errors.New("email is required")
-	}
-	belongs, err := r.EventBelongsToFest(ctx, festID, eventID)
-	if err != nil {
-		return err
-	}
-	if !belongs {
-		return ErrEventNotFound
 	}
 	if status != "confirmed" && status != "waitlisted" {
 		status = "confirmed"
 	}
 
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin solo registration import tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var maxCapacity *int
+	if err := tx.QueryRow(ctx, `
+		SELECT max_capacity
+		FROM events
+		WHERE fest_id = $1::uuid AND id = $2::uuid
+		FOR UPDATE
+	`, festID, eventID).Scan(&maxCapacity); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrEventNotFound
+		}
+		return fmt.Errorf("lock event for import: %w", err)
+	}
+
 	var existing bool
-	if err := r.db.QueryRow(ctx, `
+	if err := tx.QueryRow(ctx, `
 		SELECT EXISTS(
 			SELECT 1 FROM event_registrations
 			WHERE event_id = $1::uuid
 			  AND (
 			      ($2::uuid IS NOT NULL AND user_id = $2::uuid)
-			      OR LOWER(email) = $3
+			      OR LOWER(participant_email) = $3
 			  )
-			  AND status IN ('confirmed', 'waitlisted', 'pending_review')
+			  AND status IN ('confirmed', 'waitlisted', 'pending_approval')
 		)
 	`, eventID, userID, normEmail).Scan(&existing); err != nil {
 		return fmt.Errorf("check existing registration for import: %w", err)
@@ -74,12 +87,36 @@ func (r *Repository) UpsertSoloRegistrationFromImport(ctx context.Context, festI
 		return nil
 	}
 
-	_, err = r.db.Exec(ctx, `
-		INSERT INTO event_registrations (event_id, user_id, email, status)
-		VALUES ($1::uuid, $2::uuid, $3, $4)
-	`, eventID, userID, normEmail, status)
+	if status == "confirmed" && maxCapacity != nil {
+		var confirmed int
+		if err := tx.QueryRow(ctx, `
+			SELECT COUNT(*)::int FROM event_registrations
+			WHERE event_id = $1::uuid AND status = 'confirmed'
+		`, eventID).Scan(&confirmed); err != nil {
+			return fmt.Errorf("count confirmed registrations for import: %w", err)
+		}
+		if confirmed >= *maxCapacity {
+			status = "waitlisted"
+		}
+	}
+
+	var regBy *string
+	if strings.TrimSpace(registeredBy) != "" {
+		rb := strings.TrimSpace(registeredBy)
+		regBy = &rb
+	} else if userID != nil && strings.TrimSpace(*userID) != "" {
+		regBy = userID
+	}
+	if regBy == nil {
+		return errors.New("registered_by is required for solo registration import")
+	}
+
+	_, err = tx.Exec(ctx, `
+		INSERT INTO event_registrations (event_id, user_id, participant_email, status, registered_by)
+		VALUES ($1::uuid, $2::uuid, $3, $4, $5::uuid)
+	`, eventID, userID, normEmail, status, regBy)
 	if err != nil {
 		return fmt.Errorf("insert solo registration from import: %w", err)
 	}
-	return nil
+	return tx.Commit(ctx)
 }

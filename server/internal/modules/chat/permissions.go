@@ -362,6 +362,16 @@ func (r *Repository) CanReadChannel(ctx context.Context, channelID, userID strin
 		}
 	}
 
+	// Enforce active fest membership for all non-moderator/non-owner callers so removed
+	// fest members can never re-subscribe via stale explicit overrides or event registrations.
+	isMember, err := r.festAudience.IsMemberUser(ctx, ch.FestID, userID)
+	if err != nil {
+		return false, err
+	}
+	if !isMember {
+		return false, nil
+	}
+
 	// Always resolve fresh from Postgres for WebSocket subscribe authorization so revoked
 	// roles, memberships, registrations, or organiser flags can never ride a stale cache entry.
 	access, err := r.resolveAccessFromDB(ctx, ch.FestID, &ch, userID)
@@ -468,16 +478,22 @@ func resolveAuthorizedReaders(
 		}
 	}
 
+	// Fetch active fest members once so we strictly exclude removed/non-members from mention fan-out.
+	festMembers, err := fa.ListMemberUserIDs(ctx, ch.FestID)
+	if err != nil {
+		return nil, fmt.Errorf("list fest members for chat: %w", err)
+	}
+	memberSet := make(map[string]struct{}, len(festMembers))
+	for _, uid := range festMembers {
+		if uid != "" {
+			memberSet[uid] = struct{}{}
+		}
+	}
+
 	// Fest-wide default readers.
 	if ch.AllowReadAllFest {
-		members, err := fa.ListMemberUserIDs(ctx, ch.FestID)
-		if err != nil {
-			return nil, fmt.Errorf("list fest readers for chat: %w", err)
-		}
-		for _, uid := range members {
-			if uid != "" {
-				readers[uid] = struct{}{}
-			}
+		for uid := range memberSet {
+			readers[uid] = struct{}{}
 		}
 	}
 
@@ -533,6 +549,16 @@ func resolveAuthorizedReaders(
 			readers[m.UserID] = struct{}{}
 		} else {
 			delete(readers, m.UserID)
+		}
+	}
+
+	// Strictly filter out anyone who is no longer a fest member (or moderator/owner).
+	for uid := range readers {
+		if _, isMod := modSet[uid]; isMod {
+			continue
+		}
+		if _, isMember := memberSet[uid]; !isMember {
+			delete(readers, uid)
 		}
 	}
 

@@ -31,7 +31,8 @@ var (
 	ErrTransferToSelf        = errors.New("user is already the owner of this fest")
 	ErrInvalidGroup          = errors.New("one or more permission groups do not belong to this fest")
 	ErrMaxActiveFests        = errors.New("owner already has the maximum of 2 active fests")
-	ErrMaxDraftFests         = errors.New("owner already has the maximum of 5 draft fests")
+	ErrMaxDraftFests           = errors.New("owner already has the maximum of 5 draft fests")
+	ErrInvalidStatusTransition = errors.New("invalid fest status transition")
 	ErrRoleNotFound            = errors.New("fest role not found")
 	ErrRoleAlreadyExists       = errors.New("a role with this name already exists in this fest")
 	ErrPrivilegeEscalation     = errors.New("cannot grant or modify permissions/organiser status that you do not hold")
@@ -461,6 +462,71 @@ func getPreferencesTx(ctx context.Context, tx pgx.Tx, festID string, fallbackUpd
 		return nil, fmt.Errorf("get fest preferences: %w", err)
 	}
 	return &p, nil
+}
+
+// TransitionFestStatus atomically transitions a fest from fromStatus to toStatus,
+// fires trg_fests_max_two_active when moving to 'active', and records a transactional audit event.
+func (r *Repository) TransitionFestStatus(ctx context.Context, festID, fromStatus, toStatus, actorID string) (*Fest, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin transition fest status tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	const updateQ = `
+		UPDATE fests
+		SET status = $2::fest_status,
+		    updated_at = CURRENT_TIMESTAMP
+		WHERE id = $1::uuid AND status = $3::fest_status
+		RETURNING id, slug, name, logo_url, logo_key, logo_status, start_date, end_date, status, owner_id, created_at, updated_at
+	`
+	var f Fest
+	err = tx.QueryRow(ctx, updateQ, festID, toStatus, fromStatus).Scan(
+		&f.ID, &f.Slug, &f.Name, &f.LogoURL, &f.LogoKey, &f.LogoStatus,
+		&f.StartDate, &f.EndDate, &f.Status, &f.OwnerID, &f.CreatedAt, &f.UpdatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			var exists bool
+			if qErr := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM fests WHERE id = $1::uuid)`, festID).Scan(&exists); qErr == nil && exists {
+				return nil, ErrInvalidStatusTransition
+			}
+			return nil, ErrFestNotFound
+		}
+		return nil, mapPgError(err, "transition fest status")
+	}
+
+	_ = tx.QueryRow(ctx, `
+		SELECT fest_id, show_in_draft_to_non_organisers, show_in_archived_to_non_organisers, updated_at
+		FROM fest_preferences
+		WHERE fest_id = $1::uuid
+	`, f.ID).Scan(
+		&f.Preferences.FestID,
+		&f.Preferences.ShowInDraftToNonOrganisers,
+		&f.Preferences.ShowInArchivedToNonOrganisers,
+		&f.Preferences.UpdatedAt,
+	)
+
+	if r.auditor != nil {
+		ev, err := pkgAudit.NewEvent(
+			pkgAudit.ActionFestUpdate,
+			pkgAudit.TargetFest,
+			f.ID,
+			fmt.Sprintf("Changed fest %s status (%s -> %s)", f.Name, fromStatus, toStatus),
+			pkgAudit.FestMetadata{FestID: f.ID, Slug: f.Slug, Name: f.Name},
+		)
+		if err != nil {
+			return nil, err
+		}
+		if err := r.auditor.RecordTx(ctx, tx, ev); err != nil {
+			return nil, fmt.Errorf("record fest status transition audit: %w", err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit transition fest status tx: %w", err)
+	}
+	return &f, nil
 }
 
 // DeleteFest deletes a fest, enqueues R2 cleanup for all fest/sponsor/event/chat media keys,

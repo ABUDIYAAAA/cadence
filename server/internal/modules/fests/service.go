@@ -257,6 +257,32 @@ func (s *Service) UpdatePreferences(ctx context.Context, slug, userID string, re
 	return s.repo.UpdatePreferences(ctx, fest, req.ShowInDraftToNonOrganisers, req.ShowInArchivedToNonOrganisers)
 }
 
+func (s *Service) transitionFestStatusOwnerOnly(ctx context.Context, slug, userID, fromStatus, toStatus string) (*Fest, error) {
+	fest, err := s.repo.GetFestBySlug(ctx, NormalizeSlug(slug))
+	if err != nil {
+		return nil, err
+	}
+	if fest.OwnerID != userID {
+		return nil, ErrForbidden
+	}
+	return s.repo.TransitionFestStatus(ctx, fest.ID, fromStatus, toStatus, userID)
+}
+
+// ActivateFest transitions a draft fest to active (owner-only; enforces max 2 active fests).
+func (s *Service) ActivateFest(ctx context.Context, slug, userID string) (*Fest, error) {
+	return s.transitionFestStatusOwnerOnly(ctx, slug, userID, StatusDraft, StatusActive)
+}
+
+// ArchiveFest transitions an active fest to archived (owner-only).
+func (s *Service) ArchiveFest(ctx context.Context, slug, userID string) (*Fest, error) {
+	return s.transitionFestStatusOwnerOnly(ctx, slug, userID, StatusActive, StatusArchived)
+}
+
+// RestoreFest transitions an archived fest back to active (owner-only; enforces max 2 active fests).
+func (s *Service) RestoreFest(ctx context.Context, slug, userID string) (*Fest, error) {
+	return s.transitionFestStatusOwnerOnly(ctx, slug, userID, StatusArchived, StatusActive)
+}
+
 // DeleteFest deletes a fest if the caller holds fest.delete.
 func (s *Service) DeleteFest(ctx context.Context, slug, userID string) error {
 	fest, _, err := s.authorize(ctx, slug, userID, PermFestDelete)

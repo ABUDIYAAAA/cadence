@@ -697,7 +697,7 @@ func (s *Service) ExportGateCSVRecords(ctx context.Context, festSlug, gateID, us
 	if err != nil {
 		return nil, nil, err
 	}
-	recs, err := s.repo.ListRecords(ctx, fest.ID, gateID, "", 5000, 0)
+	recs, err := s.repo.ListRecordsForExport(ctx, fest.ID, gateID)
 	if err != nil {
 		return nil, nil, err
 	}

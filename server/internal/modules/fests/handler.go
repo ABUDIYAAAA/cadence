@@ -171,6 +171,48 @@ func (h *Handler) HandleUpdatePreferences(w http.ResponseWriter, r *http.Request
 	utils.JSON(w, http.StatusOK, toFestPreferencesResponse(*prefs))
 }
 
+func (h *Handler) HandleActivateFest(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.GetUserClaims(r.Context())
+	if !ok {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	fest, err := h.service.ActivateFest(r.Context(), chi.URLParam(r, "slug"), claims.UserID)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, fest)
+}
+
+func (h *Handler) HandleArchiveFest(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.GetUserClaims(r.Context())
+	if !ok {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	fest, err := h.service.ArchiveFest(r.Context(), chi.URLParam(r, "slug"), claims.UserID)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, fest)
+}
+
+func (h *Handler) HandleRestoreFest(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.GetUserClaims(r.Context())
+	if !ok {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	fest, err := h.service.RestoreFest(r.Context(), chi.URLParam(r, "slug"), claims.UserID)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, fest)
+}
+
 func (h *Handler) HandleDeleteFest(w http.ResponseWriter, r *http.Request) {
 	claims, ok := auth.GetUserClaims(r.Context())
 	if !ok || claims == nil || claims.UserID == "" {
@@ -639,6 +681,7 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		errors.Is(err, ErrMemberAlreadyExists),
 		errors.Is(err, ErrMaxActiveFests),
 		errors.Is(err, ErrMaxDraftFests),
+		errors.Is(err, ErrInvalidStatusTransition),
 		errors.Is(err, ErrCannotRemoveOwner),
 		errors.Is(err, ErrRoleAlreadyExists),
 		errors.Is(err, ErrEventsOutsideFestDates):

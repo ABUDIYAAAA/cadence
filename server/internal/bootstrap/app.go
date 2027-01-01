@@ -384,6 +384,7 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	})
 	eventsService.WithAccessChangedHook(func(revokeCtx context.Context, eventID, userID string) {
 		chatRepo.InvalidateAllUserPermCache(revokeCtx, userID)
+		wsHub.RevokeUserTopicsByPrefix(revokeCtx, userID, "chat:")
 	})
 
 	// CanvasFlow first-class forms integration (OAuth PKCE, AES-256-GCM tokens, fill links, webhooks)
@@ -556,8 +557,9 @@ func NewApplication(ctx context.Context) (*Application, error) {
 			r.Use(optionalAuthMiddleware)
 			r.Use(fests.ArchivedFreezeMiddleware(dbPool, fests.ArchivedFreezeConfig{
 				FestPathPrefix: "/api/v3/fests/",
-				// Only post-event respondent submission routes remain writable while archived.
+				// Only owner restore and post-event respondent submission routes remain writable while archived.
 				AllowedRoutes: []fests.ArchivedAllowedRoute{
+					{Method: http.MethodPost, Pattern: "/restore"},
 					{Method: http.MethodPost, Pattern: "/forms/*/fill-link"},
 					{Method: http.MethodPost, Pattern: "/forms/*/responses/confirm"},
 				},

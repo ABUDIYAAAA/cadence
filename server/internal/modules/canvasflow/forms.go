@@ -214,14 +214,7 @@ func (s *Service) CreateOrAttachForm(ctx context.Context, festSlug, userID strin
 	accessMode := normalizeOrDefault(req.AccessMode, AccessModeSignedIn)
 	autoSync := normalizeOrDefault(req.AutoSyncAction, AutoSyncNone)
 
-	// Post-event feedback forms can only be created once the fest has been archived.
-	if purpose == PurposeFeedback && fest.Status != fests.StatusArchived {
-		return nil, &APIError{
-			Status:  409,
-			Code:    "fest_not_archived",
-			Message: "post-event feedback forms can only be created after the fest is archived",
-		}
-	}
+	// Post-event feedback forms may be prepared before archival; fill-link activation enforces StatusArchived.
 
 	var (
 		remoteFormID = strings.TrimSpace(req.RemoteFormID)
@@ -335,15 +328,7 @@ func (s *Service) UpdateForm(ctx context.Context, festSlug, formID, userID strin
 		if err := validateFormConfig(*req.Purpose, "", ""); err != nil {
 			return nil, err
 		}
-		purpose := strings.ToLower(strings.TrimSpace(*req.Purpose))
-		if purpose == PurposeFeedback && fest.Status != fests.StatusArchived {
-			return nil, &APIError{
-				Status:  409,
-				Code:    "fest_not_archived",
-				Message: "post-event feedback forms can only be created after the fest is archived",
-			}
-		}
-		existing.Purpose = purpose
+		existing.Purpose = strings.ToLower(strings.TrimSpace(*req.Purpose))
 	}
 	if req.AccessMode != nil {
 		if err := validateFormConfig("", *req.AccessMode, ""); err != nil {
@@ -431,6 +416,13 @@ func (s *Service) CreateFillLink(ctx context.Context, festSlug, formID, userID, 
 	}
 	if !form.IsActive {
 		return nil, ErrFormInactive
+	}
+	if form.Purpose == PurposeFeedback && fest.Status != fests.StatusArchived {
+		return nil, &APIError{
+			Status:  409,
+			Code:    "fest_not_archived",
+			Message: "post-event feedback forms can only be submitted after the fest is archived",
+		}
 	}
 	if form.Deadline != nil && time.Now().UTC().After(*form.Deadline) {
 		return nil, ErrFormClosed

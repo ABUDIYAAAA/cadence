@@ -805,6 +805,31 @@ func (r *Repository) RemoveMember(ctx context.Context, fest *Fest, memberID stri
 		return nil, fmt.Errorf("delete fest member: %w", err)
 	}
 
+	// Purge downstream per-user grants scoped to this fest so removed members cannot retain access.
+	if targetUserID != nil && *targetUserID != "" {
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM chat_channel_members cm
+			USING chat_channels c
+			WHERE cm.channel_id = c.id AND c.fest_id = $1::uuid AND cm.user_id = $2::uuid
+		`, fest.ID, *targetUserID); err != nil {
+			return nil, fmt.Errorf("purge removed member chat channel overrides: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM judging_panel_judges pj
+			USING judging_panels p
+			WHERE pj.panel_id = p.id AND p.fest_id = $1::uuid AND pj.user_id = $2::uuid
+		`, fest.ID, *targetUserID); err != nil {
+			return nil, fmt.Errorf("purge removed member judging panel assignments: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM canvasflow_form_viewers fv
+			USING canvasflow_forms f
+			WHERE fv.form_id = f.id AND f.fest_id = $1::uuid AND fv.user_id = $2::uuid
+		`, fest.ID, *targetUserID); err != nil {
+			return nil, fmt.Errorf("purge removed member form viewer grants: %w", err)
+		}
+	}
+
 	if r.auditor != nil {
 		ev, err := pkgAudit.NewEvent(
 			pkgAudit.ActionFestMemberRemove,

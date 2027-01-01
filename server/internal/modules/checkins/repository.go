@@ -331,6 +331,48 @@ func (r *Repository) ListRecords(ctx context.Context, festID, gateID, search str
 	return out, rows.Err()
 }
 
+// MaxExportRecords caps CSV exports to prevent unbounded memory growth while avoiding UI page truncation.
+const MaxExportRecords = 50000
+
+// ListRecordsForExport returns up to MaxExportRecords check-in records for CSV export,
+// separate from the paginated UI ListRecords endpoint.
+func (r *Repository) ListRecordsForExport(ctx context.Context, festID, gateID string) ([]Record, error) {
+	const q = `
+		SELECT cr.id::text, cr.fest_id::text, cr.gate_id::text, g.name,
+		       cr.user_id::text, COALESCE(u.name, ''), COALESCE(u.email, ''),
+		       cr.member_id::text, cr.team_id::text, COALESCE(t.name, ''),
+		       cr.method, cr.scanned_by::text, COALESCE(sc.name, ''), cr.checked_in_at
+		FROM checkin_records cr
+		JOIN checkin_gates g ON g.id = cr.gate_id
+		JOIN users u ON u.id = cr.user_id
+		LEFT JOIN event_teams t ON t.id = cr.team_id
+		LEFT JOIN users sc ON sc.id = cr.scanned_by
+		WHERE cr.fest_id = $1::uuid AND cr.gate_id = $2::uuid
+		ORDER BY cr.checked_in_at DESC
+		LIMIT $3
+	`
+	rows, err := r.db.Query(ctx, q, festID, gateID, MaxExportRecords)
+	if err != nil {
+		return nil, fmt.Errorf("list checkin records for export: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]Record, 0)
+	for rows.Next() {
+		var rec Record
+		if err := rows.Scan(
+			&rec.ID, &rec.FestID, &rec.GateID, &rec.GateName,
+			&rec.UserID, &rec.UserName, &rec.UserEmail,
+			&rec.MemberID, &rec.TeamID, &rec.TeamName,
+			&rec.Method, &rec.ScannedBy, &rec.ScannerName, &rec.CheckedInAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan checkin record for export: %w", err)
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
 func (r *Repository) GetFestAnalytics(ctx context.Context, festID string) (*FestCheckinAnalytics, error) {
 	out := &FestCheckinAnalytics{
 		FestID: festID,

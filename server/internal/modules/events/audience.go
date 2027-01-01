@@ -183,7 +183,7 @@ func (r *Repository) ListConfirmedEntrySnapshots(ctx context.Context, eventID, p
 			       ) AS member_emails
 			FROM event_registrations er
 			JOIN event_teams t ON t.id = er.team_id
-			LEFT JOIN users lu ON lu.id = t.leader_user_id
+			LEFT JOIN users lu ON lu.id = t.leader_id
 			LEFT JOIN event_team_members tm ON tm.team_id = t.id
 			LEFT JOIN users u ON u.id = tm.user_id
 			WHERE er.event_id = $1::uuid
@@ -250,12 +250,12 @@ func (r *Repository) ListConfirmedEntrySnapshots(ctx context.Context, eventID, p
 func (r *Repository) ListTeamContactSnapshots(ctx context.Context, eventID string) (map[string][]TeamContactSnapshot, error) {
 	rows, err := r.db.Query(ctx, `
 		SELECT tm.team_id::text, tm.user_id::text, COALESCE(u.name, ''), COALESCE(u.email, ''),
-		       (t.leader_user_id = tm.user_id) AS is_leader
+		       (t.leader_id = tm.user_id) AS is_leader
 		FROM event_team_members tm
 		JOIN event_teams t ON t.id = tm.team_id
 		JOIN users u ON u.id = tm.user_id
 		WHERE t.event_id = $1::uuid
-		ORDER BY (t.leader_user_id = tm.user_id) DESC, u.name ASC
+		ORDER BY (t.leader_id = tm.user_id) DESC, u.name ASC
 	`, eventID)
 	if err != nil {
 		return nil, fmt.Errorf("list team contact snapshots: %w", err)

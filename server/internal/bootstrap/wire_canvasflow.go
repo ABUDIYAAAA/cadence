@@ -2,6 +2,7 @@ package bootstrap
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"time"
 
@@ -41,6 +42,13 @@ func NewCanvasFlowService(
 			cfTokens = canvasflow.NewTokenManager(dbPool, cfClient, cfCipher)
 		}
 	}
+	resolveParticipantGroups := func(hookCtx context.Context, festID string) ([]string, error) {
+		pid, err := festsRepo.GetSystemGroupID(hookCtx, festID, fests.SystemGroupParticipant)
+		if err != nil {
+			return nil, err
+		}
+		return []string{pid}, nil
+	}
 	cfService := canvasflow.NewService(
 		cfRepo,
 		cfClient,
@@ -53,11 +61,21 @@ func NewCanvasFlowService(
 		cfg.CanvasFlowWebhookSecretList(),
 		appLogger,
 	).WithAutoSyncHooks(canvasflow.AutoSyncHooks{
-		FestSlugByID: festsRepo.GetSlugByID,
+		FestSlugByID:       festsRepo.GetSlugByID,
+		EventBelongsToFest: eventsRepo.EventBelongsToFest,
 		AddFestMember: func(hookCtx context.Context, festSlug, actorUserID, email, name, roleID string) (*string, error) {
-			groupIDs := []string{}
+			var groupIDs []string
 			if roleID != "" {
 				groupIDs = []string{roleID}
+			} else {
+				fest, err := festsRepo.GetFestBySlug(hookCtx, festSlug)
+				if err != nil {
+					return nil, err
+				}
+				groupIDs, err = resolveParticipantGroups(hookCtx, fest.ID)
+				if err != nil {
+					return nil, err
+				}
 			}
 			nameCopy := name
 			m, err := festsService.AddMember(hookCtx, festSlug, actorUserID, fests.AddMemberRequest{
@@ -78,15 +96,20 @@ func NewCanvasFlowService(
 			if err != nil {
 				return nil, err
 			}
+			participantGroups, err := resolveParticipantGroups(hookCtx, festID)
+			if err != nil {
+				return nil, err
+			}
 			nameCopy := name
 			var resolvedUID *string
 			if m, mErr := festsService.AddMember(hookCtx, slug, actorUserID, fests.AddMemberRequest{
-				Email: email,
-				Name:  &nameCopy,
+				Email:    email,
+				Name:     &nameCopy,
+				GroupIDs: participantGroups,
 			}); mErr == nil && m != nil {
 				resolvedUID = m.UserID
 			}
-			if err := eventsRepo.UpsertAllowlistUserFromImport(hookCtx, eventID, resolvedUID, email); err != nil {
+			if err := eventsRepo.UpsertAllowlistUserFromImport(hookCtx, festID, eventID, resolvedUID, email); err != nil {
 				return nil, err
 			}
 			return resolvedUID, nil
@@ -96,21 +119,28 @@ func NewCanvasFlowService(
 			if err != nil {
 				return nil, err
 			}
+			participantGroups, err := resolveParticipantGroups(hookCtx, festID)
+			if err != nil {
+				return nil, err
+			}
 			nameCopy := name
 			var resolvedUID *string
 			if m, mErr := festsService.AddMember(hookCtx, slug, actorUserID, fests.AddMemberRequest{
-				Email: email,
-				Name:  &nameCopy,
+				Email:    email,
+				Name:     &nameCopy,
+				GroupIDs: participantGroups,
 			}); mErr == nil && m != nil {
 				resolvedUID = m.UserID
 			}
-			status := "confirmed"
-			if info, capErr := eventsRepo.GetEventCapacityInfo(hookCtx, festID, eventID); capErr == nil && info != nil {
-				if info.MaxCapacity != nil && info.ConfirmedCount >= *info.MaxCapacity {
-					status = "waitlisted"
-				}
+			info, capErr := eventsRepo.GetEventCapacityInfo(hookCtx, festID, eventID)
+			if capErr != nil || info == nil {
+				return nil, fmt.Errorf("resolve event capacity: %w", capErr)
 			}
-			if err := eventsRepo.UpsertSoloRegistrationFromImport(hookCtx, eventID, resolvedUID, email, status); err != nil {
+			status := "confirmed"
+			if info.MaxCapacity != nil && info.ConfirmedCount >= *info.MaxCapacity {
+				status = "waitlisted"
+			}
+			if err := eventsRepo.UpsertSoloRegistrationFromImport(hookCtx, festID, eventID, resolvedUID, email, status); err != nil {
 				return nil, err
 			}
 			return resolvedUID, nil
@@ -134,15 +164,20 @@ func NewCanvasFlowService(
 			if err != nil {
 				return nil, err
 			}
+			participantGroups, err := resolveParticipantGroups(hookCtx, festID)
+			if err != nil {
+				return nil, err
+			}
 			nameCopy := name
 			var resolvedUID *string
 			if m, mErr := festsService.AddMember(hookCtx, slug, actorUserID, fests.AddMemberRequest{
-				Email: email,
-				Name:  &nameCopy,
+				Email:    email,
+				Name:     &nameCopy,
+				GroupIDs: participantGroups,
 			}); mErr == nil && m != nil {
 				resolvedUID = m.UserID
 			}
-			if err := eventsRepo.UpsertSoloRegistrationFromImport(hookCtx, eventID, resolvedUID, email, status); err != nil {
+			if err := eventsRepo.UpsertSoloRegistrationFromImport(hookCtx, festID, eventID, resolvedUID, email, status); err != nil {
 				return nil, err
 			}
 			return resolvedUID, nil

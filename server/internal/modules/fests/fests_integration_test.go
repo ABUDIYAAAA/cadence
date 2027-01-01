@@ -296,9 +296,28 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 
 	// 4. Lazy email invite -> claim on login -> /mine -> RBAC enforcement.
 	t.Run("lazy email invite binds on login and enforces organiser vs owner permissions", func(t *testing.T) {
+		// AUD-001 regression: omitting role_ids MUST default strictly to the least-privilege participant role.
+		defaultReq := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+created.Slug+"/members",
+			bytes.NewReader([]byte(`{"email":"default-least-priv@example.com","name":"External Registrant"}`)))
+		authOwner(defaultReq)
+		defaultRec := httptest.NewRecorder()
+		r.ServeHTTP(defaultRec, defaultReq)
+		if defaultRec.Code != http.StatusCreated {
+			t.Fatalf("add default member status=%d body=%s", defaultRec.Code, defaultRec.Body.String())
+		}
+		var defaultMember MemberResponse
+		_ = json.Unmarshal(defaultRec.Body.Bytes(), &defaultMember)
+		if len(defaultMember.Groups) != 1 || defaultMember.Groups[0].Name != SystemGroupParticipant || defaultMember.Groups[0].IsOrganiser {
+			t.Fatalf("AUD-001 regression: expected default member to hold only participant role (is_organiser=false), got %+v", defaultMember.Groups)
+		}
+
 		const inviteEmail = "lazy-org@example.com"
+		orgGroupID, err := festsRepo.GetSystemGroupID(ctx, created.ID, SystemGroupOrganiser)
+		if err != nil {
+			t.Fatalf("GetSystemGroupID organiser: %v", err)
+		}
 		addReq := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+created.Slug+"/members",
-			bytes.NewReader([]byte(`{"email":"`+inviteEmail+`","name":"Lazy Organiser"}`)))
+			bytes.NewReader([]byte(`{"email":"`+inviteEmail+`","name":"Lazy Organiser","role_ids":["`+orgGroupID+`"]}`)))
 		authOwner(addReq)
 		addRec := httptest.NewRecorder()
 		r.ServeHTTP(addRec, addReq)
@@ -520,8 +539,13 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 		_, authOrg1 := seedUser("org1@example.com", "Organiser One")
 		_, authHelper1 := seedUser("helper1@example.com", "Helper One")
 
-		// Owner adds org1 (defaults to organiser group).
-		addOrgReq := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+mf.Slug+"/members", bytes.NewReader([]byte(`{"email":"org1@example.com","name":"Org One"}`)))
+		// Owner adds org1 with the explicit organiser group (empty role_ids defaults to participant).
+		mfOrgGroupID, err := festsRepo.GetSystemGroupID(ctx, mf.ID, SystemGroupOrganiser)
+		if err != nil {
+			t.Fatalf("GetSystemGroupID organiser: %v", err)
+		}
+		addOrgReq := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+mf.Slug+"/members",
+			bytes.NewReader([]byte(`{"email":"org1@example.com","name":"Org One","role_ids":["`+mfOrgGroupID+`"]}`)))
 		authOwner(addOrgReq)
 		addOrgRec := httptest.NewRecorder()
 		r.ServeHTTP(addOrgRec, addOrgReq)
@@ -541,6 +565,84 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 		}
 		var helper1Member MemberResponse
 		_ = json.Unmarshal(addHRec.Body.Bytes(), &helper1Member)
+
+		// AUD-002 regression: a narrow non-organiser member with fest.members.{add,update,remove}
+		// MUST get 403 when trying to modify self, assign organiser, demote an organiser, or remove an organiser.
+		narrowRoleReq := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+mf.Slug+"/roles",
+			bytes.NewReader([]byte(`{"name":"Member Desk","is_organiser":false,"permissions":["fest.members.add","fest.members.update","fest.members.remove"]}`)))
+		authOwner(narrowRoleReq)
+		narrowRoleRec := httptest.NewRecorder()
+		r.ServeHTTP(narrowRoleRec, narrowRoleReq)
+		if narrowRoleRec.Code != http.StatusCreated {
+			t.Fatalf("create narrow role status=%d body=%s", narrowRoleRec.Code, narrowRoleRec.Body.String())
+		}
+		var narrowRole PermissionGroup
+		_ = json.Unmarshal(narrowRoleRec.Body.Bytes(), &narrowRole)
+
+		_, authNarrow := seedUser("narrow-desk@example.com", "Narrow Desk")
+		addNarrowReq := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+mf.Slug+"/members",
+			bytes.NewReader([]byte(`{"email":"narrow-desk@example.com","name":"Narrow Desk","role_ids":["`+narrowRole.ID+`"]}`)))
+		authOwner(addNarrowReq)
+		addNarrowRec := httptest.NewRecorder()
+		r.ServeHTTP(addNarrowRec, addNarrowReq)
+		if addNarrowRec.Code != http.StatusCreated {
+			t.Fatalf("add narrow member status=%d body=%s", addNarrowRec.Code, addNarrowRec.Body.String())
+		}
+		var narrowMember MemberResponse
+		_ = json.Unmarshal(addNarrowRec.Body.Bytes(), &narrowMember)
+
+		// 1. Self-promotion to organiser -> 403
+		selfEsc := httptest.NewRequest(http.MethodPatch, "/api/v3/fests/"+mf.Slug+"/members/"+narrowMember.ID,
+			bytes.NewReader([]byte(`{"role_id":"`+mfOrgGroupID+`"}`)))
+		authNarrow(selfEsc)
+		selfEscRec := httptest.NewRecorder()
+		r.ServeHTTP(selfEscRec, selfEsc)
+		if selfEscRec.Code != http.StatusForbidden {
+			t.Fatalf("AUD-002 self-escalation status=%d, want 403 body=%s", selfEscRec.Code, selfEscRec.Body.String())
+		}
+
+		// 2. Assigning organiser to helper1 -> 403
+		assignOrg := httptest.NewRequest(http.MethodPatch, "/api/v3/fests/"+mf.Slug+"/members/"+helper1Member.ID,
+			bytes.NewReader([]byte(`{"role_id":"`+mfOrgGroupID+`"}`)))
+		authNarrow(assignOrg)
+		assignOrgRec := httptest.NewRecorder()
+		r.ServeHTTP(assignOrgRec, assignOrg)
+		if assignOrgRec.Code != http.StatusForbidden {
+			t.Fatalf("AUD-002 assign organiser status=%d, want 403 body=%s", assignOrgRec.Code, assignOrgRec.Body.String())
+		}
+
+		// 3. Adding a new member directly as organiser -> 403
+		addAsOrg := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+mf.Slug+"/members",
+			bytes.NewReader([]byte(`{"email":"evil-org@example.com","name":"Evil Org","role_ids":["`+mfOrgGroupID+`"]}`)))
+		authNarrow(addAsOrg)
+		addAsOrgRec := httptest.NewRecorder()
+		r.ServeHTTP(addAsOrgRec, addAsOrg)
+		if addAsOrgRec.Code != http.StatusForbidden {
+			t.Fatalf("AUD-002 add member as organiser status=%d, want 403 body=%s", addAsOrgRec.Code, addAsOrgRec.Body.String())
+		}
+
+		// 4. Demoting existing organiser org1 -> 403
+		mfPartGroupID, err := festsRepo.GetSystemGroupID(ctx, mf.ID, SystemGroupParticipant)
+		if err != nil {
+			t.Fatalf("GetSystemGroupID participant: %v", err)
+		}
+		demoteOrg := httptest.NewRequest(http.MethodPatch, "/api/v3/fests/"+mf.Slug+"/members/"+org1Member.ID,
+			bytes.NewReader([]byte(`{"role_id":"`+mfPartGroupID+`"}`)))
+		authNarrow(demoteOrg)
+		demoteOrgRec := httptest.NewRecorder()
+		r.ServeHTTP(demoteOrgRec, demoteOrg)
+		if demoteOrgRec.Code != http.StatusForbidden {
+			t.Fatalf("AUD-002 demote organiser status=%d, want 403 body=%s", demoteOrgRec.Code, demoteOrgRec.Body.String())
+		}
+
+		// 5. Removing existing organiser org1 -> 403
+		removeOrg := httptest.NewRequest(http.MethodDelete, "/api/v3/fests/"+mf.Slug+"/members/"+org1Member.ID, nil)
+		authNarrow(removeOrg)
+		removeOrgRec := httptest.NewRecorder()
+		r.ServeHTTP(removeOrgRec, removeOrg)
+		if removeOrgRec.Code != http.StatusForbidden {
+			t.Fatalf("AUD-002 remove organiser status=%d, want 403 body=%s", removeOrgRec.Code, removeOrgRec.Body.String())
+		}
 
 		// Organiser cannot assign the owner group to helper1 (403).
 		escReq := httptest.NewRequest(http.MethodPatch, "/api/v3/fests/"+mf.Slug+"/members/"+helper1Member.ID,

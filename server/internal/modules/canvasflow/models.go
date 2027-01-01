@@ -50,6 +50,7 @@ var (
 	ErrConnectionNotFound = errors.New("canvasflow connection not found")
 	ErrNeedsReconnect     = errors.New("canvasflow connection needs to be reconnected")
 	ErrFormNotFound       = errors.New("canvasflow form not found")
+	ErrInvalidEvent       = errors.New("event does not belong to this fest")
 	ErrResponseNotFound   = errors.New("canvasflow response not found")
 	ErrForbidden          = errors.New("insufficient permissions for canvasflow operation")
 	ErrInvalidScope       = errors.New("scope must be fest or user")

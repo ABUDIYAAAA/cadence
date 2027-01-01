@@ -149,6 +149,20 @@ func (s *Service) ListForms(ctx context.Context, festSlug, userID string, eventI
 	return forms, nil
 }
 
+func (s *Service) validateEventInFest(ctx context.Context, festID string, eventID *string) error {
+	if eventID == nil || strings.TrimSpace(*eventID) == "" {
+		return nil
+	}
+	if s.hooks.EventBelongsToFest == nil {
+		return ErrInvalidEvent
+	}
+	ok, err := s.hooks.EventBelongsToFest(ctx, festID, strings.TrimSpace(*eventID))
+	if err != nil || !ok {
+		return ErrInvalidEvent
+	}
+	return nil
+}
+
 func (s *Service) CreateOrAttachForm(ctx context.Context, festSlug, userID string, req CreateOrAttachFormRequest) (*Form, error) {
 	if !s.IsConfigured() {
 		return nil, ErrNotConfigured
@@ -158,6 +172,9 @@ func (s *Service) CreateOrAttachForm(ctx context.Context, festSlug, userID strin
 		return nil, err
 	}
 	if err := validateFormConfig(req.Purpose, req.AccessMode, req.AutoSyncAction); err != nil {
+		return nil, err
+	}
+	if err := s.validateEventInFest(ctx, fest.ID, req.EventID); err != nil {
 		return nil, err
 	}
 	conn, err := s.resolveConnectionForFest(ctx, fest.ID, userID, req.ConnectionID)
@@ -278,6 +295,9 @@ func (s *Service) UpdateForm(ctx context.Context, festSlug, formID, userID strin
 		if strings.TrimSpace(*req.EventID) == "" {
 			existing.EventID = nil
 		} else {
+			if err := s.validateEventInFest(ctx, fest.ID, req.EventID); err != nil {
+				return nil, err
+			}
 			existing.EventID = req.EventID
 		}
 	}

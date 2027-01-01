@@ -40,10 +40,17 @@ func (r *Repository) GetEventCapacityInfo(ctx context.Context, festID, eventID s
 
 // UpsertSoloRegistrationFromImport creates (or leaves existing) a solo event registration with
 // explicit status ('confirmed' or 'waitlisted') for an imported CanvasFlow response.
-func (r *Repository) UpsertSoloRegistrationFromImport(ctx context.Context, eventID string, userID *string, email, status string) error {
+func (r *Repository) UpsertSoloRegistrationFromImport(ctx context.Context, festID, eventID string, userID *string, email, status string) error {
 	normEmail := strings.ToLower(strings.TrimSpace(email))
 	if normEmail == "" {
 		return errors.New("email is required")
+	}
+	belongs, err := r.EventBelongsToFest(ctx, festID, eventID)
+	if err != nil {
+		return err
+	}
+	if !belongs {
+		return ErrEventNotFound
 	}
 	if status != "confirmed" && status != "waitlisted" {
 		status = "confirmed"
@@ -67,7 +74,7 @@ func (r *Repository) UpsertSoloRegistrationFromImport(ctx context.Context, event
 		return nil
 	}
 
-	_, err := r.db.Exec(ctx, `
+	_, err = r.db.Exec(ctx, `
 		INSERT INTO event_registrations (event_id, user_id, email, status)
 		VALUES ($1::uuid, $2::uuid, $3, $4)
 	`, eventID, userID, normEmail, status)

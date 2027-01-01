@@ -258,12 +258,30 @@ func (r *Repository) addSingleEventUser(
 	}
 }
 
+// EventBelongsToFest reports whether eventID belongs to festID.
+func (r *Repository) EventBelongsToFest(ctx context.Context, festID, eventID string) (bool, error) {
+	var exists bool
+	if err := r.db.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM events WHERE id = $1::uuid AND fest_id = $2::uuid)
+	`, eventID, festID).Scan(&exists); err != nil {
+		return false, fmt.Errorf("check event belongs to fest: %w", err)
+	}
+	return exists, nil
+}
+
 // UpsertAllowlistUserFromImport idempotently adds a user (or pending email) to event_allowed_users
-// from an external import / CanvasFlow auto-sync hook.
-func (r *Repository) UpsertAllowlistUserFromImport(ctx context.Context, eventID string, resolvedUID *string, email string) error {
+// from an external import / CanvasFlow auto-sync hook, strictly scoped to festID.
+func (r *Repository) UpsertAllowlistUserFromImport(ctx context.Context, festID, eventID string, resolvedUID *string, email string) error {
 	norm := strings.ToLower(strings.TrimSpace(email))
 	if norm == "" {
 		return errors.New("email is required")
+	}
+	belongs, err := r.EventBelongsToFest(ctx, festID, eventID)
+	if err != nil {
+		return err
+	}
+	if !belongs {
+		return ErrEventNotFound
 	}
 	var exists bool
 	if err := r.db.QueryRow(ctx, `

@@ -105,15 +105,77 @@ func (r *Repository) ListMembers(ctx context.Context, festID string, limit, offs
 	return out, nil
 }
 
+// GetSystemGroupID returns the ID of a built-in system permission group (e.g. participant, judge)
+// belonging to festID.
+func (r *Repository) GetSystemGroupID(ctx context.Context, festID, groupName string) (string, error) {
+	var id string
+	err := r.db.QueryRow(ctx, `
+		SELECT id::text
+		FROM fest_permission_groups
+		WHERE fest_id = $1::uuid AND is_system = TRUE AND name = $2
+		LIMIT 1
+	`, festID, groupName).Scan(&id)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", ErrInvalidGroup
+		}
+		return "", fmt.Errorf("lookup system group %q: %w", groupName, err)
+	}
+	return id, nil
+}
+
+// ensureCallerDominatesMemberRolesTx verifies that a non-owner caller dominates every role
+// currently assigned to targetMemberID (preventing lower-privileged roles from demoting or removing superiors).
+func ensureCallerDominatesMemberRolesTx(ctx context.Context, tx pgx.Tx, memberID string, caller *MemberAccess) error {
+	if caller == nil || caller.IsOwner {
+		return nil
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT g.id, g.is_organiser
+		FROM fest_member_groups mg
+		JOIN fest_permission_groups g ON g.id = mg.group_id
+		WHERE mg.member_id = $1
+	`, memberID)
+	if err != nil {
+		return fmt.Errorf("load target member roles: %w", err)
+	}
+	type roleRef struct {
+		id          string
+		isOrganiser bool
+	}
+	var refs []roleRef
+	for rows.Next() {
+		var ref roleRef
+		if err := rows.Scan(&ref.id, &ref.isOrganiser); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan target member role: %w", err)
+		}
+		refs = append(refs, ref)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("iterate target member roles: %w", err)
+	}
+	rows.Close()
+
+	for _, ref := range refs {
+		if err := ensureCallerDominatesRoleTx(ctx, tx, ref.id, ref.isOrganiser, caller); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // AddMemberByEmail adds a user (or creates a lazy pending invite if they haven't logged in yet),
-// assigns the specified groupIDs (defaulting to the fest's organiser group if empty), and audits it.
-// Assigning the system owner group is rejected.
+// assigns the specified groupIDs (defaulting strictly to the least-privilege participant group if empty),
+// enforces caller role dominance for non-owners, and audits it. Assigning the system owner group is rejected.
 func (r *Repository) AddMemberByEmail(
 	ctx context.Context,
 	fest *Fest,
 	email string,
 	invitedName *string,
 	groupIDs []string,
+	caller *MemberAccess,
 ) (*Member, error) {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
@@ -135,28 +197,25 @@ func (r *Repository) AddMemberByEmail(
 		return nil, fmt.Errorf("lookup user by email: %w", err)
 	}
 
-	// Default to organiser group (or first non-owner organiser role) if no groups were supplied.
+	// Least-privilege default: assign the non-organiser participant system group when no groups are supplied.
 	if len(groupIDs) == 0 {
-		var orgGroupID string
-		err := tx.QueryRow(ctx, `
-			SELECT id FROM fest_permission_groups
-			WHERE fest_id = $1
-			  AND NOT (is_system = TRUE AND name = $2)
-			ORDER BY (name = $3) DESC, is_organiser DESC, created_at ASC
-			LIMIT 1
-		`, fest.ID, SystemGroupOwner, SystemGroupOrganiser).Scan(&orgGroupID)
+		participantGroupID, err := r.GetSystemGroupID(ctx, fest.ID, SystemGroupParticipant)
 		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return nil, ErrInvalidGroup
-			}
-			return nil, fmt.Errorf("lookup default organiser group: %w", err)
+			return nil, err
 		}
-		groupIDs = []string{orgGroupID}
+		groupIDs = []string{participantGroupID}
 	}
 
 	groups, err := validateAssignableGroupsTx(ctx, tx, fest.ID, groupIDs)
 	if err != nil {
 		return nil, err
+	}
+	if caller != nil && !caller.IsOwner {
+		for _, g := range groups {
+			if err := ensureCallerDominatesRoleTx(ctx, tx, g.ID, g.IsOrganiser, caller); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	var m Member
@@ -212,13 +271,18 @@ func (r *Repository) AddMemberByEmail(
 	return &m, nil
 }
 
-// UpdateMemberGroups replaces a non-owner member's assigned groups atomically.
-func (r *Repository) UpdateMemberGroups(ctx context.Context, fest *Fest, memberID string, groupIDs []string) (*Member, error) {
+// UpdateMemberGroups replaces a non-owner member's assigned groups atomically,
+// forbidding self-modification and enforcing caller role dominance on both current and target roles.
+func (r *Repository) UpdateMemberGroups(ctx context.Context, fest *Fest, memberID string, groupIDs []string, caller *MemberAccess) (*Member, error) {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin update member groups tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	if caller != nil && !caller.IsOwner && caller.MemberID != "" && memberID == caller.MemberID {
+		return nil, ErrPrivilegeEscalation
+	}
 
 	var m Member
 	err = tx.QueryRow(ctx, `
@@ -237,10 +301,20 @@ func (r *Repository) UpdateMemberGroups(ctx context.Context, fest *Fest, memberI
 	if m.UserID != nil && *m.UserID == fest.OwnerID {
 		return nil, ErrCannotModifyOwner
 	}
+	if err := ensureCallerDominatesMemberRolesTx(ctx, tx, m.ID, caller); err != nil {
+		return nil, err
+	}
 
 	groups, err := validateAssignableGroupsTx(ctx, tx, fest.ID, groupIDs)
 	if err != nil {
 		return nil, err
+	}
+	if caller != nil && !caller.IsOwner {
+		for _, g := range groups {
+			if err := ensureCallerDominatesRoleTx(ctx, tx, g.ID, g.IsOrganiser, caller); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	if _, err := tx.Exec(ctx, `DELETE FROM fest_member_groups WHERE member_id = $1`, m.ID); err != nil {
@@ -300,7 +374,7 @@ type BulkAddResult struct {
 
 // BulkAddMembers inserts valid non-duplicate members in a single transaction, skipping
 // already-added emails and reporting per-row errors without failing the entire batch.
-func (r *Repository) BulkAddMembers(ctx context.Context, fest *Fest, rows []BulkAddRow, preErrors []BulkAddMemberError) (*BulkAddResult, error) {
+func (r *Repository) BulkAddMembers(ctx context.Context, fest *Fest, rows []BulkAddRow, preErrors []BulkAddMemberError, caller *MemberAccess) (*BulkAddResult, error) {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin bulk add tx: %w", err)
@@ -313,7 +387,7 @@ func (r *Repository) BulkAddMembers(ctx context.Context, fest *Fest, rows []Bulk
 		return nil, fmt.Errorf("load fest groups: %w", err)
 	}
 	groupByID := make(map[string]PermissionGroup)
-	var defaultOrganiserGroup *PermissionGroup
+	var defaultParticipantGroup *PermissionGroup
 	for gRows.Next() {
 		var g PermissionGroup
 		g.FestID = fest.ID
@@ -322,9 +396,9 @@ func (r *Repository) BulkAddMembers(ctx context.Context, fest *Fest, rows []Bulk
 			return nil, fmt.Errorf("scan fest group: %w", err)
 		}
 		groupByID[g.ID] = g
-		if g.IsSystem && g.Name == SystemGroupOrganiser {
+		if g.IsSystem && g.Name == SystemGroupParticipant {
 			cp := g
-			defaultOrganiserGroup = &cp
+			defaultParticipantGroup = &cp
 		}
 	}
 	gRows.Close()
@@ -385,11 +459,11 @@ func (r *Repository) BulkAddMembers(ctx context.Context, fest *Fest, rows []Bulk
 
 		assigned := make([]PermissionGroup, 0)
 		if len(row.GroupIDs) == 0 {
-			if defaultOrganiserGroup == nil {
-				res.Errors = append(res.Errors, BulkAddMemberError{Index: row.Index, Email: row.Email, Reason: "default organiser group not found"})
+			if defaultParticipantGroup == nil {
+				res.Errors = append(res.Errors, BulkAddMemberError{Index: row.Index, Email: row.Email, Reason: "default participant group not found"})
 				continue
 			}
-			assigned = append(assigned, *defaultOrganiserGroup)
+			assigned = append(assigned, *defaultParticipantGroup)
 		} else {
 			uniqueIDs := dedupeStrings(row.GroupIDs)
 			if len(uniqueIDs) > 1 {
@@ -412,6 +486,19 @@ func (r *Repository) BulkAddMembers(ctx context.Context, fest *Fest, rows []Bulk
 			if invalidReason != "" {
 				res.Errors = append(res.Errors, BulkAddMemberError{Index: row.Index, Email: row.Email, Reason: invalidReason})
 				continue
+			}
+			if caller != nil && !caller.IsOwner {
+				denied := false
+				for _, g := range assigned {
+					if err := ensureCallerDominatesRoleTx(ctx, tx, g.ID, g.IsOrganiser, caller); err != nil {
+						res.Errors = append(res.Errors, BulkAddMemberError{Index: row.Index, Email: row.Email, Reason: ErrPrivilegeEscalation.Error()})
+						denied = true
+						break
+					}
+				}
+				if denied {
+					continue
+				}
 			}
 		}
 
@@ -648,8 +735,8 @@ func validateAssignableGroupsTx(ctx context.Context, tx pgx.Tx, festID string, g
 	return groups, nil
 }
 
-// RemoveMember removes a non-owner member from a fest and audits the removal.
-func (r *Repository) RemoveMember(ctx context.Context, fest *Fest, memberID string) error {
+// RemoveMember removes a non-owner member from a fest (enforcing caller role dominance) and audits the removal.
+func (r *Repository) RemoveMember(ctx context.Context, fest *Fest, memberID string, caller *MemberAccess) error {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin remove member tx: %w", err)
@@ -680,6 +767,9 @@ func (r *Repository) RemoveMember(ctx context.Context, fest *Fest, memberID stri
 	}
 	if targetUserID != nil && *targetUserID == liveOwnerID {
 		return ErrCannotRemoveOwner
+	}
+	if err := ensureCallerDominatesMemberRolesTx(ctx, tx, memberID, caller); err != nil {
+		return err
 	}
 
 	if _, err := tx.Exec(ctx, `DELETE FROM fest_members WHERE id = $1 AND fest_id = $2`, memberID, fest.ID); err != nil {

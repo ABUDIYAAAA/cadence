@@ -271,3 +271,33 @@ func TestExecuteAutoSyncHook_MissingHooksFailExplicitly(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateEventInFest_RejectsCrossTenantAndNilHook(t *testing.T) {
+	evID := "event-in-fest-b"
+
+	// Fails closed when hook is nil.
+	nilHookSvc := &Service{}
+	if err := nilHookSvc.validateEventInFest(context.Background(), "fest-a", &evID); !errors.Is(err, ErrInvalidEvent) {
+		t.Fatalf("expected ErrInvalidEvent when EventBelongsToFest is nil, got %v", err)
+	}
+
+	// Allows nil/blank eventID (fest-level form).
+	if err := nilHookSvc.validateEventInFest(context.Background(), "fest-a", nil); err != nil {
+		t.Fatalf("expected nil for fest-level form, got %v", err)
+	}
+
+	// Rejects event belonging to another fest.
+	svc := &Service{
+		hooks: AutoSyncHooks{
+			EventBelongsToFest: func(_ context.Context, festID, eventID string) (bool, error) {
+				return festID == "fest-b" && eventID == "event-in-fest-b", nil
+			},
+		},
+	}
+	if err := svc.validateEventInFest(context.Background(), "fest-a", &evID); !errors.Is(err, ErrInvalidEvent) {
+		t.Fatalf("AUD-003: expected ErrInvalidEvent for cross-tenant event_id, got %v", err)
+	}
+	if err := svc.validateEventInFest(context.Background(), "fest-b", &evID); err != nil {
+		t.Fatalf("expected valid same-fest event_id to pass, got %v", err)
+	}
+}

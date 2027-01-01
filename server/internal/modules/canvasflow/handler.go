@@ -549,6 +549,8 @@ func writeError(w http.ResponseWriter, err error) {
 		utils.ErrorJSON(w, http.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, fests.ErrFestNotFound), errors.Is(err, ErrConnectionNotFound), errors.Is(err, ErrFormNotFound), errors.Is(err, ErrResponseNotFound):
 		utils.ErrorJSON(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, ErrInvalidEvent):
+		utils.ErrorJSON(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, fests.ErrForbidden), errors.Is(err, ErrForbidden):
 		utils.ErrorJSON(w, http.StatusForbidden, err.Error())
 	case errors.Is(err, ErrSignInRequired):

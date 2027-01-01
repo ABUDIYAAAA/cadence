@@ -34,6 +34,7 @@ type AutoSyncHooks struct {
 	AddEventUser         func(ctx context.Context, festID, eventID, actorUserID, email, name string) (resolvedUserID *string, err error)
 	RegisterEvent        func(ctx context.Context, festID, eventID, actorUserID, email, name string) (resolvedUserID *string, err error)
 	FestSlugByID         func(ctx context.Context, festID string) (string, error)
+	EventBelongsToFest   func(ctx context.Context, festID, eventID string) (bool, error)
 	IsEventOrganiser     func(ctx context.Context, festID, eventID, userID string) (bool, error)
 	GetEventCapacity     func(ctx context.Context, festID, eventID string) (*EventCapacitySnapshot, error)
 	RegisterSoloWithMode func(ctx context.Context, festID, eventID, actorUserID, email, name, status string) (resolvedUserID *string, err error)

@@ -401,7 +401,7 @@ func (s *Service) ListMembers(ctx context.Context, slug, userID string, limit, o
 
 // AddMember adds a user by email (binding immediately or creating a pending invite).
 func (s *Service) AddMember(ctx context.Context, slug, userID string, req AddMemberRequest) (*Member, error) {
-	fest, _, err := s.authorize(ctx, slug, userID, PermFestMembersAdd)
+	fest, access, err := s.authorize(ctx, slug, userID, PermFestMembersAdd)
 	if err != nil {
 		return nil, err
 	}
@@ -425,12 +425,12 @@ func (s *Service) AddMember(ctx context.Context, slug, userID string, req AddMem
 	if err != nil {
 		return nil, err
 	}
-	return s.repo.AddMemberByEmail(ctx, fest, parsed.Address, invitedName, roleIDs)
+	return s.repo.AddMemberByEmail(ctx, fest, parsed.Address, invitedName, roleIDs, access)
 }
 
 // UpdateMemberRoles replaces a non-owner member's assigned role (single role per member).
 func (s *Service) UpdateMemberRoles(ctx context.Context, slug, memberID, userID string, req UpdateMemberRolesRequest) (*Member, error) {
-	fest, _, err := s.authorize(ctx, slug, userID, PermFestMembersUpdate)
+	fest, access, err := s.authorize(ctx, slug, userID, PermFestMembersUpdate)
 	if err != nil {
 		return nil, err
 	}
@@ -441,12 +441,12 @@ func (s *Service) UpdateMemberRoles(ctx context.Context, slug, memberID, userID 
 	if len(roleIDs) == 0 {
 		return nil, ErrEmptyRoles
 	}
-	return s.repo.UpdateMemberGroups(ctx, fest, memberID, roleIDs)
+	return s.repo.UpdateMemberGroups(ctx, fest, memberID, roleIDs, access)
 }
 
 // BulkAddMembers validates and bulk-adds members (emails, names, role_id) with per-row results.
 func (s *Service) BulkAddMembers(ctx context.Context, slug, userID string, req BulkAddMembersRequest) (*BulkAddResult, error) {
-	fest, _, err := s.authorize(ctx, slug, userID, PermFestMembersAdd)
+	fest, access, err := s.authorize(ctx, slug, userID, PermFestMembersAdd)
 	if err != nil {
 		return nil, err
 	}
@@ -496,7 +496,7 @@ func (s *Service) BulkAddMembers(ctx context.Context, slug, userID string, req B
 		})
 	}
 
-	return s.repo.BulkAddMembers(ctx, fest, validRows, preErrors)
+	return s.repo.BulkAddMembers(ctx, fest, validRows, preErrors, access)
 }
 
 func resolveSingleRoleIDs(single *string, roleIDs, groupIDs []string) ([]string, error) {
@@ -537,11 +537,11 @@ func (s *Service) TransferOwnership(ctx context.Context, slug, currentOwnerID, t
 
 // RemoveMember removes a non-owner member from a fest.
 func (s *Service) RemoveMember(ctx context.Context, slug, memberID, userID string) error {
-	fest, _, err := s.authorize(ctx, slug, userID, PermFestMembersRemove)
+	fest, access, err := s.authorize(ctx, slug, userID, PermFestMembersRemove)
 	if err != nil {
 		return err
 	}
-	return s.repo.RemoveMember(ctx, fest, memberID)
+	return s.repo.RemoveMember(ctx, fest, memberID, access)
 }
 
 // ClaimPendingMemberships binds pending email invites to userID on Kael sign-in.

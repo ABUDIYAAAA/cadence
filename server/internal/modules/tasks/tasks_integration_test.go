@@ -102,7 +102,7 @@ func TestTasksModule_FullStackWithTestcontainers(t *testing.T) {
 
 	addMember := func(email, roleName string) fests.MemberResponse {
 		req := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+fest.Slug+"/members",
-			bytes.NewReader([]byte(`{"email":"`+email+`","role_id":"`+roleByName[roleName]+`"}`)))
+			bytes.NewReader([]byte(`{"email":"`+email+`","name":"`+roleName+`","role_id":"`+roleByName[roleName]+`"}`)))
 		authOwner(req)
 		rec := httptest.NewRecorder()
 		r.ServeHTTP(rec, req)

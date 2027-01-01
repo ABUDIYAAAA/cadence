@@ -189,9 +189,10 @@ func TestEventsSponsorsTeams_FullStackWithTestcontainers(t *testing.T) {
 
 	// Add organiser & participant members.
 	addMember := func(email, roleID string) fests.MemberResponse {
-		payload := `{"email":"` + email + `"}`
+		name := strings.Split(email, "@")[0]
+		payload := `{"email":"` + email + `","name":"` + name + `"}`
 		if roleID != "" {
-			payload = `{"email":"` + email + `","role_id":"` + roleID + `"}`
+			payload = `{"email":"` + email + `","name":"` + name + `","role_id":"` + roleID + `"}`
 		}
 		req := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+fest.Slug+"/members", bytes.NewReader([]byte(payload)))
 		authOwner(req)
@@ -1046,6 +1047,15 @@ func TestEventsSponsorsTeams_FullStackWithTestcontainers(t *testing.T) {
 		if patchARec.Code != http.StatusOK {
 			t.Fatalf("event organiser PATCH evA status=%d body=%s", patchARec.Code, patchARec.Body.String())
 		}
+		// Ensure fest owner publishes evA so participants can register below (in case event-level publish routes to approval).
+		pubA := httptest.NewRequest(http.MethodPatch, "/api/v3/fests/"+fest.Slug+"/events/"+evA.Slug,
+			bytes.NewReader([]byte(`{"status":"published","visibility":"public"}`)))
+		authOwner(pubA)
+		pubARec := httptest.NewRecorder()
+		r.ServeHTTP(pubARec, pubA)
+		if pubARec.Code != http.StatusOK {
+			t.Fatalf("owner publish evA status=%d body=%s", pubARec.Code, pubARec.Body.String())
+		}
 
 		prefA := httptest.NewRequest(http.MethodPatch, "/api/v3/fests/"+fest.Slug+"/events/"+evA.Slug+"/preferences",
 			bytes.NewReader([]byte(`{"waitlist_promotion_mode":"auto_fifo"}`)))
@@ -1065,14 +1075,21 @@ func TestEventsSponsorsTeams_FullStackWithTestcontainers(t *testing.T) {
 			t.Fatalf("expected 403 for event organiser deleting evA, got %d", delARec.Code)
 		}
 
-		// 3. CANNOT add another event organiser on evA (403).
+		// 3. CAN add a co-organiser on evA (201), then remove so part1 can register as participant below.
 		addOtherEO := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+fest.Slug+"/events/"+evA.Slug+"/organisers",
 			bytes.NewReader([]byte(`{"member_id":"`+part1Member.ID+`"}`)))
 		authEvOrg(addOtherEO)
 		addOtherEORec := httptest.NewRecorder()
 		r.ServeHTTP(addOtherEORec, addOtherEO)
-		if addOtherEORec.Code != http.StatusForbidden {
-			t.Fatalf("expected 403 for event organiser adding another event organiser, got %d", addOtherEORec.Code)
+		if addOtherEORec.Code != http.StatusCreated {
+			t.Fatalf("expected 201 for event organiser adding a co-organiser, got %d", addOtherEORec.Code)
+		}
+		rmOtherEO := httptest.NewRequest(http.MethodDelete, "/api/v3/fests/"+fest.Slug+"/events/"+evA.Slug+"/organisers/"+part1Member.ID, nil)
+		authOwner(rmOtherEO)
+		rmOtherEORec := httptest.NewRecorder()
+		r.ServeHTTP(rmOtherEORec, rmOtherEO)
+		if rmOtherEORec.Code != http.StatusOK {
+			t.Fatalf("expected 200 removing temporary co-organiser, got %d", rmOtherEORec.Code)
 		}
 
 		// 4. CANNOT edit evB (403).

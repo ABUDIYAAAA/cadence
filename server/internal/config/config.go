@@ -33,16 +33,6 @@ type Config struct {
 	WSMaxConnsPerUser int           `env:"WS_MAX_CONNS_PER_USER" envDefault:"3"`
 	WSTicketTTL       time.Duration `env:"WS_TICKET_TTL" envDefault:"30s"`
 
-	// SMTP Settings (only initialized when MAIL_ENABLED=true)
-	MailEnabled   bool   `env:"MAIL_ENABLED" envDefault:"false"`
-	SMTPHost      string `env:"SMTP_HOST"`
-	SMTPPort      int    `env:"SMTP_PORT" envDefault:"1025"`
-	SMTPUsername  string `env:"SMTP_USERNAME"`
-	SMTPPassword  string `env:"SMTP_PASSWORD"`
-	SMTPFromEmail string `env:"SMTP_FROM_EMAIL"`
-	SMTPFromName  string `env:"SMTP_FROM_NAME"`
-	SMTPSSL       bool   `env:"SMTP_SSL"`
-
 	// JWT Settings (Cadence-owned access tokens; refresh tokens are opaque random strings hashed with SHA-256)
 	JWTAccessSecret     string        `env:"JWT_ACCESS_SECRET,required"`
 	JWTAccessExpiry     time.Duration `env:"JWT_ACCESS_EXPIRY,required"`
@@ -71,9 +61,6 @@ type Config struct {
 
 	// Event-day shared per-IP ceiling for unauthenticated traffic behind campus NAT.
 	CampusIPRateLimit int64 `env:"CAMPUS_IP_RATE_LIMIT" envDefault:"30000"`
-
-	// Background workers that send queued emails. Raise if SMTP allows.
-	MailWorkers int `env:"MAIL_WORKERS" envDefault:"8"`
 
 	// Transactional Outbox & Standalone Worker Process
 	OutboxPollInterval time.Duration `env:"OUTBOX_POLL_INTERVAL" envDefault:"500ms"`

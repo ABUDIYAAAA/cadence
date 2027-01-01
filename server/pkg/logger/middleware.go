@@ -1,7 +1,10 @@
 package logger
 
 import (
+	"bufio"
+	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"time"
 
@@ -12,6 +15,29 @@ type responseWriterWrapper struct {
 	http.ResponseWriter
 	statusCode int
 	bytes      int
+}
+
+var (
+	_ http.Hijacker = (*responseWriterWrapper)(nil)
+	_ http.Flusher  = (*responseWriterWrapper)(nil)
+)
+
+func (rw *responseWriterWrapper) Unwrap() http.ResponseWriter {
+	return rw.ResponseWriter
+}
+
+func (rw *responseWriterWrapper) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	h, ok := rw.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, fmt.Errorf("logger: %w: underlying ResponseWriter does not implement http.Hijacker", http.ErrNotSupported)
+	}
+	return h.Hijack()
+}
+
+func (rw *responseWriterWrapper) Flush() {
+	if f, ok := rw.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
 }
 
 func (rw *responseWriterWrapper) WriteHeader(code int) {

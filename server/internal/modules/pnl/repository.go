@@ -257,7 +257,7 @@ func (r *Repository) UpsertTaskEntry(
 			incurred_by_member_id, incurred_at, reimbursement_status, created_by
 		)
 		VALUES ($1, $2::uuid, $3, $4, 'tasks', $5, $6, $7, $8, $9, $10, $11, $12)
-		ON CONFLICT (task_id) WHERE task_id IS NOT NULL
+		ON CONFLICT (task_id) WHERE task_id IS NOT NULL AND category = 'tasks'
 		DO UPDATE SET
 			entry_type = EXCLUDED.entry_type,
 			title = EXCLUDED.title,

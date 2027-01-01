@@ -355,31 +355,48 @@ func TestVerifySubmissionOwnership_BlocksCrossUser(t *testing.T) {
 	team1 := "t:" + tid1
 
 	// Public forms allow confirmation (handler strips all PII/notes).
-	if err := verifySubmissionOwnership(AccessModePublic, "", &userA); err != nil {
+	if err := verifySubmissionOwnership(AccessModePublic, "", &userA, nil); err != nil {
 		t.Fatalf("expected public form confirmation to be allowed, got %v", err)
 	}
 
 	// Signed-in and organisers forms reject User B confirming User A's response.
 	for _, mode := range []string{AccessModeSignedIn, AccessModeOrganisers} {
-		if err := verifySubmissionOwnership(mode, uidB, &userA); !errors.Is(err, ErrForbidden) {
+		if err := verifySubmissionOwnership(mode, uidB, &userA, nil); !errors.Is(err, ErrForbidden) {
 			t.Fatalf("AUD-005: expected ErrForbidden for user-b confirming user-a on %s, got %v", mode, err)
 		}
-		if err := verifySubmissionOwnership(mode, uidA, &userA); err != nil {
+		if err := verifySubmissionOwnership(mode, uidA, &userA, nil); err != nil {
 			t.Fatalf("expected owner of response to succeed on %s, got %v", mode, err)
 		}
-		if err := verifySubmissionOwnership(mode, uidB, nil); !errors.Is(err, ErrForbidden) {
+		if err := verifySubmissionOwnership(mode, uidB, nil, nil); !errors.Is(err, ErrForbidden) {
 			t.Fatalf("expected missing external_id to be rejected on %s, got %v", mode, err)
 		}
 	}
 
-	// Team form rejects unauthenticated and unrelated user-id externalIDs, allows team-scoped externalIDs.
-	if err := verifySubmissionOwnership(AccessModeTeam, "", &team1); !errors.Is(err, ErrSignInRequired) {
+	// Team form rejects unauthenticated, unrelated user-id externalIDs, nil checker, and non-team members.
+	if err := verifySubmissionOwnership(AccessModeTeam, "", &team1, nil); !errors.Is(err, ErrSignInRequired) {
 		t.Fatalf("expected ErrSignInRequired for unauthenticated team form confirm, got %v", err)
 	}
-	if err := verifySubmissionOwnership(AccessModeTeam, uidB, &userA); !errors.Is(err, ErrForbidden) {
+	if err := verifySubmissionOwnership(AccessModeTeam, uidB, &userA, nil); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("expected ErrForbidden for user-b confirming user-a on team form, got %v", err)
 	}
-	if err := verifySubmissionOwnership(AccessModeTeam, uidB, &team1); err != nil {
-		t.Fatalf("expected team-scoped externalID to pass on team form, got %v", err)
+	if err := verifySubmissionOwnership(AccessModeTeam, uidB, &team1, nil); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("P2-008: expected ErrForbidden when team membership checker is nil, got %v", err)
+	}
+	denyTeam := func(teamID string) (bool, error) {
+		return false, nil
+	}
+	if err := verifySubmissionOwnership(AccessModeTeam, uidB, &team1, denyTeam); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("P2-008: expected ErrForbidden for non-member confirming team-1 submission, got %v", err)
+	}
+	allowTeam := func(teamID string) (bool, error) {
+		return teamID == tid1, nil
+	}
+	if err := verifySubmissionOwnership(AccessModeTeam, uidA, &team1, allowTeam); err != nil {
+		t.Fatalf("expected team member to confirm team-1 submission, got %v", err)
+	}
+	boom := errors.New("db error")
+	errTeam := func(string) (bool, error) { return false, boom }
+	if err := verifySubmissionOwnership(AccessModeTeam, uidA, &team1, errTeam); !errors.Is(err, boom) {
+		t.Fatalf("expected membership lookup error to propagate, got %v", err)
 	}
 }

@@ -272,8 +272,9 @@ func (r *Repository) UpsertScorecardWithSource(
 	totalScore float64,
 	explicitDuration *int,
 	scores []ComputedCriterionScore,
+	overrideLocked bool,
 ) (*Scorecard, error) {
-	sc, err := r.UpsertScorecard(ctx, festID, eventID, roundID, panelID, panelEntryID, judgeUserID, status, notes, totalScore, explicitDuration, scores)
+	sc, err := r.upsertScorecardTx(ctx, festID, eventID, roundID, panelID, panelEntryID, judgeUserID, status, notes, totalScore, explicitDuration, scores, overrideLocked)
 	if err != nil {
 		return nil, err
 	}
@@ -294,6 +295,9 @@ func (s *Service) ImportScoresCSV(ctx context.Context, festSlug, eventSlug, roun
 	round, err := s.repo.GetRoundByID(ctx, ev.ID, roundID)
 	if err != nil {
 		return nil, err
+	}
+	if round.Status != RoundStatusActive {
+		return nil, ErrRoundNotActive
 	}
 	if opts.OverrideLocked {
 		if _, _, permErr := s.festsSvc.Authorize(ctx, festSlug, actorID, fests.PermFestJudgingManage); permErr != nil {
@@ -368,6 +372,14 @@ func (s *Service) ImportScoresCSV(ctx context.Context, festSlug, eventSlug, roun
 				res.Errors = append(res.Errors, UnmatchedImportRow{Row: row.RowNumber, Value: row.JudgeKey, Reason: "unknown judge email or user_id"})
 				continue
 			}
+			onPanel, jpErr := s.repo.IsJudgeOnPanel(ctx, pe.PanelID, targetJudgeID)
+			if jpErr != nil {
+				return nil, jpErr
+			}
+			if !onPanel {
+				res.Errors = append(res.Errors, UnmatchedImportRow{Row: row.RowNumber, Value: row.JudgeKey, Reason: "judge is not assigned to this entry's panel"})
+				continue
+			}
 		}
 
 		existing, err := s.repo.GetExistingCriterionScores(ctx, pe.ID, targetJudgeID)
@@ -382,13 +394,19 @@ func (s *Service) ImportScoresCSV(ctx context.Context, festSlug, eventSlug, roun
 
 		if _, err := s.repo.UpsertScorecardWithSource(
 			ctx, fest.ID, ev.ID, roundID, pe.PanelID, pe.ID, targetJudgeID,
-			ScorecardSourceCSVUpload, status, "", total, nil, computed,
+			ScorecardSourceCSVUpload, status, "", total, nil, computed, opts.OverrideLocked,
 		); err != nil {
 			return nil, err
 		}
 		res.ImportedCount++
 		if status == ScorecardStatusSubmitted {
 			res.SubmittedCount++
+			if autoLocked, lockErr := s.repo.CheckAndAutoLockPanelEntry(ctx, pe.PanelID, pe.ID); lockErr == nil && autoLocked {
+				s.recordAudit(ctx, fest.ID, actorID, pkgAudit.ActionJudgingScoresLocked, pkgAudit.TargetJudgingLock, pe.ID,
+					fmt.Sprintf("Auto-locked entry %s after all panel judges submitted scores", pe.ID),
+					pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, RoundID: roundID, PanelID: pe.PanelID, EntityID: pe.ID, Scope: "entry", Details: map[string]any{"reason": LockReasonAllJudgesSubmitted}},
+				)
+			}
 		} else {
 			res.DraftCount++
 		}

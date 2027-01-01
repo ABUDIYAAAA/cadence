@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"log"
 	"log/slog"
@@ -76,6 +77,7 @@ func main() {
 	}
 	defer func() { _ = auditBroker.Close() }()
 
+	var mediaUpdaters map[string]media.ImageUpdater
 	mediaBroker, err := amqpqueue.NewAMQPBroker(amqpqueue.Config{
 		URL:            cfg.RabbitMQURL,
 		QueueName:      media.QueueName,
@@ -85,6 +87,35 @@ func main() {
 		MaxRetries:     amqpqueue.DefaultMaxRetries,
 		PublishTimeout: 5 * time.Second,
 		Logger:         appLogger.With(slog.String("component", "media_amqp")),
+		OnTerminalFailure: func(cbCtx context.Context, msg amqpqueue.Delivery, _ error, _ bool) {
+			var job media.FestLogoJob
+			if err := json.Unmarshal(msg.Body, &job); err != nil {
+				return
+			}
+			kind := job.Kind
+			if kind == "" {
+				kind = media.KindFestLogo
+			}
+			updater, ok := mediaUpdaters[kind]
+			if !ok || updater == nil {
+				return
+			}
+			entityID := job.EntityID
+			if entityID == "" {
+				entityID = job.FestID
+			}
+			if entityID == "" || job.JobID == "" {
+				return
+			}
+			if err := updater.MarkImageFailed(cbCtx, entityID, job.JobID); err != nil {
+				appLogger.Warn("failed to mark media job as failed on terminal delivery",
+					slog.String("kind", kind),
+					slog.String("entity_id", entityID),
+					slog.String("job_id", job.JobID),
+					slog.Any("error", err),
+				)
+			}
+		},
 	})
 	if err != nil {
 		log.Fatalf("Failed to connect media AMQP broker: %v", err)
@@ -244,11 +275,12 @@ func main() {
 		if err != nil {
 			log.Fatalf("Failed to init media R2 store: %v", err)
 		}
-		reg.Register(media.NewMultiWorker(mediaBroker, mediaStore, map[string]media.ImageUpdater{
+		mediaUpdaters = map[string]media.ImageUpdater{
 			media.KindFestLogo:    media.AdaptFestLogoUpdater(festsRepo),
 			media.KindSponsorLogo: festsRepo.SponsorLogoUpdater(),
 			media.KindEventBanner: eventsRepo.BannerUpdater(),
-		}, concurrency, appLogger))
+		}
+		reg.Register(media.NewMultiWorker(mediaBroker, mediaStore, mediaUpdaters, concurrency, appLogger))
 	} else {
 		appLogger.Info("media worker not registered: R2_MEDIA_BUCKET not configured")
 	}

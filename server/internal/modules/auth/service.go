@@ -216,24 +216,34 @@ func (s *Service) Refresh(ctx context.Context, rawRefreshToken, deviceID string)
 	}, nil
 }
 
-// Logout revokes our local refresh token (no Kael OIDC revoke).
+// Logout revokes the entire local refresh token family and disconnects active WebSockets
+// even when the caller's JWT access token has already expired.
 func (s *Service) Logout(ctx context.Context, rawRefreshToken string) error {
-	if rawRefreshToken == "" {
-		return nil
+	var (
+		userID   string
+		familyID string
+	)
+	if rawRefreshToken != "" {
+		uid, famID, err := s.repo.RevokeRefreshTokenByHash(ctx, utils.HashToken(rawRefreshToken))
+		if err != nil {
+			return err
+		}
+		userID = uid
+		familyID = famID
 	}
-	if err := s.repo.RevokeRefreshTokenByHash(ctx, utils.HashToken(rawRefreshToken)); err != nil {
-		return err
+	if userID == "" {
+		if uid, ok := GetUserID(ctx); ok && uid != "" {
+			userID = uid
+		}
 	}
 	s.recordAudit(ctx, pkgAudit.NewSimpleEvent(
 		pkgAudit.ActionAuthLogout,
 		pkgAudit.TargetSession,
-		"",
+		familyID,
 		"User logged out",
 	))
-	if s.onUserDisconnected != nil {
-		if uid, ok := GetUserID(ctx); ok && uid != "" {
-			s.onUserDisconnected(ctx, uid)
-		}
+	if s.onUserDisconnected != nil && userID != "" {
+		s.onUserDisconnected(ctx, userID)
 	}
 	return nil
 }
@@ -261,6 +271,32 @@ func (s *Service) RevokeSession(ctx context.Context, userID, sessionID string) (
 		}
 	}
 	return devID, nil
+}
+
+// RevokeOtherSessionsByFamily revokes all active sessions for userID except the family identified
+// by rawRefreshToken (falling back to deviceID when no refresh token cookie is available).
+func (s *Service) RevokeOtherSessionsByFamily(ctx context.Context, userID, rawRefreshToken, deviceID string) (int64, error) {
+	if rawRefreshToken != "" && deviceID != "" {
+		if famID, err := s.repo.LookupRefreshTokenFamily(ctx, utils.HashToken(rawRefreshToken), deviceID); err == nil && famID != "" {
+			n, err := s.repo.RevokeOtherSessionsByFamily(ctx, userID, famID)
+			if err != nil {
+				return 0, err
+			}
+			if s.auditor != nil {
+				if ev, evErr := pkgAudit.NewEvent(
+					pkgAudit.ActionAuthSessionsRevoked,
+					pkgAudit.TargetSession,
+					userID,
+					"Revoked other user sessions",
+					pkgAudit.SessionRevokedMetadata{RevokedCount: n, IncludeCurrent: false},
+				); evErr == nil {
+					s.recordAudit(ctx, ev)
+				}
+			}
+			return n, nil
+		}
+	}
+	return s.RevokeOtherSessions(ctx, userID, deviceID)
 }
 
 // RevokeOtherSessions revokes all active sessions for userID except keepDeviceID.

@@ -88,6 +88,9 @@ func (s *Service) GetPublicForm(ctx context.Context, festSlug, formID, userID st
 	if err != nil {
 		return nil, err
 	}
+	if fest.Status == fests.StatusDraft {
+		return nil, fests.ErrFestNotFound
+	}
 	form, err := s.repo.GetFormByID(ctx, fest.ID, formID)
 	if err != nil {
 		return nil, err
@@ -332,7 +335,15 @@ func (s *Service) UpdateForm(ctx context.Context, festSlug, formID, userID strin
 		if err := validateFormConfig(*req.Purpose, "", ""); err != nil {
 			return nil, err
 		}
-		existing.Purpose = strings.ToLower(strings.TrimSpace(*req.Purpose))
+		purpose := strings.ToLower(strings.TrimSpace(*req.Purpose))
+		if purpose == PurposeFeedback && fest.Status != fests.StatusArchived {
+			return nil, &APIError{
+				Status:  409,
+				Code:    "fest_not_archived",
+				Message: "post-event feedback forms can only be created after the fest is archived",
+			}
+		}
+		existing.Purpose = purpose
 	}
 	if req.AccessMode != nil {
 		if err := validateFormConfig("", *req.AccessMode, ""); err != nil {
@@ -410,6 +421,9 @@ func (s *Service) CreateFillLink(ctx context.Context, festSlug, formID, userID, 
 	fest, err := s.festsSvc.GetFestPublicBySlug(ctx, festSlug)
 	if err != nil {
 		return nil, err
+	}
+	if fest.Status == fests.StatusDraft {
+		return nil, fests.ErrFestNotFound
 	}
 	form, err := s.repo.GetFormByID(ctx, fest.ID, formID)
 	if err != nil {

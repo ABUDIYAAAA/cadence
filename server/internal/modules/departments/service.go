@@ -3,11 +3,25 @@ package departments
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"devclubxnst.com/cadence/internal/modules/fests"
 	pkgAudit "devclubxnst.com/cadence/pkg/audit"
 )
+
+var hexColorRE = regexp.MustCompile(`^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$`)
+
+func validateDepartmentColor(raw string) (string, error) {
+	c := strings.TrimSpace(raw)
+	if c == "" {
+		return "", nil
+	}
+	if !hexColorRE.MatchString(c) {
+		return "", fmt.Errorf("color must be a valid hex code (e.g. #RRGGBB)")
+	}
+	return c, nil
+}
 
 // MemberVerifier verifies that a memberID belongs to festID via the fests owner seam.
 type MemberVerifier func(ctx context.Context, festID, memberID string) (bool, error)
@@ -79,13 +93,20 @@ func (s *Service) Create(ctx context.Context, festSlug, userID string, req Creat
 	if slug == "" {
 		slug = fests.Slugify(name)
 	}
+	if err := fests.ValidateSlug(slug); err != nil {
+		return nil, err
+	}
+	color, err := validateDepartmentColor(req.Color)
+	if err != nil {
+		return nil, err
+	}
 	createdBy := userID
 	dept, err := s.repo.Create(ctx, Department{
 		FestID:      fest.ID,
 		Name:        name,
 		Slug:        slug,
 		Description: strings.TrimSpace(req.Description),
-		Color:       strings.TrimSpace(req.Color),
+		Color:       color,
 		CreatedBy:   &createdBy,
 	})
 	if err == nil {
@@ -117,7 +138,11 @@ func (s *Service) Update(ctx context.Context, festSlug, deptID, userID string, r
 		existing.Description = strings.TrimSpace(*req.Description)
 	}
 	if req.Color != nil {
-		existing.Color = strings.TrimSpace(*req.Color)
+		color, err := validateDepartmentColor(*req.Color)
+		if err != nil {
+			return nil, err
+		}
+		existing.Color = color
 	}
 	updated, err := s.repo.Update(ctx, *existing)
 	if err == nil {
@@ -207,9 +232,12 @@ func (s *Service) RemoveMember(ctx context.Context, festSlug, deptID, memberID, 
 }
 
 func (s *Service) Analytics(ctx context.Context, festSlug, userID string) ([]DepartmentAnalytics, error) {
-	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestDepartmentsRead)
+	fest, access, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestDepartmentsRead)
 	if err != nil {
 		return nil, err
+	}
+	if !access.HasPermission(fests.PermFestTasksRead) {
+		return nil, fests.ErrForbidden
 	}
 	return s.repo.GetAnalytics(ctx, fest.ID)
 }

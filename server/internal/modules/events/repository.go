@@ -875,19 +875,53 @@ func (r *Repository) ClaimPendingAllowlist(ctx context.Context, userID, email st
 	if userID == "" || email == "" {
 		return 0, nil
 	}
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("begin claim pending allowlist tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
 	var total int64
 	queries := []string{
-		`UPDATE event_allowed_users SET user_id = $1 WHERE LOWER(email) = $2 AND user_id IS NULL`,
-		`UPDATE event_teams SET leader_id = $1 WHERE LOWER(leader_email) = $2 AND leader_id IS NULL`,
-		`UPDATE event_team_members SET user_id = $1 WHERE LOWER(email) = $2 AND user_id IS NULL`,
-		`UPDATE event_registrations SET user_id = $1 WHERE LOWER(participant_email) = $2 AND user_id IS NULL`,
+		`UPDATE event_allowed_users a
+		 SET user_id = $1
+		 WHERE LOWER(a.email) = $2 AND a.user_id IS NULL
+		   AND NOT EXISTS (
+		       SELECT 1 FROM event_allowed_users a2
+		       WHERE a2.event_id = a.event_id AND a2.user_id = $1
+		   )`,
+		`UPDATE event_teams
+		 SET leader_id = $1
+		 WHERE LOWER(leader_email) = $2 AND leader_id IS NULL`,
+		`UPDATE event_team_members tm
+		 SET user_id = $1
+		 WHERE LOWER(tm.email) = $2 AND tm.user_id IS NULL
+		   AND NOT EXISTS (
+		       SELECT 1 FROM event_team_members tm2
+		       WHERE tm2.team_id = tm.team_id AND tm2.user_id = $1
+		   )`,
+		`UPDATE event_registrations r
+		 SET user_id = $1
+		 WHERE LOWER(r.participant_email) = $2 AND r.user_id IS NULL
+		   AND (
+		       r.status NOT IN ('pending_approval', 'confirmed', 'waitlisted')
+		       OR NOT EXISTS (
+		           SELECT 1 FROM event_registrations r2
+		           WHERE r2.event_id = r.event_id
+		             AND r2.user_id = $1
+		             AND r2.status IN ('pending_approval', 'confirmed', 'waitlisted')
+		       )
+		   )`,
 	}
 	for _, q := range queries {
-		tag, err := r.db.Exec(ctx, q, userID, email)
+		tag, err := tx.Exec(ctx, q, userID, email)
 		if err != nil {
-			return total, fmt.Errorf("claim pending event email binding: %w", err)
+			return 0, fmt.Errorf("claim pending event email binding: %w", err)
 		}
 		total += tag.RowsAffected()
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("commit claim pending allowlist tx: %w", err)
 	}
 	return total, nil
 }
@@ -1261,4 +1295,45 @@ func dedupeStrings(in []string) []string {
 		out = append(out, trimmed)
 	}
 	return out
+}
+
+// ValidateEventTeamConfigChange blocks participation_mode changes when active registrations exist
+// and blocks min/max team size tightening that would invalidate existing actively registered teams.
+func (r *Repository) ValidateEventTeamConfigChange(ctx context.Context, eventID, oldMode, newMode string, newMin, newMax int) error {
+	if oldMode != newMode {
+		var hasActive bool
+		if err := r.db.QueryRow(ctx, `
+			SELECT EXISTS(
+				SELECT 1 FROM event_registrations
+				WHERE event_id = $1::uuid AND status IN ('pending_approval', 'confirmed', 'waitlisted')
+			)
+		`, eventID).Scan(&hasActive); err != nil {
+			return fmt.Errorf("check active registrations for mode change: %w", err)
+		}
+		if hasActive {
+			return ErrTeamSizeOutOfBounds
+		}
+	}
+	if newMode == ParticipationTeam {
+		var hasViolating bool
+		if err := r.db.QueryRow(ctx, `
+			SELECT EXISTS(
+				SELECT 1
+				FROM event_registrations r
+				WHERE r.event_id = $1::uuid
+				  AND r.team_id IS NOT NULL
+				  AND r.status IN ('pending_approval', 'confirmed', 'waitlisted')
+				  AND (
+				      (SELECT COUNT(*) FROM event_team_members tm WHERE tm.team_id = r.team_id) < $2
+				      OR (SELECT COUNT(*) FROM event_team_members tm WHERE tm.team_id = r.team_id) > $3
+				  )
+			)
+		`, eventID, newMin, newMax).Scan(&hasViolating); err != nil {
+			return fmt.Errorf("check team sizes against updated bounds: %w", err)
+		}
+		if hasViolating {
+			return ErrTeamSizeOutOfBounds
+		}
+	}
+	return nil
 }

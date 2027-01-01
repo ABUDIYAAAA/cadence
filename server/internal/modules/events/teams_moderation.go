@@ -47,6 +47,15 @@ func (r *Repository) BanTeamMember(ctx context.Context, ev *Event, teamID, calle
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// Canonical lock order: events -> event_teams -> event_registrations
+	var liveParticipationMode string
+	var liveMinTeamSize int
+	if err := tx.QueryRow(ctx, `
+		SELECT participation_mode, min_team_size FROM events WHERE id = $1::uuid FOR SHARE
+	`, ev.ID).Scan(&liveParticipationMode, &liveMinTeamSize); err != nil {
+		return fmt.Errorf("lock event for ban: %w", err)
+	}
+
 	var leaderID string
 	err = tx.QueryRow(ctx, `
 		SELECT COALESCE(leader_id::text, '') FROM event_teams WHERE id = $1::uuid AND event_id = $2::uuid FOR UPDATE
@@ -60,15 +69,30 @@ func (r *Repository) BanTeamMember(ctx context.Context, ev *Event, teamID, calle
 	if !isOrganiser && leaderID != callerID {
 		return ErrForbidden
 	}
-	if !isOrganiser {
-		if activeRegID, _, err := findActiveTeamRegistrationTx(ctx, tx, teamID); err != nil {
-			return err
-		} else if activeRegID != "" {
-			return ErrTeamLocked
-		}
+	activeRegID, _, err := findActiveTeamRegistrationTx(ctx, tx, teamID)
+	if err != nil {
+		return err
+	}
+	if !isOrganiser && activeRegID != "" {
+		return ErrTeamLocked
 	}
 	if targetUserID == leaderID {
 		return ErrCannotBanSelf
+	}
+	if activeRegID != "" && liveParticipationMode == ParticipationTeam {
+		var isMember bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM event_team_members WHERE team_id = $1::uuid AND user_id = $2::uuid)`, teamID, targetUserID).Scan(&isMember); err != nil {
+			return fmt.Errorf("check team membership before ban: %w", err)
+		}
+		if isMember {
+			var memberCount int
+			if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM event_team_members WHERE team_id = $1::uuid`, teamID).Scan(&memberCount); err != nil {
+				return fmt.Errorf("count team members before ban: %w", err)
+			}
+			if memberCount-1 < liveMinTeamSize {
+				return ErrTeamSizeOutOfBounds
+			}
+		}
 	}
 
 	// Remove from team if currently a member.

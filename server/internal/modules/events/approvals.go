@@ -95,11 +95,15 @@ func (r *Repository) RequestEventPublish(ctx context.Context, festID, eventID, r
 		    publish_requested_at = CURRENT_TIMESTAMP,
 		    publish_rejection_reason = NULL,
 		    updated_at = CURRENT_TIMESTAMP
-		WHERE fest_id = $1::uuid AND id = $2::uuid
+		WHERE fest_id = $1::uuid AND id = $2::uuid AND status = 'draft'
 		RETURNING status
 	`, festID, eventID, requesterID).Scan(&status)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
+			var exists bool
+			if qErr := r.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM events WHERE fest_id = $1::uuid AND id = $2::uuid)`, festID, eventID).Scan(&exists); qErr == nil && exists {
+				return "", ErrForbidden
+			}
 			return "", ErrEventNotFound
 		}
 		return "", err
@@ -193,7 +197,7 @@ func (r *Repository) ListPendingApprovalEvents(ctx context.Context, festID strin
 			out[i].Timeline = tl
 		}
 		pocRows, err := r.db.Query(ctx, `
-			SELECT fm.id::text, fm.user_id::text, fm.email, COALESCE(NULLIF(fm.name, ''), u.name, '')
+			SELECT fm.id::text, fm.user_id::text, fm.email, COALESCE(NULLIF(fm.invited_name, ''), u.name, '')
 			FROM event_pocs ep
 			JOIN fest_members fm ON fm.id = ep.member_id
 			LEFT JOIN users u ON u.id = fm.user_id

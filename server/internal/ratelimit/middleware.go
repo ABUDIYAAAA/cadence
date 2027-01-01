@@ -3,6 +3,7 @@ package ratelimit
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"strconv"
@@ -25,8 +26,9 @@ const (
 	DefaultUnauthLimit   int64 = 1000
 	DefaultUserLimit     int64 = 500
 	DefaultDeviceLimit     int64 = 500
-	DefaultCampusIPLimit   int64 = 30000
-	DefaultAuthRouteLimit  int64 = 20
+	DefaultCampusIPLimit         int64 = 30000
+	DefaultAuthRouteLimit        int64 = 20
+	DefaultAuthUnverifiedIPLimit int64 = 60
 )
 
 // DeviceIDMiddleware ensures every incoming client possesses a cryptographically signed device_id cookie.
@@ -104,22 +106,20 @@ func RateLimitMiddleware(
 				campusLimit = cfg.CampusIPRateLimit
 			}
 
-			// 0. Per-route guard on Kael-backed login/callback endpoints so one abusive device
-			// cannot burn the shared 600 req/min Kael /oidc/token quota behind a college NAT.
-			if r.URL.Path == "/api/v3/auth/login" || r.URL.Path == "/api/v3/auth/callback" {
+			// 0. Per-route guard on Kael-backed login/callback and session refresh endpoints so one
+			// abusive device or cookieless client cannot burn the shared Kael /oidc/token quota.
+			if r.URL.Path == "/api/v3/auth/login" || r.URL.Path == "/api/v3/auth/callback" || r.URL.Path == "/api/v3/auth/refresh" {
 				var routeKey string
+				routeLimit := DefaultAuthRouteLimit
 				if IsDeviceIDVerified(ctx) {
 					routeKey = fmt.Sprintf("ratelimit:route:auth:%s", GetDeviceID(ctx))
 				} else if ip := extractRemoteIP(r.RemoteAddr); ip != "" {
 					routeKey = fmt.Sprintf("ratelimit:route:auth_ip:%s", ip)
+					routeLimit = DefaultAuthUnverifiedIPLimit
 				}
 				if routeKey != "" {
-					routeLimit := DefaultAuthRouteLimit
-					if !IsDeviceIDVerified(ctx) {
-						routeLimit = campusLimit
-					}
-					routeRes, routeErr := limiter.Allow(ctx, routeKey, routeLimit, 1*time.Minute)
-					if routeErr == nil && !routeRes.Allowed {
+					routeRes := limiter.AllowOrLocal(ctx, routeKey, routeLimit, 1*time.Minute)
+					if !routeRes.Allowed {
 						writeRateLimitExceeded(w, routeLimit, routeRes, "too many authentication attempts; please retry shortly")
 						return
 					}
@@ -144,8 +144,8 @@ func RateLimitMiddleware(
 					deviceID := GetDeviceID(ctx)
 					if deviceID != "" && deviceID != "anonymous" {
 						sessionKey := fmt.Sprintf("ratelimit:refresh_session:%s", deviceID)
-						sessionRes, sessionErr := limiter.Allow(ctx, sessionKey, globalLimit, 1*time.Minute)
-						if sessionErr == nil && !sessionRes.Allowed {
+						sessionRes := limiter.AllowOrLocal(ctx, sessionKey, globalLimit, 1*time.Minute)
+						if !sessionRes.Allowed {
 							writeRateLimitExceeded(w, globalLimit, sessionRes, "too many requests: rate limit exceeded")
 							return
 						}
@@ -182,7 +182,12 @@ func RateLimitMiddleware(
 
 			// 4. Evaluate primary sliding window limit (user, refresh_token, or device)
 			res, err := limiter.Allow(ctx, key, limit, 1*time.Minute)
-			if err == nil {
+			if err != nil {
+				slog.Warn("rate limiter primary check redis error",
+					slog.String("key", key),
+					slog.Any("error", err),
+				)
+			} else if res != nil {
 				w.Header().Set("X-RateLimit-Limit", strconv.FormatInt(limit, 10))
 				w.Header().Set("X-RateLimit-Remaining", strconv.FormatInt(res.Remaining, 10))
 				w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(int64(res.ResetAfter.Seconds()), 10))
@@ -200,7 +205,12 @@ func RateLimitMiddleware(
 				if clientIP != "" {
 					ipKey := fmt.Sprintf("ratelimit:ip:%s", clientIP)
 					ipRes, ipErr := limiter.Allow(ctx, ipKey, campusLimit, 1*time.Minute)
-					if ipErr == nil && !ipRes.Allowed {
+					if ipErr != nil {
+						slog.Warn("rate limiter campus ip check redis error",
+							slog.String("key", ipKey),
+							slog.Any("error", ipErr),
+						)
+					} else if ipRes != nil && !ipRes.Allowed {
 						w.Header().Set("Retry-After", strconv.FormatInt(int64(ipRes.ResetAfter.Seconds()), 10))
 						utils.JSON(w, http.StatusTooManyRequests, map[string]any{
 							"error":               "campus gateway traffic ceiling exceeded; please retry shortly",

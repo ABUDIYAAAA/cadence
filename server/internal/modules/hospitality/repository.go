@@ -37,7 +37,7 @@ func (r *Repository) ResolveEligiblePOC(ctx context.Context, festID, memberID st
 	var isOrganiser bool
 	err := r.db.QueryRow(ctx, `
 		SELECT fm.id::text, fm.user_id::text,
-		       COALESCE(NULLIF(fm.name, ''), u.name, ''),
+		       COALESCE(NULLIF(fm.invited_name, ''), u.name, ''),
 		       COALESCE(NULLIF(fm.email, ''), u.email, ''),
 		       BOOL_OR(g.is_organiser)
 		FROM fest_members fm
@@ -117,7 +117,7 @@ func (r *Repository) ListGuests(ctx context.Context, festID string, onlyForUserI
 
 	pRows, err := r.db.Query(ctx, `
 		SELECT p.id::text, p.fest_id::text, p.guest_id::text, p.member_id::text, p.user_id::text,
-		       COALESCE(NULLIF(fm.name, ''), u.name, fm.email, ''),
+		       COALESCE(NULLIF(fm.invited_name, ''), u.name, fm.email, ''),
 		       p.phone, p.whatsapp, p.alt_phone, p.email, p.shift_notes, p.is_primary,
 		       p.assigned_by::text, p.created_at, p.updated_at
 		FROM hospitality_guest_pocs p
@@ -220,6 +220,18 @@ func (r *Repository) UpdateGuest(ctx context.Context, g Guest) (*Guest, error) {
 }
 
 func (r *Repository) DeleteGuest(ctx context.Context, festID, guestID string) error {
+	var hasApproved bool
+	if err := r.db.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM hospitality_budget_items
+			WHERE fest_id = $1::uuid AND guest_id = $2::uuid AND status = 'approved'
+		)
+	`, festID, guestID).Scan(&hasApproved); err != nil {
+		return fmt.Errorf("check approved hospitality budget items: %w", err)
+	}
+	if hasApproved {
+		return ErrBudgetAlreadyApproved
+	}
 	tag, err := r.db.Exec(ctx, `DELETE FROM hospitality_guests WHERE fest_id = $1::uuid AND id = $2::uuid`, festID, guestID)
 	if err != nil {
 		return fmt.Errorf("delete guest: %w", err)
@@ -235,7 +247,7 @@ func (r *Repository) DeleteGuest(ctx context.Context, festID, guestID string) er
 func (r *Repository) ListPOCs(ctx context.Context, guestID string) ([]GuestPOC, error) {
 	rows, err := r.db.Query(ctx, `
 		SELECT p.id::text, p.fest_id::text, p.guest_id::text, p.member_id::text, p.user_id::text,
-		       COALESCE(NULLIF(fm.name, ''), u.name, fm.email, ''),
+		       COALESCE(NULLIF(fm.invited_name, ''), u.name, fm.email, ''),
 		       p.phone, p.whatsapp, p.alt_phone, p.email, p.shift_notes, p.is_primary,
 		       p.assigned_by::text, p.created_at, p.updated_at
 		FROM hospitality_guest_pocs p
@@ -268,7 +280,7 @@ func (r *Repository) GetPOCByID(ctx context.Context, guestID, pocID string) (*Gu
 	var poc GuestPOC
 	err := r.db.QueryRow(ctx, `
 		SELECT p.id::text, p.fest_id::text, p.guest_id::text, p.member_id::text, p.user_id::text,
-		       COALESCE(NULLIF(fm.name, ''), u.name, fm.email, ''),
+		       COALESCE(NULLIF(fm.invited_name, ''), u.name, fm.email, ''),
 		       p.phone, p.whatsapp, p.alt_phone, p.email, p.shift_notes, p.is_primary,
 		       p.assigned_by::text, p.created_at, p.updated_at
 		FROM hospitality_guest_pocs p
@@ -673,15 +685,21 @@ type TimelineEntryRow struct {
 	Status      string
 }
 
-// ListItemsForFestTimeline returns both guest itinerary items (hospitality_timeline_items)
+// ListItemsForFestTimeline returns both guest itinerary items (hospitality_guest_timeline)
 // and guest arrival/departure timestamps within the optional [from, to] window.
-func (r *Repository) ListItemsForFestTimeline(ctx context.Context, festID string, from, to *time.Time) ([]TimelineEntryRow, error) {
+// When onlyForUserID is non-empty, results are restricted to guests where that user is an assigned POC.
+func (r *Repository) ListItemsForFestTimeline(ctx context.Context, festID, onlyForUserID string, from, to *time.Time) ([]TimelineEntryRow, error) {
 	out := make([]TimelineEntryRow, 0)
 
 	// 1. Scheduled guest itinerary items.
 	where := []string{"ti.fest_id = $1::uuid"}
 	args := []any{festID}
 	idx := 2
+	if onlyForUserID != "" {
+		where = append(where, fmt.Sprintf("EXISTS (SELECT 1 FROM hospitality_guest_pocs p WHERE p.guest_id = g.id AND p.user_id = $%d::uuid)", idx))
+		args = append(args, onlyForUserID)
+		idx++
+	}
 	if from != nil {
 		where = append(where, fmt.Sprintf("COALESCE(ti.end_at, ti.scheduled_at) >= $%d", idx))
 		args = append(args, *from)
@@ -696,7 +714,7 @@ func (r *Repository) ListItemsForFestTimeline(ctx context.Context, festID string
 		SELECT ti.id::text, ti.guest_id::text, g.name || ': ' || ti.title,
 		       COALESCE(ti.description, ''), COALESCE(ti.location, ''),
 		       ti.scheduled_at, ti.end_at, ti.status
-		FROM hospitality_timeline_items ti
+		FROM hospitality_guest_timeline ti
 		JOIN hospitality_guests g ON g.id = ti.guest_id
 		WHERE %s
 		ORDER BY ti.scheduled_at ASC
@@ -723,6 +741,10 @@ func (r *Repository) ListItemsForFestTimeline(ctx context.Context, festID string
 	// 2. Guest arrival & departure markers.
 	gWhere := []string{"fest_id = $1::uuid", "(arriving_at IS NOT NULL OR departing_at IS NOT NULL)"}
 	gArgs := []any{festID}
+	if onlyForUserID != "" {
+		gWhere = append(gWhere, "EXISTS (SELECT 1 FROM hospitality_guest_pocs p WHERE p.guest_id = hospitality_guests.id AND p.user_id = $2::uuid)")
+		gArgs = append(gArgs, onlyForUserID)
+	}
 	gRows, err := r.db.Query(ctx, fmt.Sprintf(`
 		SELECT id::text, name, COALESCE(accommodation, ''), COALESCE(travel_details, ''),
 		       arriving_at, departing_at, status

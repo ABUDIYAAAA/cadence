@@ -11,6 +11,7 @@ import (
 	"devclubxnst.com/cadence/internal/modules/fests"
 	"devclubxnst.com/cadence/pkg/utils"
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 )
 
 type FormViewer struct {
@@ -169,6 +170,29 @@ func (s *Service) AddFormViewers(ctx context.Context, festSlug, formID, actorID 
 	if len(ids) == 0 {
 		return nil, ErrForbidden
 	}
+	for _, id := range ids {
+		if _, err := uuid.Parse(id); err != nil {
+			return nil, ErrForbidden
+		}
+	}
+	// Verify every viewer user_id is an active member of this fest (or the fest owner).
+	var validCount int
+	if err := s.repo.db.QueryRow(ctx, `
+		SELECT COUNT(DISTINCT u_id) FROM (
+			SELECT user_id::text AS u_id
+			FROM fest_members
+			WHERE fest_id = $1::uuid AND user_id = ANY($2::uuid[])
+			UNION
+			SELECT owner_id::text AS u_id
+			FROM fests
+			WHERE id = $1::uuid AND owner_id = ANY($2::uuid[])
+		) v
+	`, fest.ID, ids).Scan(&validCount); err != nil {
+		return nil, err
+	}
+	if validCount != len(ids) {
+		return nil, ErrForbidden
+	}
 	if err := s.repo.AddFormViewers(ctx, fest.ID, form.ID, ids, actorID); err != nil {
 		return nil, err
 	}
@@ -180,7 +204,11 @@ func (s *Service) RemoveFormViewer(ctx context.Context, festSlug, formID, target
 	if err != nil {
 		return err
 	}
-	return s.repo.RemoveFormViewer(ctx, form.ID, strings.TrimSpace(targetUserID))
+	trimmedTarget := strings.TrimSpace(targetUserID)
+	if _, err := uuid.Parse(trimmedTarget); err != nil {
+		return ErrForbidden
+	}
+	return s.repo.RemoveFormViewer(ctx, form.ID, trimmedTarget)
 }
 
 // --- Handlers ---

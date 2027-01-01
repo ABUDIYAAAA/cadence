@@ -638,6 +638,7 @@ func writeServiceError(w http.ResponseWriter, err error) {
 	case errors.Is(err, ErrSlugTaken),
 		errors.Is(err, ErrMemberAlreadyExists),
 		errors.Is(err, ErrMaxActiveFests),
+		errors.Is(err, ErrMaxDraftFests),
 		errors.Is(err, ErrCannotRemoveOwner),
 		errors.Is(err, ErrRoleAlreadyExists),
 		errors.Is(err, ErrEventsOutsideFestDates):

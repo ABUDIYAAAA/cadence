@@ -259,7 +259,19 @@ func (s *Service) BulkApproveTeams(ctx context.Context, festSlug, eventSlug, cal
 	if len(req.Identifiers) == 0 {
 		return nil, ErrInvalidImportPayload
 	}
-	return s.repo.BulkApproveTeams(ctx, fest, ev, callerID, req.Identifiers)
+	resp, err := s.repo.BulkApproveTeams(ctx, fest, ev, callerID, req.Identifiers)
+	if err != nil {
+		return nil, err
+	}
+	if s.onAccessChanged != nil && resp != nil {
+		for _, res := range resp.Results {
+			if res.Status == "approved" && res.TeamID != "" {
+				tid := res.TeamID
+				s.notifyAccessChangedForReg(ctx, ev.ID, &Registration{TeamID: &tid})
+			}
+		}
+	}
+	return resp, nil
 }
 
 func (h *Handler) HandleBulkApproveTeams(w http.ResponseWriter, r *http.Request) {

@@ -295,6 +295,15 @@ func (s *Service) UpdateEvent(ctx context.Context, festSlug, eventSlug, userID s
 		return nil, err
 	}
 
+	_, _, festPermErr := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestEventsUpdate)
+	hasFestEventsUpdate := festPermErr == nil
+
+	// Event-only organisers cannot edit published or archived events without fest.events.update
+	// (prevents post-approval tampering with visibility/content/capacity and unilateral unarchiving).
+	if !hasFestEventsUpdate && (existing.Status == StatusPublished || existing.Status == StatusArchived) {
+		return nil, ErrForbidden
+	}
+
 	updated := *existing
 	if req.Name != nil {
 		trimmed := strings.TrimSpace(*req.Name)
@@ -357,10 +366,14 @@ func (s *Service) UpdateEvent(ctx context.Context, festSlug, eventSlug, userID s
 		if st != StatusDraft && st != StatusPendingApproval && st != StatusPublished && st != StatusArchived {
 			return nil, ErrInvalidStatus
 		}
-		// Users below full fest organiser cannot publish directly; route to the approval queue.
-		if st == StatusPublished {
-			if _, _, permErr := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestEventsUpdate); permErr != nil {
+		if !hasFestEventsUpdate {
+			// Event-only organisers cannot archive, unarchive, or change status away from approved/live.
+			// Requests to publish a draft are routed to pending_approval.
+			if st == StatusPublished {
 				st = StatusPendingApproval
+			}
+			if st != existing.Status && !(existing.Status == StatusDraft && st == StatusPendingApproval) {
+				return nil, ErrForbidden
 			}
 		}
 		updated.Status = st
@@ -398,6 +411,13 @@ func (s *Service) UpdateEvent(ctx context.Context, festSlug, eventSlug, userID s
 	}
 	if updated.MinTeamSize < 1 || updated.MaxTeamSize < updated.MinTeamSize {
 		return nil, ErrInvalidTeamSizes
+	}
+	if existing.ParticipationMode != updated.ParticipationMode ||
+		existing.MinTeamSize != updated.MinTeamSize ||
+		existing.MaxTeamSize != updated.MaxTeamSize {
+		if err := s.repo.ValidateEventTeamConfigChange(ctx, existing.ID, existing.ParticipationMode, updated.ParticipationMode, updated.MinTeamSize, updated.MaxTeamSize); err != nil {
+			return nil, err
+		}
 	}
 	if req.TeamsRequireApproval != nil {
 		updated.TeamsRequireApproval = *req.TeamsRequireApproval

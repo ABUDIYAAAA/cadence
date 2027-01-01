@@ -101,13 +101,19 @@ func (s *Service) ConfirmSubmission(ctx context.Context, festSlug, formID, userI
 	if remote == nil {
 		return nil, ErrResponseNotFound
 	}
-	if err := verifySubmissionOwnership(form.AccessMode, userID, remote.ExternalID); err != nil {
+	var isUserInTeam func(teamID string) (bool, error)
+	if s.hooks.IsUserInTeam != nil {
+		isUserInTeam = func(teamID string) (bool, error) {
+			return s.hooks.IsUserInTeam(ctx, fest.ID, form.EventID, teamID, userID)
+		}
+	}
+	if err := verifySubmissionOwnership(form.AccessMode, userID, remote.ExternalID, isUserInTeam); err != nil {
 		return nil, err
 	}
 	return s.persistAndAutoSync(ctx, form, remote)
 }
 
-func verifySubmissionOwnership(accessMode, userID string, externalID *string) error {
+func verifySubmissionOwnership(accessMode, userID string, externalID *string, isUserInTeam func(teamID string) (bool, error)) error {
 	if accessMode == AccessModePublic {
 		return nil
 	}
@@ -126,6 +132,16 @@ func verifySubmissionOwnership(accessMode, userID string, externalID *string) er
 			return nil
 		}
 		if extTeamID != nil && *extTeamID != "" {
+			if isUserInTeam == nil {
+				return ErrForbidden
+			}
+			inTeam, err := isUserInTeam(*extTeamID)
+			if err != nil {
+				return err
+			}
+			if !inTeam {
+				return ErrForbidden
+			}
 			return nil
 		}
 		return ErrForbidden
@@ -192,22 +208,46 @@ func (s *Service) SyncRemoteResponse(ctx context.Context, job SyncJob) error {
 		return nil
 	}
 
+	now := time.Now().UTC()
+	var firstErr error
 	for i := range forms {
 		form := &forms[i]
+		if isFormClosed(form, now) {
+			continue
+		}
 		var remote *RemoteResponse
 		if err := s.withAccessTokenRetry(ctx, form.ConnectionID, func(tok string) error {
 			var gErr error
 			remote, gErr = s.client.GetResponse(ctx, tok, form.RemoteFormID, job.RemoteResponseID)
 			return gErr
 		}); err != nil {
-			return err
+			s.logger.Warn("canvasflow webhook fetch failed for form",
+				slog.String("form_id", form.ID),
+				slog.String("fest_id", form.FestID),
+				slog.Any("error", err),
+			)
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
 		if remote == nil {
 			continue
 		}
 		if _, err := s.persistAndAutoSync(ctx, form, remote); err != nil {
-			return err
+			s.logger.Warn("canvasflow webhook persist failed for form",
+				slog.String("form_id", form.ID),
+				slog.String("fest_id", form.FestID),
+				slog.Any("error", err),
+			)
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
+	}
+	if firstErr != nil {
+		return firstErr
 	}
 	return s.repo.MarkWebhookProcessed(ctx, job.EventID)
 }
@@ -239,7 +279,7 @@ func (s *Service) persistAndAutoSync(ctx context.Context, form *Form, remote *Re
 		return nil, err
 	}
 
-	if form.AutoSyncAction != "" && form.AutoSyncAction != AutoSyncNone {
+	if saved.SyncStatus != SyncStatusSynced && form.AutoSyncAction != "" && form.AutoSyncAction != AutoSyncNone {
 		s.runAutoSync(ctx, form, saved)
 		if refreshed, gErr := s.repo.GetResponseByID(ctx, form.FestID, form.ID, saved.ID); gErr == nil {
 			return refreshed, nil
@@ -337,8 +377,12 @@ func (s *Service) RunKeepaliveAndReconcile(ctx context.Context) {
 		s.logger.Warn("canvasflow reconcile forms query failed", slog.Any("error", err))
 		return
 	}
+	now := time.Now().UTC()
 	for i := range forms {
 		form := &forms[i]
+		if isFormClosed(form, now) {
+			continue
+		}
 		var cursor string
 		for pages := 0; pages < 10; pages++ {
 			var page *RemoteResponsesPage

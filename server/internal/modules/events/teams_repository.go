@@ -99,10 +99,15 @@ func (r *Repository) JoinTeamByCode(ctx context.Context, fest *fests.Fest, ev *E
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	// Canonical lock order: events -> event_teams -> event_registrations
-	if _, err := tx.Exec(ctx, `SELECT id FROM events WHERE id = $1 FOR SHARE`, ev.ID); err != nil {
+	// Reload live team configuration inside the lock so concurrent UpdateEvent calls cannot bypass limits.
+	var liveAllowMultiple bool
+	var liveMaxTeamSize int
+	if err := tx.QueryRow(ctx, `
+		SELECT allow_multiple_teams, max_team_size FROM events WHERE id = $1 FOR SHARE
+	`, ev.ID).Scan(&liveAllowMultiple, &liveMaxTeamSize); err != nil {
 		return nil, fmt.Errorf("lock event for join team: %w", err)
 	}
-	if !ev.AllowMultipleTeams {
+	if !liveAllowMultiple {
 		if err := lockAndCheckSingleTeamTx(ctx, tx, ev.ID, userID); err != nil {
 			return nil, err
 		}
@@ -154,7 +159,7 @@ func (r *Repository) JoinTeamByCode(ctx context.Context, fest *fests.Fest, ev *E
 	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM event_team_members WHERE team_id = $1`, t.ID).Scan(&memberCount); err != nil {
 		return nil, fmt.Errorf("count team members: %w", err)
 	}
-	if memberCount >= ev.MaxTeamSize {
+	if memberCount >= liveMaxTeamSize {
 		return nil, ErrTeamFull
 	}
 
@@ -435,7 +440,11 @@ func (r *Repository) KickTeamMember(ctx context.Context, fest *fests.Fest, ev *E
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := tx.Exec(ctx, `SELECT id FROM events WHERE id = $1 FOR SHARE`, ev.ID); err != nil {
+	var liveParticipationMode string
+	var liveMinTeamSize int
+	if err := tx.QueryRow(ctx, `
+		SELECT participation_mode, min_team_size FROM events WHERE id = $1 FOR SHARE
+	`, ev.ID).Scan(&liveParticipationMode, &liveMinTeamSize); err != nil {
 		return fmt.Errorf("lock event for kick: %w", err)
 	}
 
@@ -456,15 +465,24 @@ func (r *Repository) KickTeamMember(ctx context.Context, fest *fests.Fest, ev *E
 	if !isOrganiser && t.LeaderID != callerID {
 		return ErrOnlyLeaderOrOrganiser
 	}
-	if !isOrganiser {
-		if activeRegID, _, err := findActiveTeamRegistrationTx(ctx, tx, t.ID); err != nil {
-			return err
-		} else if activeRegID != "" {
-			return ErrTeamLocked
-		}
+	activeRegID, _, err := findActiveTeamRegistrationTx(ctx, tx, t.ID)
+	if err != nil {
+		return err
+	}
+	if !isOrganiser && activeRegID != "" {
+		return ErrTeamLocked
 	}
 	if targetUserID == t.LeaderID {
 		return ErrCannotKickLeader
+	}
+	if activeRegID != "" && liveParticipationMode == ParticipationTeam {
+		var memberCount int
+		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM event_team_members WHERE team_id = $1`, t.ID).Scan(&memberCount); err != nil {
+			return fmt.Errorf("count team members before kick: %w", err)
+		}
+		if memberCount-1 < liveMinTeamSize {
+			return ErrTeamSizeOutOfBounds
+		}
 	}
 
 	tag, err := tx.Exec(ctx, `DELETE FROM event_team_members WHERE team_id = $1 AND user_id = $2`, t.ID, targetUserID)

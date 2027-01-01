@@ -117,6 +117,11 @@ func (s *Service) SendTaskDeadlineReminder(
 	if userID == "" {
 		return nil, nil
 	}
+	if s.repo != nil {
+		if prefs, err := s.repo.GetPreferences(ctx, userID); err == nil && prefs != nil && !prefs.TaskDeadlineReminderEnabled {
+			return nil, nil
+		}
+	}
 	var fID *string
 	if festID != "" {
 		fID = &festID

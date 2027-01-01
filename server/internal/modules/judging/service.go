@@ -179,7 +179,7 @@ func (s *Service) ListMyPanels(ctx context.Context, festSlug, userID string) ([]
 	if err != nil {
 		return nil, mapFestErr(err)
 	}
-	if access == nil {
+	if access == nil || !access.HasPermission(fests.PermFestJudgingScore) {
 		return nil, ErrForbidden
 	}
 	return s.repo.ListJudgePanels(ctx, fest.ID, userID)

@@ -27,12 +27,6 @@ func main() {
 	if app.Redis != nil {
 		defer app.Redis.Close()
 	}
-	if app.MailQueue != nil {
-		defer app.MailQueue.Close()
-	}
-	if app.Mailer != nil {
-		defer app.Mailer.Close()
-	}
 
 	server := &http.Server{
 		Addr:         fmt.Sprintf(":%s", app.Config.Port),

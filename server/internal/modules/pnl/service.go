@@ -155,6 +155,22 @@ func (s *Service) Create(ctx context.Context, festSlug, userID string, req Creat
 	return entry, err
 }
 
+func isValidReimbursementTransition(from, to string) bool {
+	if from == to {
+		return true
+	}
+	switch from {
+	case ReimbursementNotApplicable:
+		return to == ReimbursementPending
+	case ReimbursementPending:
+		return to == ReimbursementReimbursed || to == ReimbursementNotApplicable
+	case ReimbursementReimbursed:
+		return false // reimbursed is terminal for audit integrity
+	default:
+		return false
+	}
+}
+
 func (s *Service) Update(ctx context.Context, festSlug, entryID, userID string, req UpdateEntryRequest) (*Entry, error) {
 	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestPnLUpdate)
 	if err != nil {
@@ -229,7 +245,7 @@ func (s *Service) Update(ctx context.Context, festSlug, entryID, userID string, 
 	}
 	if req.ReimbursementStatus != nil {
 		rs := strings.ToLower(strings.TrimSpace(*req.ReimbursementStatus))
-		if !isValidReimbursementStatus(rs) {
+		if !isValidReimbursementStatus(rs) || !isValidReimbursementTransition(existing.ReimbursementStatus, rs) {
 			return nil, ErrInvalidReimbursement
 		}
 		updated.ReimbursementStatus = rs
@@ -250,6 +266,13 @@ func (s *Service) Delete(ctx context.Context, festSlug, entryID, userID string) 
 	if err != nil {
 		return err
 	}
+	existing, err := s.repo.GetByID(ctx, fest.ID, entryID)
+	if err != nil {
+		return err
+	}
+	if existing.ReimbursementStatus == ReimbursementReimbursed {
+		return ErrInvalidReimbursement
+	}
 	if err := s.repo.Delete(ctx, fest.ID, entryID); err != nil {
 		return err
 	}
@@ -268,7 +291,11 @@ func (s *Service) SyncFromTask(
 	proofURL *string,
 	note, actorID string,
 ) error {
-	return s.repo.UpsertTaskEntry(ctx, festID, taskID, entryType, title, budgetAmount, actualAmount, proofURL, note, actorID)
+	safeProofURL, err := ValidateOptionalProofURL(proofURL)
+	if err != nil {
+		return err
+	}
+	return s.repo.UpsertTaskEntry(ctx, festID, taskID, entryType, title, budgetAmount, actualAmount, safeProofURL, note, actorID)
 }
 
 // CreateFromBudgetItem merges an approved task budget item directly into the central P&L sheet.

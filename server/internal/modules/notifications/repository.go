@@ -32,12 +32,26 @@ func (r *Repository) Create(
 	}
 	var n Notification
 	err := r.db.QueryRow(ctx, `
-		INSERT INTO notifications (user_id, fest_id, type, title, body, metadata)
-		VALUES ($1, $2, $3, $4, $5, $6::jsonb)
+		INSERT INTO notifications (user_id, fest_id, type, title, body, metadata, idempotency_key)
+		VALUES ($1, $2, $3, $4, $5, $6::jsonb, NULLIF($6::jsonb->>'idempotency_key', ''))
+		ON CONFLICT (user_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
 		RETURNING id, user_id, fest_id, type, title, body, metadata, read_at, created_at
 	`, userID, festID, string(notifType), title, body, []byte(metadata)).Scan(
 		&n.ID, &n.UserID, &n.FestID, &n.Type, &n.Title, &n.Body, &n.Metadata, &n.ReadAt, &n.CreatedAt,
 	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// Duplicate idempotency_key: fetch and return the existing notification cleanly.
+		if qErr := r.db.QueryRow(ctx, `
+			SELECT id, user_id, fest_id, type, title, body, metadata, read_at, created_at
+			FROM notifications
+			WHERE user_id = $1 AND idempotency_key = NULLIF($2::jsonb->>'idempotency_key', '')
+			LIMIT 1
+		`, userID, []byte(metadata)).Scan(
+			&n.ID, &n.UserID, &n.FestID, &n.Type, &n.Title, &n.Body, &n.Metadata, &n.ReadAt, &n.CreatedAt,
+		); qErr == nil {
+			return &n, nil
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("insert notification: %w", err)
 	}

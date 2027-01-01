@@ -229,7 +229,9 @@ func (s *Service) ImportResponsesToEvent(ctx context.Context, festSlug, formID, 
 		)
 		if capInfo.ParticipationMode == "team" {
 			// Team events: add to event allowlist so participants can form teams under event preferences.
-			if s.hooks.AddEventUser != nil {
+			if s.hooks.AddEventUser == nil {
+				impErr = errors.New("import hook not configured for add_event_user")
+			} else {
 				resolvedUID, impErr = s.hooks.AddEventUser(ctx, fest.ID, *form.EventID, userID, c.Email, c.Name)
 			}
 		} else {
@@ -237,7 +239,9 @@ func (s *Service) ImportResponsesToEvent(ctx context.Context, festSlug, formID, 
 			if isWaitlisted {
 				status = "waitlisted"
 			}
-			if s.hooks.RegisterSoloWithMode != nil {
+			if s.hooks.RegisterSoloWithMode == nil {
+				impErr = errors.New("import hook not configured for register_solo")
+			} else {
 				resolvedUID, impErr = s.hooks.RegisterSoloWithMode(ctx, fest.ID, *form.EventID, userID, c.Email, c.Name, status)
 			}
 		}

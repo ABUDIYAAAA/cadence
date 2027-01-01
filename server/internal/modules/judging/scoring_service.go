@@ -3,6 +3,7 @@ package judging
 import (
 	"context"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -57,9 +58,6 @@ func (s *Service) GetRubric(ctx context.Context, festSlug, eventSlug, roundID, u
 	if err != nil {
 		return nil, err
 	}
-	if round.ScoresLocked {
-		return nil, ErrScoresLocked
-	}
 
 	allowed := access.HasPermission(fests.PermFestJudgingManage) ||
 		access.HasPermission(fests.PermFestJudgingCoordinate) ||
@@ -69,8 +67,8 @@ func (s *Service) GetRubric(ctx context.Context, festSlug, eventSlug, roundID, u
 			allowed = true
 		}
 	}
-	if !allowed {
-		// Allow judges assigned to any panel in this round to view the rubric.
+	if !allowed && round.Status != RoundStatusDraft && access.HasPermission(fests.PermFestJudgingScore) {
+		// Allow active judges assigned to any panel in this non-draft round to view the rubric.
 		panels, pErr := s.repo.ListPanels(ctx, roundID)
 		if pErr == nil {
 			for _, p := range panels {
@@ -132,24 +130,31 @@ func (s *Service) UpsertRubric(ctx context.Context, festSlug, eventSlug, roundID
 		if !req.NegativeMarking && minScore < 0 {
 			minScore = 0
 		}
-		if minScore >= in.MaxScore {
+	const maxNumeric8_2 = 999999.99
+	if in.MaxScore > maxNumeric8_2 || math.IsNaN(in.MaxScore) || math.IsInf(in.MaxScore, 0) {
+		return nil, ErrInvalidRubric
+	}
+	if minScore >= in.MaxScore || math.Abs(minScore) > maxNumeric8_2 || math.IsNaN(minScore) || math.IsInf(minScore, 0) {
+		return nil, ErrInvalidRubric
+	}
+	weight := 1.0
+	if in.Weight != nil && *in.Weight >= 0 {
+		if *in.Weight > maxNumeric8_2 || math.IsNaN(*in.Weight) || math.IsInf(*in.Weight, 0) {
 			return nil, ErrInvalidRubric
 		}
-		weight := 1.0
-		if in.Weight != nil && *in.Weight >= 0 {
-			weight = *in.Weight
-		}
-		allowEmpty := req.AllowEmptyDefault
-		if in.AllowEmpty != nil {
-			allowEmpty = *in.AllowEmpty
-		}
-		defVal := 0.0
-		if in.DefaultValue != nil {
-			defVal = *in.DefaultValue
-		}
-		if defVal < minScore || defVal > in.MaxScore {
-			return nil, ErrInvalidRubric
-		}
+		weight = *in.Weight
+	}
+	allowEmpty := req.AllowEmptyDefault
+	if in.AllowEmpty != nil {
+		allowEmpty = *in.AllowEmpty
+	}
+	defVal := 0.0
+	if in.DefaultValue != nil {
+		defVal = *in.DefaultValue
+	}
+	if defVal < minScore || defVal > in.MaxScore || math.Abs(defVal) > maxNumeric8_2 || math.IsNaN(defVal) || math.IsInf(defVal, 0) {
+		return nil, ErrInvalidRubric
+	}
 		sortOrder := in.SortOrder
 		if sortOrder == 0 {
 			sortOrder = idx + 1
@@ -195,8 +200,12 @@ func (s *Service) CopyRubricFromRound(ctx context.Context, festSlug, eventSlug, 
 	if strings.TrimSpace(sourceRoundID) == "" || sourceRoundID == targetRoundID {
 		return nil, ErrSameRoundCopy
 	}
-	if _, err := s.repo.GetRoundByID(ctx, ev.ID, targetRoundID); err != nil {
+	targetRound, err := s.repo.GetRoundByID(ctx, ev.ID, targetRoundID)
+	if err != nil {
 		return nil, err
+	}
+	if targetRound.ScoresLocked {
+		return nil, ErrScoresLocked
 	}
 	if _, err := s.repo.GetRoundByID(ctx, ev.ID, sourceRoundID); err != nil {
 		return nil, ErrCrossEventReference
@@ -259,10 +268,14 @@ func (s *Service) AdvanceEntriesToRound(ctx context.Context, festSlug, eventSlug
 
 	var subjects []EntrySubject
 	if req.TopN > 0 {
-		if strings.TrimSpace(req.SourceRoundID) == "" {
+		srcID := strings.TrimSpace(req.SourceRoundID)
+		if srcID == "" {
 			return nil, ErrInvalidImportData
 		}
-		srcRound, err := s.repo.GetRoundByID(ctx, ev.ID, req.SourceRoundID)
+		if srcID == targetRoundID {
+			return nil, ErrSameRoundCopy
+		}
+		srcRound, err := s.repo.GetRoundByID(ctx, ev.ID, srcID)
 		if err != nil {
 			return nil, ErrCrossEventReference
 		}
@@ -321,19 +334,29 @@ func (s *Service) AdvanceEntriesToRound(ctx context.Context, festSlug, eventSlug
 	if err != nil {
 		return nil, err
 	}
+	newSubjects := make([]EntrySubject, 0, len(subjects))
+	for _, subj := range subjects {
+		if _, alreadyAssigned := existing[subj.Key()]; alreadyAssigned {
+			continue
+		}
+		newSubjects = append(newSubjects, subj)
+	}
+	if len(newSubjects) == 0 {
+		return &AdvanceEntriesResult{TargetRoundID: targetRoundID, MovedCount: 0}, nil
+	}
 	existingCounts := make(map[string]int, len(panels))
 	for _, pid := range existing {
 		existingCounts[pid]++
 	}
-	plan := ComputeBalancedDistribution(panels, subjects, existingCounts, false, nil)
+	plan := ComputeBalancedDistribution(panels, newSubjects, existingCounts, false, nil)
 	if err := s.repo.ApplyDistributionPlan(ctx, fest.ID, ev.ID, targetRoundID, false, plan, actorID); err != nil {
 		return nil, err
 	}
 	s.recordAudit(ctx, fest.ID, actorID, pkgAudit.ActionJudgingEntriesAdvanced, pkgAudit.TargetJudgingRound, targetRoundID,
-		fmt.Sprintf("Advanced %d entries into round %s", len(subjects), targetRoundID),
-		pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, RoundID: targetRoundID, Details: map[string]any{"moved_count": len(subjects), "source_round_id": req.SourceRoundID, "top_n": req.TopN}},
+		fmt.Sprintf("Advanced %d entries into round %s", len(newSubjects), targetRoundID),
+		pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, RoundID: targetRoundID, Details: map[string]any{"moved_count": len(newSubjects), "source_round_id": req.SourceRoundID, "top_n": req.TopN}},
 	)
-	return &AdvanceEntriesResult{TargetRoundID: targetRoundID, MovedCount: len(subjects)}, nil
+	return &AdvanceEntriesResult{TargetRoundID: targetRoundID, MovedCount: len(newSubjects)}, nil
 }
 
 // --- Queue, Lineup, Dynamic ETA & Waiting Rooms ---
@@ -602,8 +625,12 @@ func (s *Service) StartScoringEntry(ctx context.Context, festSlug, eventSlug, ro
 	if !ok {
 		return nil, ErrForbidden
 	}
-	if _, err := s.repo.GetPanelEntryByID(ctx, roundID, panelID, entryID); err != nil {
+	panelEntry, err := s.repo.GetPanelEntryByID(ctx, roundID, panelID, entryID)
+	if err != nil {
 		return nil, err
+	}
+	if panelEntry.ScoresLocked {
+		return nil, ErrScoresLocked
 	}
 	sc, err := s.repo.StartScorecardTimer(ctx, fest.ID, ev.ID, roundID, panelID, entryID, judgeUserID)
 	if err == nil {
@@ -633,9 +660,6 @@ func (s *Service) SubmitScorecard(ctx context.Context, festSlug, eventSlug, roun
 	}
 	if round.Status != RoundStatusActive {
 		return nil, ErrRoundNotActive
-	}
-	if round.ScoresLocked {
-		return nil, ErrScoresLocked
 	}
 	if round.ScoresLocked {
 		return nil, ErrScoresLocked
@@ -988,7 +1012,7 @@ func (s *Service) GetPublicLeaderboardByToken(ctx context.Context, token string)
 	if err != nil {
 		return nil, err
 	}
-	if round.LeaderboardVisibility != LeaderboardVisibilityPublic {
+	if round.Status == RoundStatusDraft || round.LeaderboardVisibility != LeaderboardVisibilityPublic {
 		return nil, ErrLeaderboardNotPublic
 	}
 	return s.buildRoundLeaderboard(ctx, round)

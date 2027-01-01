@@ -12,10 +12,10 @@ import (
 )
 
 func TestHealthHandler_DegradedWhenDependenciesUnavailable(t *testing.T) {
-	cfg := &config.Config{Env: "test", MailEnabled: true}
+	cfg := &config.Config{Env: "test", RabbitMQURL: "amqp://guest:guest@127.0.0.1:55672/"}
 
 	t.Run("returns degraded status without crashing when all dependencies are nil", func(t *testing.T) {
-		handler := bootstrap.HealthHandler(cfg, nil, nil, nil)
+		handler := bootstrap.HealthHandler(cfg, nil, nil)
 
 		req := httptest.NewRequest(http.MethodGet, "/api/v3/health", nil)
 		rec := httptest.NewRecorder()
@@ -112,7 +112,6 @@ func TestNewApplication_StartsDegradedWhenDBUnreachable(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://user:pass@127.0.0.1:54321/lms?sslmode=disable&connect_timeout=1")
 	t.Setenv("REDIS_URL", "redis://127.0.0.1:56379/0?dial_timeout=1s")
 	t.Setenv("RABBITMQ_URL", "amqp://guest:guest@127.0.0.1:55672/")
-	t.Setenv("MAIL_ENABLED", "false")
 	t.Setenv("BACKUP_DISABLED", "true")
 	t.Setenv("JWT_ACCESS_SECRET", "test-access-secret-32-bytes-minimum!!")
 	t.Setenv("JWT_ACCESS_EXPIRY", "15m")
@@ -155,7 +154,7 @@ func TestNewApplication_StartsDegradedWhenDBUnreachable(t *testing.T) {
 		t.Errorf("expected health postgres 'down', got %q", healthResp["postgres"])
 	}
 	if healthResp["rabbitmq"] != "down" {
-		t.Errorf("expected health rabbitmq 'down' even when MAIL_ENABLED=false, got %q", healthResp["rabbitmq"])
+		t.Errorf("expected health rabbitmq 'down', got %q", healthResp["rabbitmq"])
 	}
 
 	// Other API endpoints should return 500 until DB comes up

@@ -147,7 +147,7 @@ func (s *Service) ListAvailableSelfCheckinGates(ctx context.Context, festSlug, u
 	if err != nil {
 		return nil, err
 	}
-	if access == nil || !fests.CanViewFest(fest, access) {
+	if access == nil || (!access.IsOwner && access.MemberID == "") {
 		return nil, ErrForbidden
 	}
 	return s.repo.ListAvailableSelfCheckinGates(ctx, fest.ID, userID)
@@ -276,9 +276,6 @@ func (s *Service) UpdateGate(ctx context.Context, festSlug, gateID, userID strin
 	if err := s.validateGateEventInFest(ctx, fest.ID, existing.EventID); err != nil {
 		return nil, err
 	}
-	if err := s.repo.ValidateOptionalGateLinks(ctx, fest.ID, existing.TimelineItemID, existing.TaskID); err != nil {
-		return nil, err
-	}
 	if req.RequiresGateID != nil {
 		if strings.TrimSpace(*req.RequiresGateID) == "" {
 			existing.RequiresGateID = nil
@@ -328,6 +325,9 @@ func (s *Service) UpdateGate(ctx context.Context, festSlug, gateID, userID strin
 	}
 	if req.ClosesAt != nil {
 		existing.ClosesAt = req.ClosesAt
+	}
+	if err := s.repo.ValidateOptionalGateLinks(ctx, fest.ID, existing.TimelineItemID, existing.TaskID); err != nil {
+		return nil, err
 	}
 	updated, err := s.repo.UpdateGate(ctx, *existing)
 	if err == nil {
@@ -541,19 +541,28 @@ func (s *Service) SelfCheckin(ctx context.Context, festSlug, userID, gateID, sup
 	if err != nil {
 		return nil, err
 	}
-	if access == nil || !fests.CanViewFest(fest, access) {
+	if access == nil || (!access.IsOwner && access.MemberID == "") {
 		return nil, ErrForbidden
 	}
 	if s.limiter != nil {
 		key := fmt.Sprintf("checkin:self:%s:%s:%s", fest.ID, gateID, userID)
-		res, rlErr := s.limiter.Allow(ctx, key, 10, time.Minute)
-		if rlErr == nil && res != nil && !res.Allowed {
+		if res := s.limiter.AllowOrLocal(ctx, key, 10, time.Minute); !res.Allowed {
 			return nil, ErrTooManyAttempts
 		}
 	}
 	gate, err := s.repo.GetGateByID(ctx, fest.ID, gateID)
 	if err != nil {
 		return nil, err
+	}
+	if gate.EventID != nil && *gate.EventID != "" &&
+		!access.HasPermission(fests.PermFestCheckinsScan) && !access.HasPermission(fests.PermFestCheckinsManage) {
+		registered, regErr := s.repo.HasConfirmedEventRegistration(ctx, *gate.EventID, userID)
+		if regErr != nil {
+			return nil, regErr
+		}
+		if !registered {
+			return nil, ErrForbidden
+		}
 	}
 	if !gate.AllowSelfCheckin {
 		return nil, ErrSelfCheckinOff

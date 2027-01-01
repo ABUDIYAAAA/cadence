@@ -90,6 +90,7 @@ func (r *Repository) ListJudgePanels(ctx context.Context, festID, userID string)
 		LEFT JOIN event_tracks tr ON tr.id = rd.track_id
 		WHERE p.fest_id = $1::uuid
 		  AND pj.user_id = $2::uuid
+		  AND rd.status <> 'draft'
 		ORDER BY e.name ASC, rd.round_order ASC, p.sort_order ASC, p.name ASC
 	`, festID, userID)
 	if err != nil {
@@ -936,15 +937,17 @@ type TimelineRoundRow struct {
 }
 
 // ListRoundsForFestTimeline returns scheduled judging rounds (and their panel/waiting-room venues)
-// scoped to festID (or restricted to eventIDs when !canReadAll).
+// scoped to festID. When !canReadAll, only rounds belonging to eventIDs OR non-draft rounds where
+// judgeUserID is assigned to a panel are returned; panel venues are likewise restricted for judges.
 func (r *Repository) ListRoundsForFestTimeline(
 	ctx context.Context,
 	festID string,
 	canReadAll bool,
 	eventIDs []string,
+	judgeUserID string,
 	from, to *time.Time,
 ) ([]TimelineRoundRow, error) {
-	if !canReadAll && len(eventIDs) == 0 {
+	if !canReadAll && len(eventIDs) == 0 && judgeUserID == "" {
 		return []TimelineRoundRow{}, nil
 	}
 	where := []string{
@@ -954,10 +957,33 @@ func (r *Repository) ListRoundsForFestTimeline(
 	args := []any{festID}
 	idx := 2
 
+	panelFilter := "TRUE"
 	if !canReadAll {
-		where = append(where, fmt.Sprintf("rd.event_id = ANY($%d::uuid[])", idx))
-		args = append(args, eventIDs)
-		idx++
+		var visClauses []string
+		eventParam := ""
+		judgeParam := ""
+		if len(eventIDs) > 0 {
+			eventParam = fmt.Sprintf("$%d::uuid[]", idx)
+			args = append(args, eventIDs)
+			idx++
+			visClauses = append(visClauses, fmt.Sprintf("rd.event_id = ANY(%s)", eventParam))
+		}
+		if judgeUserID != "" {
+			judgeParam = fmt.Sprintf("$%d::uuid", idx)
+			args = append(args, judgeUserID)
+			idx++
+			visClauses = append(visClauses, fmt.Sprintf(
+				"(rd.status <> 'draft' AND EXISTS (SELECT 1 FROM judging_panels jp JOIN judging_panel_judges jpj ON jpj.panel_id = jp.id WHERE jp.round_id = rd.id AND jpj.user_id = %s))",
+				judgeParam,
+			))
+		}
+		where = append(where, "("+strings.Join(visClauses, " OR ")+")")
+
+		if eventParam != "" && judgeParam != "" {
+			panelFilter = fmt.Sprintf("(rd.event_id = ANY(%s) OR EXISTS (SELECT 1 FROM judging_panel_judges jpj WHERE jpj.panel_id = p.id AND jpj.user_id = %s))", eventParam, judgeParam)
+		} else if judgeParam != "" {
+			panelFilter = fmt.Sprintf("EXISTS (SELECT 1 FROM judging_panel_judges jpj WHERE jpj.panel_id = p.id AND jpj.user_id = %s)", judgeParam)
+		}
 	}
 	if from != nil {
 		where = append(where, fmt.Sprintf("COALESCE(rd.end_time, rd.start_time) >= $%d", idx))
@@ -977,14 +1003,14 @@ func (r *Repository) ListRoundsForFestTimeline(
 		       COALESCE(
 		           (SELECT array_agg(DISTINCT NULLIF(TRIM(p.venue), ''))
 		            FROM judging_panels p
-		            WHERE p.round_id = rd.id AND NULLIF(TRIM(p.venue), '') IS NOT NULL),
+		            WHERE p.round_id = rd.id AND NULLIF(TRIM(p.venue), '') IS NOT NULL AND %s),
 		           ARRAY[]::text[]
 		       ) AS panel_venues
 		FROM event_judging_rounds rd
 		JOIN events e ON e.id = rd.event_id
 		WHERE %s
 		ORDER BY rd.start_time ASC, rd.round_order ASC
-	`, strings.Join(where, " AND "))
+	`, panelFilter, strings.Join(where, " AND "))
 
 	rows, err := r.db.Query(ctx, q, args...)
 	if err != nil {

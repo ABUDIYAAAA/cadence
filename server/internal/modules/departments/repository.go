@@ -54,12 +54,12 @@ func (r *Repository) List(ctx context.Context, festID string) ([]Department, err
 
 	// Hydrate department heads in a single query.
 	headRows, err := r.db.Query(ctx, `
-		SELECT dm.department_id::text, fm.id::text, fm.user_id, fm.email, COALESCE(NULLIF(fm.name, ''), u.name, '')
+		SELECT dm.department_id::text, fm.id::text, fm.user_id, fm.email, COALESCE(NULLIF(fm.invited_name, ''), u.name, '')
 		FROM fest_department_members dm
 		JOIN fest_members fm ON fm.id = dm.member_id
 		LEFT JOIN users u ON u.id = fm.user_id
 		WHERE fm.fest_id = $1::uuid AND dm.is_head = TRUE
-		ORDER BY fm.name ASC, fm.email ASC
+		ORDER BY fm.invited_name ASC, fm.email ASC
 	`, festID)
 	if err != nil {
 		return nil, fmt.Errorf("list department heads: %w", err)
@@ -97,12 +97,12 @@ func (r *Repository) GetByID(ctx context.Context, festID, deptID string) (*Depar
 
 	rows, err := r.db.Query(ctx, `
 		SELECT dm.department_id::text, fm.id::text, fm.user_id, fm.email,
-		       COALESCE(NULLIF(fm.name, ''), u.name, ''), dm.is_head, dm.added_by, dm.created_at
+		       COALESCE(NULLIF(fm.invited_name, ''), u.name, ''), dm.is_head, dm.added_by, dm.created_at
 		FROM fest_department_members dm
 		JOIN fest_members fm ON fm.id = dm.member_id
 		LEFT JOIN users u ON u.id = fm.user_id
 		WHERE dm.department_id = $1::uuid
-		ORDER BY dm.is_head DESC, fm.name ASC, fm.email ASC
+		ORDER BY dm.is_head DESC, fm.invited_name ASC, fm.email ASC
 	`, deptID)
 	if err != nil {
 		return nil, fmt.Errorf("list department members: %w", err)
@@ -211,12 +211,15 @@ func (r *Repository) UpdateMemberHead(ctx context.Context, deptID, memberID stri
 }
 
 func (r *Repository) RemoveMember(ctx context.Context, deptID, memberID string) error {
-	_, err := r.db.Exec(ctx, `
+	tag, err := r.db.Exec(ctx, `
 		DELETE FROM fest_department_members
 		WHERE department_id = $1::uuid AND member_id = $2::uuid
 	`, deptID, memberID)
 	if err != nil {
 		return fmt.Errorf("remove department member: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrInvalidMember
 	}
 	return nil
 }

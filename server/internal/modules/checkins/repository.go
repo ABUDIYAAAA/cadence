@@ -267,7 +267,7 @@ func (r *Repository) RecordSingleCheckin(ctx context.Context, festID, gateID, us
 			ON CONFLICT (gate_id, user_id) DO NOTHING
 			RETURNING user_id, checked_in_at, TRUE AS inserted
 		)
-		SELECT COALESCE(u.id::text, $3), COALESCE(u.name, ''), COALESCE(u.email, ''),
+		SELECT COALESCE(u.id::text, $3::text), COALESCE(u.name, ''), COALESCE(u.email, ''),
 		       COALESCE(ins.checked_in_at, cr.checked_in_at),
 		       COALESCE(ins.inserted, FALSE)
 		FROM users u
@@ -577,4 +577,24 @@ func (r *Repository) ListGatesForFestTimeline(
 		out = append(out, row)
 	}
 	return out, rows.Err()
+}
+
+// HasConfirmedEventRegistration reports whether userID has a confirmed solo or team registration for eventID.
+func (r *Repository) HasConfirmedEventRegistration(ctx context.Context, eventID, userID string) (bool, error) {
+	var ok bool
+	err := r.db.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM event_registrations
+			WHERE event_id = $1::uuid AND user_id = $2::uuid AND status = 'confirmed'
+		) OR EXISTS (
+			SELECT 1
+			FROM event_team_members tm
+			JOIN event_registrations r ON r.team_id = tm.team_id
+			WHERE r.event_id = $1::uuid AND r.status = 'confirmed' AND tm.user_id = $2::uuid
+		)
+	`, eventID, userID).Scan(&ok)
+	if err != nil {
+		return false, fmt.Errorf("check confirmed event registration: %w", err)
+	}
+	return ok, nil
 }

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"devclubxnst.com/cadence/pkg/utils"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -47,6 +48,22 @@ type BudgetMergeRequest struct {
 	ActorID    string
 }
 
+// ValidateOptionalProofURL validates a nullable proof_url using utils.ValidateSafeURL.
+// Empty or whitespace-only values normalize to nil.
+func ValidateOptionalProofURL(raw *string) (*string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	safeURL, err := utils.ValidateSafeURL(*raw)
+	if err != nil {
+		return nil, err
+	}
+	if safeURL == "" {
+		return nil, nil
+	}
+	return &safeURL, nil
+}
+
 // ValidateBudgetItemInput validates title, entry_type (defaulting to expense), and amount.
 func ValidateBudgetItemInput(rawTitle, rawEntryType string, amount float64) (title, entryType string, err error) {
 	title = strings.TrimSpace(rawTitle)
@@ -66,14 +83,9 @@ func ValidateBudgetItemInput(rawTitle, rawEntryType string, amount float64) (tit
 	return title, entryType, nil
 }
 
-// ResolveInitialBudgetStatus implements the single source of truth for whether a newly created
-// budget item is auto-approved (caller holds fest.pnl.create) or queued as pending_approval.
-func ResolveInitialBudgetStatus(hasPnLCreate bool, actorID string, now time.Time) (status string, reviewedBy *string, reviewedAt *time.Time, shouldMerge bool) {
-	if hasPnLCreate {
-		a := actorID
-		t := now.UTC()
-		return BudgetStatusApproved, &a, &t, true
-	}
+// ResolveInitialBudgetStatus always queues newly created budget items as pending_approval
+// to enforce separation of duties (creators cannot self-approve at creation time).
+func ResolveInitialBudgetStatus(_ bool, _ string, _ time.Time) (status string, reviewedBy *string, reviewedAt *time.Time, shouldMerge bool) {
 	return BudgetStatusPendingApproval, nil, nil, false
 }
 
@@ -140,6 +152,11 @@ func buildBudgetMergeEntry(req BudgetMergeRequest) Entry {
 
 // MergeBudgetSource creates the corresponding fest_pnl_entries record for any approved budget source.
 func (s *Service) MergeBudgetSource(ctx context.Context, req BudgetMergeRequest) (string, error) {
+	safeProofURL, err := ValidateOptionalProofURL(req.ProofURL)
+	if err != nil {
+		return "", err
+	}
+	req.ProofURL = safeProofURL
 	entry, err := s.repo.Create(ctx, buildBudgetMergeEntry(req))
 	if err != nil {
 		return "", err
@@ -150,5 +167,10 @@ func (s *Service) MergeBudgetSource(ctx context.Context, req BudgetMergeRequest)
 // MergeBudgetSourceTx creates the corresponding fest_pnl_entries record inside the caller's
 // PostgreSQL transaction so source-item status transitions and P&L inserts commit or roll back atomically.
 func (s *Service) MergeBudgetSourceTx(ctx context.Context, tx pgx.Tx, req BudgetMergeRequest) (string, error) {
+	safeProofURL, err := ValidateOptionalProofURL(req.ProofURL)
+	if err != nil {
+		return "", err
+	}
+	req.ProofURL = safeProofURL
 	return s.repo.CreateTx(ctx, tx, buildBudgetMergeEntry(req))
 }

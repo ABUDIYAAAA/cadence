@@ -187,3 +187,44 @@ func TestClientSubscribe_RateLimitAndTopicCapSkipAuthorizer(t *testing.T) {
 		t.Fatalf("expected authorizer NOT to be called when rate-limited, got %d", authCalls)
 	}
 }
+
+func TestHubRevokeUserTopicsByPrefix_AndRevokeTopicAll(t *testing.T) {
+	hub := NewHub(HubConfig{MaxConns: 100, MaxConnsPerUser: 3}, nil)
+	ctx := context.Background()
+
+	cA := &Client{hub: hub, userID: "user-a", send: make(chan []byte, 8), closed: make(chan struct{}), topics: make(map[string]struct{})}
+	cB := &Client{hub: hub, userID: "user-b", send: make(chan []byte, 8), closed: make(chan struct{}), topics: make(map[string]struct{})}
+	if err := hub.Register(cA); err != nil {
+		t.Fatal(err)
+	}
+	if err := hub.Register(cB); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _ = hub.Subscribe(cA, "user:user-a")
+	_, _ = hub.Subscribe(cA, "chat:ch-1")
+	_, _ = hub.Subscribe(cA, "chat:ch-2")
+	_, _ = hub.Subscribe(cA, "event:ev-1")
+	_, _ = hub.Subscribe(cB, "chat:ch-1")
+
+	// Revoke all chat:* topics for user-a (personal user: and event: remain).
+	hub.RevokeUserTopicsByPrefix(ctx, "user-a", "chat:")
+	hub.publishLocal("chat:ch-1", []byte(`{"m":1}`))
+	hub.publishLocal("chat:ch-2", []byte(`{"m":2}`))
+	hub.publishLocal("event:ev-1", []byte(`{"m":3}`))
+	hub.publishLocal("user:user-a", []byte(`{"m":4}`))
+
+	if len(cA.send) != 2 {
+		t.Fatalf("expected user-a to receive only event:ev-1 and user:user-a (2 msgs), got %d", len(cA.send))
+	}
+	if len(cB.send) != 1 {
+		t.Fatalf("expected user-b to still receive chat:ch-1 (1 msg), got %d", len(cB.send))
+	}
+
+	// Revoke chat:ch-1 for ALL subscribers (e.g. ReplaceRules / UpdateChannel tightening).
+	hub.RevokeTopicAll(ctx, "chat:ch-1")
+	hub.publishLocal("chat:ch-1", []byte(`{"m":5}`))
+	if len(cB.send) != 1 {
+		t.Fatalf("expected user-b NOT to receive message after RevokeTopicAll, got %d", len(cB.send))
+	}
+}

@@ -4,6 +4,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"devclubxnst.com/cadence/pkg/utils"
 )
 
 func TestBudgetWorkflow_Validation(t *testing.T) {
@@ -34,10 +36,10 @@ func TestBudgetWorkflow_InitialStatusAndTransitions(t *testing.T) {
 		t.Fatalf("expected pending_approval without merge, got st=%s by=%v at=%v merge=%v", st, by, at, merge)
 	}
 
-	// With fest.pnl.create -> auto-approved with merge
+	// Both with and without fest.pnl.create -> pending_approval (separation of duties prevents self-approval).
 	st, by, at, merge = ResolveInitialBudgetStatus(true, "u1", now)
-	if st != BudgetStatusApproved || by == nil || *by != "u1" || at == nil || !merge {
-		t.Fatalf("expected auto-approved with merge, got st=%s by=%v merge=%v", st, by, merge)
+	if st != BudgetStatusPendingApproval || by != nil || at != nil || merge {
+		t.Fatalf("expected pending_approval without merge under SoD even with fest.pnl.create, got st=%s by=%v at=%v merge=%v", st, by, at, merge)
 	}
 
 	// Approved items cannot be edited/deleted or re-reviewed.
@@ -75,5 +77,26 @@ func TestBudgetWorkflow_InitialStatusAndTransitions(t *testing.T) {
 	}
 	if err := CheckBudgetReviewSeparationOfDuties(&creator, "u1", BudgetStatusRejected); err != nil {
 		t.Fatalf("expected creator rejection/withdrawal to succeed, got %v", err)
+	}
+}
+
+func TestBudgetWorkflow_ProofURLValidation(t *testing.T) {
+	if got, err := ValidateOptionalProofURL(nil); err != nil || got != nil {
+		t.Fatalf("expected nil,nil for nil proof_url, got %v,%v", got, err)
+	}
+	empty := "   "
+	if got, err := ValidateOptionalProofURL(&empty); err != nil || got != nil {
+		t.Fatalf("expected nil,nil for whitespace proof_url, got %v,%v", got, err)
+	}
+	good := " https://example.com/receipt.pdf "
+	got, err := ValidateOptionalProofURL(&good)
+	if err != nil || got == nil || *got != "https://example.com/receipt.pdf" {
+		t.Fatalf("expected trimmed safe URL, got %v,%v", got, err)
+	}
+	for _, bad := range []string{"javascript:alert(1)", "data:text/html,<script>alert(1)</script>", "vbscript:msgbox(1)"} {
+		b := bad
+		if _, err := ValidateOptionalProofURL(&b); !errors.Is(err, utils.ErrInvalidURLScheme) {
+			t.Fatalf("expected ErrInvalidURLScheme for %q, got %v", bad, err)
+		}
 	}
 }

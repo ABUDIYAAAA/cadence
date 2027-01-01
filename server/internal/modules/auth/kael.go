@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -27,6 +28,7 @@ const (
 	defaultKaelScope       = "openid profile email"
 	kaelJWKSCacheTTL       = 5 * time.Minute
 	kaelJWKSMinRefreshWait = 10 * time.Second
+	maxKaelResponseBytes   = 1 << 20 // 1 MiB
 )
 
 var (
@@ -173,6 +175,7 @@ type KaelClient struct {
 	issuer       string
 	clientID     string
 	clientSecret string
+	jwksFlight   singleflight.Group
 	redirectURI  string
 	httpClient   *http.Client
 	logger       *slog.Logger
@@ -265,7 +268,7 @@ func (c *KaelClient) postToken(ctx context.Context, form url.Values) (*KaelToken
 	}
 
 	var tokens KaelTokens
-	if err := json.NewDecoder(resp.Body).Decode(&tokens); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxKaelResponseBytes)).Decode(&tokens); err != nil {
 		return nil, fmt.Errorf("decode kael token response: %w", err)
 	}
 	return &tokens, nil
@@ -354,7 +357,7 @@ func (c *KaelClient) UserInfo(ctx context.Context, accessToken string) (*KaelUse
 	}
 
 	var info KaelUserInfo
-	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxKaelResponseBytes)).Decode(&info); err != nil {
 		return nil, fmt.Errorf("decode kael userinfo response: %w", err)
 	}
 	return &info, nil
@@ -383,7 +386,7 @@ func (c *KaelClient) Introspect(ctx context.Context, token string) (*KaelIntrosp
 	}
 
 	var result KaelIntrospectResult
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxKaelResponseBytes)).Decode(&result); err != nil {
 		return nil, fmt.Errorf("decode kael introspect response: %w", err)
 	}
 	return &result, nil
@@ -404,6 +407,10 @@ func (c *KaelClient) keyFunc(ctx context.Context, expectedTyp string) jwt.Keyfun
 }
 
 func (c *KaelClient) getKey(ctx context.Context, kid string) (*rsa.PublicKey, error) {
+	if strings.TrimSpace(kid) == "" {
+		return nil, errors.New("missing token kid header")
+	}
+
 	c.mu.RLock()
 	fresh := time.Since(c.fetchedAt) < kaelJWKSCacheTTL && len(c.keys) > 0
 	if fresh {
@@ -416,7 +423,9 @@ func (c *KaelClient) getKey(ctx context.Context, kid string) (*rsa.PublicKey, er
 	c.mu.RUnlock()
 
 	if !fresh || canRefresh {
-		if err := c.refreshJWKS(ctx); err != nil {
+		if _, err, _ := c.jwksFlight.Do("jwks", func() (any, error) {
+			return nil, c.refreshJWKS(ctx)
+		}); err != nil {
 			c.mu.RLock()
 			k := c.lookupLocked(kid)
 			c.mu.RUnlock()
@@ -449,15 +458,10 @@ func (c *KaelClient) getKey(ctx context.Context, kid string) (*rsa.PublicKey, er
 }
 
 func (c *KaelClient) lookupLocked(kid string) *rsa.PublicKey {
-	if kid != "" {
-		return c.keys[kid]
+	if kid == "" {
+		return nil
 	}
-	if len(c.keys) == 1 {
-		for _, k := range c.keys {
-			return k
-		}
-	}
-	return nil
+	return c.keys[kid]
 }
 
 func (c *KaelClient) refreshJWKS(ctx context.Context) error {
@@ -477,13 +481,13 @@ func (c *KaelClient) refreshJWKS(ctx context.Context) error {
 	}
 
 	var doc jwksDocument
-	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxKaelResponseBytes)).Decode(&doc); err != nil {
 		return fmt.Errorf("decode jwks: %w", err)
 	}
 
 	parsed := make(map[string]*rsa.PublicKey, len(doc.Keys))
 	for _, k := range doc.Keys {
-		if k.Kty != "RSA" || (k.Use != "" && k.Use != "sig") {
+		if strings.TrimSpace(k.Kid) == "" || k.Kty != "RSA" || (k.Use != "" && k.Use != "sig") || (k.Alg != "" && k.Alg != "RS256") {
 			continue
 		}
 		pub, err := parseRSAPublicKey(k.N, k.E)
@@ -517,12 +521,15 @@ func parseRSAPublicKey(nB64, eB64 string) (*rsa.PublicKey, error) {
 	}
 
 	n := new(big.Int).SetBytes(nBytes)
+	if n.BitLen() < 2048 {
+		return nil, errors.New("jwk RSA modulus must be at least 2048 bits")
+	}
 	eBig := new(big.Int).SetBytes(eBytes)
 	if !eBig.IsInt64() {
 		return nil, errors.New("jwk exponent overflow")
 	}
 	e := int(eBig.Int64())
-	if e < 3 {
+	if e < 3 || e%2 == 0 {
 		return nil, errors.New("invalid jwk exponent")
 	}
 

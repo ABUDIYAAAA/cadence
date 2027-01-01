@@ -79,9 +79,11 @@ func NewHub(cfg HubConfig, broker Broker) *Hub {
 }
 
 const (
-	controlTopic         = "__control__"
-	controlActionRevoke  = "revoke_topic"
-	controlActionDisconn = "disconnect_user"
+	controlTopic              = "__control__"
+	controlActionRevoke       = "revoke_topic"
+	controlActionRevokePrefix = "revoke_topic_prefix"
+	controlActionRevokeAll    = "revoke_topic_all"
+	controlActionDisconn      = "disconnect_user"
 )
 
 type controlMessage struct {
@@ -109,6 +111,10 @@ func (h *Hub) handleControlMessage(payload []byte) {
 	switch msg.Action {
 	case controlActionRevoke:
 		h.revokeUserTopicLocal(msg.UserID, msg.Topic)
+	case controlActionRevokePrefix:
+		h.revokeUserTopicsByPrefixLocal(msg.UserID, msg.Topic)
+	case controlActionRevokeAll:
+		h.revokeTopicAllLocal(msg.Topic)
 	case controlActionDisconn:
 		h.disconnectUserLocal(msg.UserID)
 	}
@@ -145,6 +151,80 @@ func (h *Hub) revokeUserTopicLocal(userID, topic string) {
 		if members != nil && len(members) == 0 {
 			delete(h.topics, topic)
 		}
+	}
+	h.mu.Unlock()
+
+	if removed && strings.HasPrefix(topic, "fest:") {
+		h.schedulePresenceBroadcast(topic)
+	}
+}
+
+// RevokeUserTopicsByPrefix immediately unsubscribes all of userID's active connections
+// from every topic matching prefix, locally and across peer nodes via the broker.
+func (h *Hub) RevokeUserTopicsByPrefix(ctx context.Context, userID, prefix string) {
+	if userID == "" || prefix == "" {
+		return
+	}
+	h.revokeUserTopicsByPrefixLocal(userID, prefix)
+	if h.broker != nil {
+		if raw, err := json.Marshal(controlMessage{Action: controlActionRevokePrefix, UserID: userID, Topic: prefix}); err == nil {
+			_ = h.broker.Publish(ctx, controlTopic, raw)
+		}
+	}
+}
+
+func (h *Hub) revokeUserTopicsByPrefixLocal(userID, prefix string) {
+	var affectedFestTopics []string
+	h.mu.Lock()
+	if userConns := h.byUser[userID]; len(userConns) > 0 {
+		for _, c := range userConns {
+			for topic := range c.topics {
+				if !strings.HasPrefix(topic, prefix) {
+					continue
+				}
+				delete(c.topics, topic)
+				if members := h.topics[topic]; members != nil {
+					delete(members, c)
+					if len(members) == 0 {
+						delete(h.topics, topic)
+					}
+				}
+				if strings.HasPrefix(topic, "fest:") {
+					affectedFestTopics = append(affectedFestTopics, topic)
+				}
+			}
+		}
+	}
+	h.mu.Unlock()
+
+	for _, topic := range affectedFestTopics {
+		h.schedulePresenceBroadcast(topic)
+	}
+}
+
+// RevokeTopicAll immediately unsubscribes every active connection from topic,
+// locally and across peer nodes via the broker (e.g. when channel rules tighten).
+func (h *Hub) RevokeTopicAll(ctx context.Context, topic string) {
+	if topic == "" {
+		return
+	}
+	h.revokeTopicAllLocal(topic)
+	if h.broker != nil {
+		if raw, err := json.Marshal(controlMessage{Action: controlActionRevokeAll, Topic: topic}); err == nil {
+			_ = h.broker.Publish(ctx, controlTopic, raw)
+		}
+	}
+}
+
+func (h *Hub) revokeTopicAllLocal(topic string) {
+	var removed bool
+	h.mu.Lock()
+	if members := h.topics[topic]; len(members) > 0 {
+		for c := range members {
+			delete(c.topics, topic)
+		}
+		delete(h.topics, topic)
+		removed = true
 	}
 	h.mu.Unlock()
 

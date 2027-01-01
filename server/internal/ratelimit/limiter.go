@@ -2,9 +2,13 @@ package ratelimit
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
+	"log/slog"
 	"math"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -57,16 +61,119 @@ end
 return {0, 0, oldest_score, tostring(now_micro)}
 `)
 
-var memberCounter uint64
+var (
+	memberCounter  uint64
+	instancePrefix = func() string {
+		var buf [4]byte
+		_, _ = rand.Read(buf[:])
+		return hex.EncodeToString(buf[:])
+	}()
+)
 
-// Limiter provides atomic sliding-window rate limiting backed by Redis.
+const maxLocalLimiterKeys = 10000
+
+type localWindowEntry struct {
+	hits []time.Time
+}
+
+type localLimiter struct {
+	mu      sync.Mutex
+	entries map[string]*localWindowEntry
+}
+
+func newLocalLimiter() *localLimiter {
+	return &localLimiter{entries: make(map[string]*localWindowEntry)}
+}
+
+func (ll *localLimiter) allow(key string, limit int64, window time.Duration) *Result {
+	now := time.Now()
+	cutoff := now.Add(-window)
+
+	ll.mu.Lock()
+	defer ll.mu.Unlock()
+
+	if len(ll.entries) > maxLocalLimiterKeys {
+		for k, e := range ll.entries {
+			if len(e.hits) == 0 || e.hits[len(e.hits)-1].Before(cutoff) {
+				delete(ll.entries, k)
+			}
+		}
+	}
+
+	e := ll.entries[key]
+	if e == nil {
+		e = &localWindowEntry{}
+		ll.entries[key] = e
+	}
+
+	// Evict expired timestamps in place.
+	idx := 0
+	for idx < len(e.hits) && !e.hits[idx].After(cutoff) {
+		idx++
+	}
+	if idx > 0 {
+		e.hits = append(e.hits[:0], e.hits[idx:]...)
+	}
+
+	if int64(len(e.hits)) < limit {
+		e.hits = append(e.hits, now)
+		return &Result{
+			Allowed:   true,
+			Remaining: limit - int64(len(e.hits)),
+		}
+	}
+
+	resetAfter := window
+	if len(e.hits) > 0 {
+		diff := e.hits[0].Add(window).Sub(now)
+		if diff > 0 {
+			resetAfter = diff.Truncate(time.Second) + time.Second
+		} else {
+			resetAfter = time.Second
+		}
+	}
+	return &Result{
+		Allowed:    false,
+		Remaining:  0,
+		ResetAfter: resetAfter,
+	}
+}
+
+// Limiter provides atomic sliding-window rate limiting backed by Redis,
+// with a per-process in-memory sliding-window fallback for Redis outages.
 type Limiter struct {
 	redis *redis.Client
+	local *localLimiter
 }
 
 // NewLimiter creates a new Redis-backed Limiter.
 func NewLimiter(client *redis.Client) *Limiter {
-	return &Limiter{redis: client}
+	return &Limiter{
+		redis: client,
+		local: newLocalLimiter(),
+	}
+}
+
+// AllowOrLocal evaluates the rate limit against Redis and falls back to the
+// per-process in-memory sliding-window limiter if Redis is unavailable.
+func (l *Limiter) AllowOrLocal(ctx context.Context, key string, limit int64, window time.Duration) *Result {
+	if l == nil {
+		return &Result{Allowed: true, Remaining: limit}
+	}
+	if l.local == nil {
+		l.local = newLocalLimiter()
+	}
+	res, err := l.Allow(ctx, key, limit, window)
+	if err == nil && res != nil {
+		return res
+	}
+	if err != nil {
+		slog.Warn("rate limiter redis error; falling back to in-memory limiter",
+			slog.String("key", key),
+			slog.Any("error", err),
+		)
+	}
+	return l.local.allow(key, limit, window)
 }
 
 // Allow atomically evaluates if a request with key is allowed within the limit and window.
@@ -75,7 +182,7 @@ func (l *Limiter) Allow(ctx context.Context, key string, limit int64, window tim
 		return &Result{Allowed: true, Remaining: limit}, nil
 	}
 
-	seq := atomic.AddUint64(&memberCounter, 1)
+	seq := fmt.Sprintf("%s:%d", instancePrefix, atomic.AddUint64(&memberCounter, 1))
 	windowMs := window.Milliseconds()
 	if windowMs < 1 {
 		windowMs = 1

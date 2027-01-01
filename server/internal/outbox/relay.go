@@ -72,20 +72,26 @@ func (c RelayConfig) withDefaults() RelayConfig {
 // them to RabbitMQ outside any Postgres transaction, and applies exponential backoff +
 // terminal dead-lettering (failed_at) so poison rows never head-of-line block healthy events.
 type Relay struct {
-	db      *pgxpool.Pool
-	brokers map[string]amqpqueue.Broker
-	cfg     RelayConfig
+	db               *pgxpool.Pool
+	brokers          map[string]amqpqueue.Broker
+	registeredQueues []string
+	cfg              RelayConfig
 }
 
 func NewRelay(db *pgxpool.Pool, brokers map[string]amqpqueue.Broker, cfg RelayConfig) *Relay {
 	copied := make(map[string]amqpqueue.Broker, len(brokers))
+	queues := make([]string, 0, len(brokers))
 	for k, v := range brokers {
 		copied[k] = v
+		if v != nil {
+			queues = append(queues, k)
+		}
 	}
 	return &Relay{
-		db:      db,
-		brokers: copied,
-		cfg:     cfg.withDefaults(),
+		db:               db,
+		brokers:          copied,
+		registeredQueues: queues,
+		cfg:              cfg.withDefaults(),
 	}
 }
 
@@ -183,12 +189,16 @@ func (r *Relay) ProcessBatch(ctx context.Context) (int, error) {
 }
 
 func (r *Relay) claimBatch(ctx context.Context) ([]claimedRow, error) {
+	if len(r.registeredQueues) == 0 {
+		return nil, nil
+	}
 	const claimQ = `
 		WITH claimed AS (
 			SELECT id
 			FROM outbox_events
 			WHERE published_at IS NULL
 			  AND failed_at IS NULL
+			  AND queue_name = ANY($3::text[])
 			  AND next_attempt_at <= CURRENT_TIMESTAMP
 			  AND (locked_until IS NULL OR locked_until < CURRENT_TIMESTAMP)
 			ORDER BY next_attempt_at ASC, created_at ASC
@@ -196,12 +206,13 @@ func (r *Relay) claimBatch(ctx context.Context) ([]claimedRow, error) {
 			FOR UPDATE SKIP LOCKED
 		)
 		UPDATE outbox_events o
-		SET locked_until = CURRENT_TIMESTAMP + ($2 * INTERVAL '1 millisecond')
+		SET locked_until = CURRENT_TIMESTAMP + ($2 * INTERVAL '1 millisecond'),
+		    attempts = o.attempts + 1
 		FROM claimed
 		WHERE o.id = claimed.id
 		RETURNING o.id, o.queue_name, o.event_type, o.payload, o.attempts
 	`
-	rows, err := r.db.Query(ctx, claimQ, r.cfg.BatchSize, r.cfg.LeaseDuration.Milliseconds())
+	rows, err := r.db.Query(ctx, claimQ, r.cfg.BatchSize, r.cfg.LeaseDuration.Milliseconds(), r.registeredQueues)
 	if err != nil {
 		return nil, fmt.Errorf("claim outbox events: %w", err)
 	}
@@ -236,7 +247,8 @@ func (r *Relay) markPublished(ctx context.Context, id string) error {
 }
 
 func (r *Relay) recordFailure(ctx context.Context, row claimedRow, pubErr error) error {
-	nextAttempts := row.attempts + 1
+	// claimBatch already incremented attempts atomically when acquiring the lease.
+	nextAttempts := row.attempts
 	if nextAttempts >= r.cfg.MaxAttempts {
 		const deadLetterQ = `
 			UPDATE outbox_events
@@ -297,13 +309,13 @@ func (r *Relay) backoffFor(attempt int) time.Duration {
 	return delay
 }
 
-// PrunePublished deletes outbox rows published earlier than now - retention.
+// PrunePublished deletes outbox rows published or permanently failed earlier than now - retention.
 func (r *Relay) PrunePublished(ctx context.Context, retention time.Duration) (int64, error) {
 	cutoff := time.Now().UTC().Add(-retention)
 	const q = `
 		DELETE FROM outbox_events
-		WHERE published_at IS NOT NULL
-		  AND published_at < $1
+		WHERE (published_at IS NOT NULL AND published_at < $1)
+		   OR (failed_at IS NOT NULL AND failed_at < $1)
 	`
 	tag, err := r.db.Exec(ctx, q, cutoff)
 	if err != nil {

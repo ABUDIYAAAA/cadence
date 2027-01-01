@@ -80,7 +80,7 @@ func (h *Handler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 
 	state := strings.TrimSpace(r.URL.Query().Get("state"))
 	code := strings.TrimSpace(r.URL.Query().Get("code"))
-	conn, savedState, err := h.service.CompleteConnect(r.Context(), userID, "", state, code)
+	conn, savedState, err := h.service.CompleteConnect(r.Context(), userID, userID, state, code)
 	var retPath, festSlug string
 	if savedState != nil {
 		retPath = savedState.ReturnPath

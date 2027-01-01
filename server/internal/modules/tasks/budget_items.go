@@ -359,6 +359,11 @@ func (s *Service) CreateBudgetItem(ctx context.Context, festSlug, taskID, userID
 		return nil, ErrInvalidBudgetAmount
 	}
 
+	proofURL, err := pnl.ValidateOptionalProofURL(req.ProofURL)
+	if err != nil {
+		return nil, err
+	}
+
 	initStatus, revBy, revAt, shouldMerge := pnl.ResolveInitialBudgetStatus(access.HasPermission(fests.PermFestPnLCreate), userID, time.Now().UTC())
 	b := BudgetItem{
 		FestID:     fest.ID,
@@ -367,7 +372,7 @@ func (s *Service) CreateBudgetItem(ctx context.Context, festSlug, taskID, userID
 		EntryType:  entryType,
 		Amount:     req.Amount,
 		Reason:     strings.TrimSpace(req.Reason),
-		ProofURL:   req.ProofURL,
+		ProofURL:   proofURL,
 		Status:     initStatus,
 		CreatedBy:  &userID,
 		ReviewedBy: revBy,
@@ -436,7 +441,11 @@ func (s *Service) UpdateBudgetItem(ctx context.Context, festSlug, taskID, itemID
 		existing.Reason = strings.TrimSpace(*req.Reason)
 	}
 	if req.ProofURL != nil {
-		existing.ProofURL = req.ProofURL
+		proofURL, err := pnl.ValidateOptionalProofURL(req.ProofURL)
+		if err != nil {
+			return nil, err
+		}
+		existing.ProofURL = proofURL
 	}
 
 	// Editing a needs_revision/rejected item automatically resubmits it for approval.

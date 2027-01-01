@@ -263,7 +263,16 @@ func (s *Service) DeleteFest(ctx context.Context, slug, userID string) error {
 	if err != nil {
 		return err
 	}
-	return s.repo.DeleteFest(ctx, fest)
+	memberUserIDs, err := s.repo.deleteFestWithMembers(ctx, fest)
+	if err != nil {
+		return err
+	}
+	if s.onMemberRemoved != nil {
+		for _, uid := range memberUserIDs {
+			s.onMemberRemoved(ctx, fest.ID, uid)
+		}
+	}
+	return nil
 }
 
 // QueueLogoUpload validates the raw image (<= 10 MB, JPEG/PNG/WebP), stages it in R2 tmp/,
@@ -370,7 +379,18 @@ func (s *Service) UpdateRole(ctx context.Context, slug, roleID, userID string, r
 			}
 		}
 	}
-	return s.repo.UpdateRole(ctx, fest, access, roleID, name, req.IsOrganiser, req.HasPermissions, req.Permissions)
+	updated, err := s.repo.UpdateRole(ctx, fest, access, roleID, name, req.IsOrganiser, req.HasPermissions, req.Permissions)
+	if err != nil {
+		return nil, err
+	}
+	if s.onMemberAccessChanged != nil {
+		if uids, uErr := s.repo.ListRoleMemberUserIDs(ctx, fest.ID, []string{roleID}); uErr == nil {
+			for _, uid := range uids {
+				s.onMemberAccessChanged(ctx, fest.ID, uid)
+			}
+		}
+	}
+	return updated, nil
 }
 
 // DeleteRole deletes a non-owner role from a fest (requires fest.roles.delete; non-owners cannot delete higher roles).
@@ -379,7 +399,19 @@ func (s *Service) DeleteRole(ctx context.Context, slug, roleID, userID string) e
 	if err != nil {
 		return err
 	}
-	return s.repo.DeleteRole(ctx, fest, access, roleID)
+	var affectedUserIDs []string
+	if s.onMemberAccessChanged != nil {
+		affectedUserIDs, _ = s.repo.ListRoleMemberUserIDs(ctx, fest.ID, []string{roleID})
+	}
+	if err := s.repo.DeleteRole(ctx, fest, access, roleID); err != nil {
+		return err
+	}
+	if s.onMemberAccessChanged != nil {
+		for _, uid := range affectedUserIDs {
+			s.onMemberAccessChanged(ctx, fest.ID, uid)
+		}
+	}
+	return nil
 }
 
 // ListAuditLogs returns paginated, filtered audit logs scoped to a fest (requires fest.audit.read).
@@ -555,7 +587,17 @@ func (s *Service) TransferOwnership(ctx context.Context, slug, currentOwnerID, t
 	if fest.OwnerID != currentOwnerID {
 		return nil, ErrOnlyOwnerCanTransfer
 	}
-	return s.repo.TransferOwnership(ctx, fest.ID, currentOwnerID, targetMemberID)
+	updated, err := s.repo.TransferOwnership(ctx, fest.ID, currentOwnerID, targetMemberID)
+	if err != nil {
+		return nil, err
+	}
+	if s.onMemberAccessChanged != nil {
+		s.onMemberAccessChanged(ctx, fest.ID, currentOwnerID)
+		if updated != nil && updated.OwnerID != "" && updated.OwnerID != currentOwnerID {
+			s.onMemberAccessChanged(ctx, fest.ID, updated.OwnerID)
+		}
+	}
+	return updated, nil
 }
 
 // RemoveMember removes a non-owner member from a fest.

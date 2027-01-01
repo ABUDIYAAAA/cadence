@@ -17,6 +17,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+const MaxDraftFestsPerOwner = 5
+
 var (
 	ErrFestNotFound          = errors.New("fest not found")
 	ErrMemberNotFound        = errors.New("fest member not found")
@@ -29,6 +31,7 @@ var (
 	ErrTransferToSelf        = errors.New("user is already the owner of this fest")
 	ErrInvalidGroup          = errors.New("one or more permission groups do not belong to this fest")
 	ErrMaxActiveFests        = errors.New("owner already has the maximum of 2 active fests")
+	ErrMaxDraftFests         = errors.New("owner already has the maximum of 5 draft fests")
 	ErrRoleNotFound            = errors.New("fest role not found")
 	ErrRoleAlreadyExists       = errors.New("a role with this name already exists in this fest")
 	ErrPrivilegeEscalation     = errors.New("cannot grant or modify permissions/organiser status that you do not hold")
@@ -109,6 +112,18 @@ func (r *Repository) CreateFest(
 		return nil, fmt.Errorf("begin create fest tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Serialize per-owner draft fest creation and enforce the per-user draft cap to prevent slug squatting.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('fests:draft:' || $1, 0))`, ownerID); err != nil {
+		return nil, fmt.Errorf("lock owner draft fest quota: %w", err)
+	}
+	var draftCount int
+	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM fests WHERE owner_id = $1::uuid AND status = 'draft'`, ownerID).Scan(&draftCount); err != nil {
+		return nil, fmt.Errorf("count owner draft fests: %w", err)
+	}
+	if draftCount >= MaxDraftFestsPerOwner {
+		return nil, ErrMaxDraftFests
+	}
 
 	const insertFestQ = `
 		INSERT INTO fests (id, slug, name, start_date, end_date, status, owner_id)
@@ -448,16 +463,45 @@ func getPreferencesTx(ctx context.Context, tx pgx.Tx, festID string, fallbackUpd
 	return &p, nil
 }
 
-// DeleteFest deletes a fest, enqueues R2 cleanup for all fest/sponsor/event media keys,
+// DeleteFest deletes a fest, enqueues R2 cleanup for all fest/sponsor/event/chat media keys,
 // and records a strongly-typed audit event in one transaction.
 func (r *Repository) DeleteFest(ctx context.Context, fest *Fest) error {
+	_, err := r.deleteFestWithMembers(ctx, fest)
+	return err
+}
+
+func (r *Repository) deleteFestWithMembers(ctx context.Context, fest *Fest) ([]string, error) {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("begin delete fest tx: %w", err)
+		return nil, fmt.Errorf("begin delete fest tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// Collect all R2 media keys belonging to this fest (plus child modules via hook) before cascading delete.
+	// Collect all member user IDs (plus owner) before cascade delete so callers can revoke WS/cache state.
+	seenUsers := make(map[string]struct{})
+	var memberUserIDs []string
+	addUser := func(uid string) {
+		if uid == "" {
+			return
+		}
+		if _, ok := seenUsers[uid]; ok {
+			return
+		}
+		seenUsers[uid] = struct{}{}
+		memberUserIDs = append(memberUserIDs, uid)
+	}
+	addUser(fest.OwnerID)
+	if uRows, uErr := tx.Query(ctx, `SELECT DISTINCT user_id::text FROM fest_members WHERE fest_id = $1 AND user_id IS NOT NULL`, fest.ID); uErr == nil {
+		for uRows.Next() {
+			var uid string
+			if uRows.Scan(&uid) == nil {
+				addUser(uid)
+			}
+		}
+		uRows.Close()
+	}
+
+	// Collect all R2 media keys belonging to this fest (plus chat attachments & child modules via hook) before cascading delete.
 	var deleteKeys []string
 	if fest.LogoKey != nil && *fest.LogoKey != "" {
 		deleteKeys = append(deleteKeys, *fest.LogoKey)
@@ -471,6 +515,21 @@ func (r *Repository) DeleteFest(ctx context.Context, fest *Fest) error {
 		}
 		rows.Close()
 	}
+	if cRows, cErr := tx.Query(ctx, `
+		SELECT a.storage_key
+		FROM chat_message_attachments a
+		JOIN chat_messages m ON m.id = a.message_id
+		JOIN chat_channels c ON c.id = m.channel_id
+		WHERE c.fest_id = $1::uuid AND a.storage_key IS NOT NULL AND a.storage_key <> ''
+	`, fest.ID); cErr == nil {
+		for cRows.Next() {
+			var k string
+			if cRows.Scan(&k) == nil && k != "" {
+				deleteKeys = append(deleteKeys, k)
+			}
+		}
+		cRows.Close()
+	}
 	if r.extraMediaCollector != nil {
 		if extra, err := r.extraMediaCollector(ctx, tx, fest.ID); err == nil {
 			deleteKeys = append(deleteKeys, extra...)
@@ -479,10 +538,10 @@ func (r *Repository) DeleteFest(ctx context.Context, fest *Fest) error {
 
 	tag, err := tx.Exec(ctx, `DELETE FROM fests WHERE id = $1`, fest.ID)
 	if err != nil {
-		return fmt.Errorf("delete fest: %w", err)
+		return nil, fmt.Errorf("delete fest: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
-		return ErrFestNotFound
+		return nil, ErrFestNotFound
 	}
 
 	if r.outboxWriter != nil && len(deleteKeys) > 0 {
@@ -504,17 +563,17 @@ func (r *Repository) DeleteFest(ctx context.Context, fest *Fest) error {
 			pkgAudit.FestMetadata{FestID: fest.ID, Slug: fest.Slug, Name: fest.Name},
 		)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if err := r.auditor.RecordTx(ctx, tx, ev); err != nil {
-			return fmt.Errorf("record fest delete audit: %w", err)
+			return nil, fmt.Errorf("record fest delete audit: %w", err)
 		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit delete fest tx: %w", err)
+		return nil, fmt.Errorf("commit delete fest tx: %w", err)
 	}
-	return nil
+	return memberUserIDs, nil
 }
 
 // EnqueueLogoJob marks the fest's logo_status='processing' and inserts the media job + audit event

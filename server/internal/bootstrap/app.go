@@ -20,7 +20,6 @@ import (
 	"devclubxnst.com/cadence/internal/backup"
 	"devclubxnst.com/cadence/internal/config"
 	"devclubxnst.com/cadence/internal/database"
-	"devclubxnst.com/cadence/internal/mailer"
 	"devclubxnst.com/cadence/internal/media"
 	auditMod "devclubxnst.com/cadence/internal/modules/audit"
 	"devclubxnst.com/cadence/internal/modules/auth"
@@ -50,8 +49,6 @@ type Application struct {
 	DB            *pgxpool.Pool
 	DBState       *DBState
 	Redis         *redis.Client
-	Mailer        *mailer.Mailer
-	MailQueue     *mailer.Queue
 	Limiter       *ratelimit.Limiter
 	Realtime      *realtime.Hub
 	Logger        *slog.Logger
@@ -119,38 +116,13 @@ func NewApplication(ctx context.Context) (*Application, error) {
 
 	limiter := ratelimit.NewLimiter(redisClient)
 
-	var (
-		mailClient *mailer.Mailer
-		mailQueue  *mailer.Queue
-	)
-	if cfg.MailEnabled {
-		templateEngine, err := mailer.NewTemplateEngine()
-		if err != nil {
-			return nil, fmt.Errorf("init mailer template engine: %w", err)
-		}
-
-		mailClient, err = mailer.NewMailer(cfg, templateEngine)
-		if err != nil {
-			return nil, fmt.Errorf("init mailer: %w", err)
-		}
-
-		mailQueue, err = mailer.NewQueue(cfg.RabbitMQURL, mailClient)
-		if err != nil {
+	if cfg.RabbitMQURL != "" {
+		rabbitPingCtx, rabbitPingCancel := context.WithTimeout(ctx, 2*time.Second)
+		if rabbitErr := pingRabbitMQ(rabbitPingCtx, cfg.RabbitMQURL); rabbitErr != nil {
 			degradedStart = true
-			appLogger.Warn("RabbitMQ mail queue connection failed; mail queue disabled", slog.Any("error", err))
-		} else {
-			mailQueue.StartConsumers(ctx, cfg.MailWorkers)
+			appLogger.Warn("RabbitMQ unreachable at startup; running in degraded mode until RabbitMQ is available", slog.Any("error", rabbitErr))
 		}
-	} else {
-		appLogger.Info("mailer disabled: MAIL_ENABLED=false")
-		if cfg.RabbitMQURL != "" {
-			rabbitPingCtx, rabbitPingCancel := context.WithTimeout(ctx, 2*time.Second)
-			if rabbitErr := pingRabbitMQ(rabbitPingCtx, cfg.RabbitMQURL); rabbitErr != nil {
-				degradedStart = true
-				appLogger.Warn("RabbitMQ unreachable at startup; running in degraded mode until RabbitMQ is available", slog.Any("error", rabbitErr))
-			}
-			rabbitPingCancel()
-		}
+		rabbitPingCancel()
 	}
 
 	cookieManager := utils.NewCookieManager(
@@ -392,6 +364,9 @@ func NewApplication(ctx context.Context) (*Application, error) {
 		WithAuditor(auditRecorder).
 		WithChannelRevokeHook(func(revokeCtx context.Context, userID, channelID string) {
 			wsHub.RevokeUserTopic(revokeCtx, userID, "chat:"+channelID)
+		}).
+		WithChannelRevokeAllHook(func(revokeCtx context.Context, channelID string) {
+			wsHub.RevokeTopicAll(revokeCtx, "chat:"+channelID)
 		})
 	chatHandler := chat.NewHandler(chatService)
 
@@ -400,9 +375,12 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	festsService.WithMemberRemovedHook(func(revokeCtx context.Context, festID, userID string) {
 		chatRepo.InvalidateAllUserPermCache(revokeCtx, userID)
 		wsHub.RevokeUserTopic(revokeCtx, userID, "fest:"+festID)
+		wsHub.RevokeUserTopicsByPrefix(revokeCtx, userID, "chat:")
+		wsHub.RevokeUserTopicsByPrefix(revokeCtx, userID, "event:")
 	})
 	festsService.WithMemberAccessChangedHook(func(revokeCtx context.Context, festID, userID string) {
 		chatRepo.InvalidateAllUserPermCache(revokeCtx, userID)
+		wsHub.RevokeUserTopicsByPrefix(revokeCtx, userID, "chat:")
 	})
 	eventsService.WithAccessChangedHook(func(revokeCtx context.Context, eventID, userID string) {
 		chatRepo.InvalidateAllUserPermCache(revokeCtx, userID)
@@ -458,9 +436,10 @@ func NewApplication(ctx context.Context) (*Application, error) {
 		festID string,
 		canReadAll bool,
 		organiserEventIDs []string,
+		judgeUserID string,
 		from, to *time.Time,
 	) ([]events.FestTimelineJudgingRound, error) {
-		rows, err := judgingRepo.ListRoundsForFestTimeline(rCtx, festID, canReadAll, organiserEventIDs, from, to)
+		rows, err := judgingRepo.ListRoundsForFestTimeline(rCtx, festID, canReadAll, organiserEventIDs, judgeUserID, from, to)
 		if err != nil {
 			return nil, err
 		}
@@ -484,9 +463,10 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	}).WithFestHospitalityProvider(func(
 		rCtx context.Context,
 		festID string,
+		onlyForUserID string,
 		from, to *time.Time,
 	) ([]events.FestTimelineHospitalityItem, error) {
-		rows, err := hospRepo.ListItemsForFestTimeline(rCtx, festID, from, to)
+		rows, err := hospRepo.ListItemsForFestTimeline(rCtx, festID, onlyForUserID, from, to)
 		if err != nil {
 			return nil, err
 		}
@@ -568,7 +548,7 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	hospHandler := hospitality.NewHandler(hospService)
 
 	router.Route("/api/v3", func(r chi.Router) {
-		r.Get("/health", healthHandlerWithState(cfg, dbPool, redisClient, mailQueue, dbState, appLogger))
+		r.Get("/health", healthHandlerWithState(cfg, dbPool, redisClient, dbState, appLogger))
 		r.Group(func(r chi.Router) {
 			r.Use(RequireDBMiddleware(dbState))
 			// Resolve auth claims (when present) before ArchivedFreezeMiddleware so unauthenticated
@@ -605,8 +585,6 @@ func NewApplication(ctx context.Context) (*Application, error) {
 		DB:            dbPool,
 		DBState:       dbState,
 		Redis:         redisClient,
-		Mailer:        mailClient,
-		MailQueue:     mailQueue,
 		Limiter:       limiter,
 		Realtime:      wsHub,
 		Logger:        appLogger,

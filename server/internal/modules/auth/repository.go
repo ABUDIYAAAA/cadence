@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -41,10 +42,42 @@ func (r *Repository) UpsertUser(ctx context.Context, id, email, name string) (*U
 		RETURNING id, email, name, created_at, updated_at
 	`
 	var u User
-	if err := r.db.QueryRow(ctx, q, id, email, name).Scan(
+	err := r.db.QueryRow(ctx, q, id, email, name).Scan(
+		&u.ID, &u.Email, &u.Name, &u.CreatedAt, &u.UpdatedAt,
+	)
+	if err == nil {
+		return &u, nil
+	}
+
+	// If Kael reassigned/changed an email that is still held by another local user row,
+	// release the stale email on the conflicting row inside a transaction so login does not lock out.
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "23505" {
+		return nil, fmt.Errorf("upsert user: %w", err)
+	}
+
+	tx, txErr := r.db.Begin(ctx)
+	if txErr != nil {
+		return nil, fmt.Errorf("upsert user begin tx: %w", txErr)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, rErr := tx.Exec(ctx, `
+		UPDATE users
+		SET email = email || '.released.' || id::text,
+		    updated_at = CURRENT_TIMESTAMP
+		WHERE LOWER(email) = LOWER($1) AND id <> $2::uuid
+	`, email, id); rErr != nil {
+		return nil, fmt.Errorf("release conflicting email: %w", rErr)
+	}
+
+	if err := tx.QueryRow(ctx, q, id, email, name).Scan(
 		&u.ID, &u.Email, &u.Name, &u.CreatedAt, &u.UpdatedAt,
 	); err != nil {
-		return nil, fmt.Errorf("upsert user: %w", err)
+		return nil, fmt.Errorf("upsert user after email release: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("upsert user commit tx: %w", err)
 	}
 	return &u, nil
 }
@@ -222,18 +255,60 @@ func revokeFamilyTx(ctx context.Context, tx pgx.Tx, familyID string) error {
 	return nil
 }
 
-// RevokeRefreshTokenByHash marks a single refresh token revoked by hash (used on logout).
-func (r *Repository) RevokeRefreshTokenByHash(ctx context.Context, tokenHash string) error {
-	const q = `
+// RevokeRefreshTokenByHash revokes the entire refresh token family matching tokenHash (used on logout)
+// and returns (userID, familyID) so callers can always disconnect active WebSockets even if the JWT expired.
+func (r *Repository) RevokeRefreshTokenByHash(ctx context.Context, tokenHash string) (userID, familyID string, err error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return "", "", fmt.Errorf("begin revoke refresh token family tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	err = tx.QueryRow(ctx, `
+		SELECT user_id::text, family_id::text
+		FROM refresh_tokens
+		WHERE token_hash = $1
+		LIMIT 1
+	`, tokenHash).Scan(&userID, &familyID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", "", nil
+		}
+		return "", "", fmt.Errorf("lookup refresh token by hash: %w", err)
+	}
+
+	if _, err := tx.Exec(ctx, `
 		UPDATE refresh_tokens
 		SET is_revoked = TRUE, revoked_at = CURRENT_TIMESTAMP
-		WHERE token_hash = $1 AND is_revoked = FALSE
-	`
-	_, err := r.db.Exec(ctx, q, tokenHash)
-	if err != nil {
-		return fmt.Errorf("revoke refresh token by hash: %w", err)
+		WHERE user_id = $1::uuid AND family_id = $2::uuid AND is_revoked = FALSE
+	`, userID, familyID); err != nil {
+		return "", "", fmt.Errorf("revoke refresh token family: %w", err)
 	}
-	return nil
+	if err := tx.Commit(ctx); err != nil {
+		return "", "", fmt.Errorf("commit revoke refresh token family tx: %w", err)
+	}
+	return userID, familyID, nil
+}
+
+// LookupRefreshTokenFamily returns the family_id of the active refresh token matching tokenHash and deviceID.
+func (r *Repository) LookupRefreshTokenFamily(ctx context.Context, tokenHash, deviceID string) (string, error) {
+	var familyID string
+	err := r.db.QueryRow(ctx, `
+		SELECT family_id::text
+		FROM refresh_tokens
+		WHERE token_hash = $1
+		  AND device_id = $2
+		  AND is_revoked = FALSE
+		  AND expires_at > CURRENT_TIMESTAMP
+		LIMIT 1
+	`, tokenHash, deviceID).Scan(&familyID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", ErrRefreshTokenNotFound
+		}
+		return "", fmt.Errorf("lookup refresh token family: %w", err)
+	}
+	return familyID, nil
 }
 
 // ListActiveSessions returns all currently active sessions (refresh token families) for a user.
@@ -288,6 +363,23 @@ func (r *Repository) RevokeSessionByFamily(ctx context.Context, userID, familyID
 		return "", fmt.Errorf("revoke session by family: %w", err)
 	}
 	return deviceID, nil
+}
+
+// RevokeOtherSessionsByFamily revokes every active session for userID except keepFamilyID.
+func (r *Repository) RevokeOtherSessionsByFamily(ctx context.Context, userID, keepFamilyID string) (int64, error) {
+	const q = `
+		UPDATE refresh_tokens
+		SET is_revoked = TRUE, revoked_at = CURRENT_TIMESTAMP
+		WHERE user_id = $1
+		  AND family_id <> $2::uuid
+		  AND is_revoked = FALSE
+		  AND expires_at > CURRENT_TIMESTAMP
+	`
+	tag, err := r.db.Exec(ctx, q, userID, keepFamilyID)
+	if err != nil {
+		return 0, fmt.Errorf("revoke other sessions by family: %w", err)
+	}
+	return tag.RowsAffected(), nil
 }
 
 // RevokeOtherSessions revokes every active session for userID except the one bound to keepDeviceID.

@@ -68,6 +68,18 @@ func (r *Repository) UpsertRubric(ctx context.Context, rub Rubric) (*Rubric, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// Block destructive criterion replacement (which cascades to judging_criterion_scores)
+	// whenever any scorecard already exists for this round.
+	var hasScorecards bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM judging_scorecards WHERE round_id = $1::uuid)
+	`, rub.RoundID).Scan(&hasScorecards); err != nil {
+		return nil, fmt.Errorf("check existing scorecards: %w", err)
+	}
+	if hasScorecards {
+		return nil, ErrScoresLocked
+	}
+
 	var rubricID string
 	err = tx.QueryRow(ctx, `
 		INSERT INTO judging_rubrics (
@@ -242,6 +254,18 @@ func (r *Repository) UpsertScorecard(
 	explicitDuration *int,
 	scores []ComputedCriterionScore,
 ) (*Scorecard, error) {
+	return r.upsertScorecardTx(ctx, festID, eventID, roundID, panelID, panelEntryID, judgeUserID, status, notes, totalScore, explicitDuration, scores, false)
+}
+
+func (r *Repository) upsertScorecardTx(
+	ctx context.Context,
+	festID, eventID, roundID, panelID, panelEntryID, judgeUserID string,
+	status, notes string,
+	totalScore float64,
+	explicitDuration *int,
+	scores []ComputedCriterionScore,
+	overrideLocked bool,
+) (*Scorecard, error) {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -249,11 +273,47 @@ func (r *Repository) UpsertScorecard(
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	now := time.Now().UTC()
+
+	// Re-verify round status and lock flags inside the transaction to eliminate TOCTOU races.
+	var roundStatus string
+	var roundLocked bool
+	if err := tx.QueryRow(ctx, `
+		SELECT status, scores_locked FROM event_judging_rounds
+		WHERE id = $1::uuid
+		FOR SHARE
+	`, roundID).Scan(&roundStatus, &roundLocked); err != nil {
+		return nil, fmt.Errorf("lock round for scorecard upsert: %w", err)
+	}
+	if roundStatus != RoundStatusActive {
+		return nil, ErrRoundNotActive
+	}
+	if roundLocked && !overrideLocked {
+		return nil, ErrScoresLocked
+	}
+
+	var entryLocked bool
+	if err := tx.QueryRow(ctx, `
+		SELECT scores_locked FROM judging_panel_entries
+		WHERE id = $1::uuid
+		FOR UPDATE
+	`, panelEntryID).Scan(&entryLocked); err != nil {
+		return nil, fmt.Errorf("lock panel entry for scorecard upsert: %w", err)
+	}
+	if entryLocked && !overrideLocked {
+		return nil, ErrScoresLocked
+	}
+
 	var existingStarted *time.Time
-	_ = tx.QueryRow(ctx, `
-		SELECT started_at FROM judging_scorecards
+	var existingStatus string
+	if scanErr := tx.QueryRow(ctx, `
+		SELECT started_at, status FROM judging_scorecards
 		WHERE panel_entry_id = $1::uuid AND judge_user_id = $2::uuid
-	`, panelEntryID, judgeUserID).Scan(&existingStarted)
+		FOR UPDATE
+	`, panelEntryID, judgeUserID).Scan(&existingStarted, &existingStatus); scanErr == nil {
+		if existingStatus == ScorecardStatusSubmitted && status == ScorecardStatusDraft && !overrideLocked {
+			return nil, ErrScoresLocked
+		}
+	}
 
 	durationSecs := 0
 	if explicitDuration != nil && *explicitDuration >= 0 {
@@ -548,9 +608,14 @@ func (r *Repository) GetRoundByPublicToken(ctx context.Context, token string) (*
 		       (SELECT COUNT(*) FROM judging_panel_entries pe WHERE pe.round_id = rd.id) AS assigned_entry_count,
 		       rd.created_by::text, rd.created_at, rd.updated_at
 		FROM event_judging_rounds rd
+		JOIN fests f ON f.id = rd.fest_id
+		JOIN events e ON e.id = rd.event_id
 		LEFT JOIN event_tracks tr ON tr.id = rd.track_id
 		LEFT JOIN canvasflow_forms cf ON cf.id = rd.form_id
 		WHERE rd.public_leaderboard_token = $1
+		  AND rd.status <> 'draft'
+		  AND f.status <> 'draft'
+		  AND e.status = 'published'
 	`, token).Scan(
 		&rd.ID, &rd.FestID, &rd.EventID,
 		&rd.TrackID, &rd.TrackName, &rd.TrackWaitingRoom,

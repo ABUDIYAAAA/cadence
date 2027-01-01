@@ -251,7 +251,7 @@ func (s *Service) validateRoundReferences(ctx context.Context, festID, eventID s
 		}
 	}
 	if f := trimPtr(formID); f != nil {
-		ok, err := s.repo.FormBelongsToFest(ctx, festID, *f)
+		ok, err := s.repo.FormBelongsToEvent(ctx, festID, eventID, *f)
 		if err != nil {
 			return err
 		}

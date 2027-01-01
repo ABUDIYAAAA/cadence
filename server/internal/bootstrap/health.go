@@ -14,7 +14,6 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"devclubxnst.com/cadence/internal/config"
-	"devclubxnst.com/cadence/internal/mailer"
 	"devclubxnst.com/cadence/pkg/utils"
 )
 
@@ -103,16 +102,14 @@ func HealthHandler(
 	cfg *config.Config,
 	dbPool *pgxpool.Pool,
 	redisClient *redis.Client,
-	mailQueue *mailer.Queue,
 ) http.HandlerFunc {
-	return healthHandlerWithState(cfg, dbPool, redisClient, mailQueue, nil, nil)
+	return healthHandlerWithState(cfg, dbPool, redisClient, nil, nil)
 }
 
 func healthHandlerWithState(
 	cfg *config.Config,
 	dbPool *pgxpool.Pool,
 	redisClient *redis.Client,
-	mailQueue *mailer.Queue,
 	dbState *DBState,
 	logger *slog.Logger,
 ) http.HandlerFunc {
@@ -141,19 +138,14 @@ func healthHandlerWithState(
 			redisStatus = "down"
 		}
 
-		rabbitStatus := "down"
-		if mailQueue != nil {
-			if mailQueue.IsHealthy() {
-				rabbitStatus = "up"
-			}
-		} else if cfg != nil && strings.TrimSpace(cfg.RabbitMQURL) != "" {
+		rabbitStatus := "disabled"
+		if cfg != nil && strings.TrimSpace(cfg.RabbitMQURL) != "" {
+			rabbitStatus = "down"
 			pingCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 			if err := pingRabbitMQ(pingCtx, cfg.RabbitMQURL); err == nil {
 				rabbitStatus = "up"
 			}
 			cancel()
-		} else if cfg == nil || !cfg.MailEnabled {
-			rabbitStatus = "disabled"
 		}
 
 		overallStatus := "ok"

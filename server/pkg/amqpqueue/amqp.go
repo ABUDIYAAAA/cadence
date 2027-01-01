@@ -23,6 +23,8 @@ type AMQPBroker struct {
 
 	pubMu sync.Mutex
 	pubCh *amqp.Channel
+
+	consumersWG sync.WaitGroup
 }
 
 // NewAMQPBroker connects to RabbitMQ, declares the primary queue (and DLQ if
@@ -188,6 +190,14 @@ func (b *AMQPBroker) Publish(ctx context.Context, body []byte, opts ...PublishOp
 	return nil
 }
 
+// Wait blocks until all consumer goroutines started by StartConsumers have exited.
+func (b *AMQPBroker) Wait() {
+	if b == nil {
+		return
+	}
+	b.consumersWG.Wait()
+}
+
 // StartConsumers launches background worker goroutines that automatically
 // reconnect with exponential backoff if RabbitMQ restarts or drops the channel.
 func (b *AMQPBroker) StartConsumers(ctx context.Context, workers int, handler Handler) {
@@ -201,9 +211,11 @@ func (b *AMQPBroker) StartConsumers(ctx context.Context, workers int, handler Ha
 	var wg sync.WaitGroup
 	for i := 1; i <= workers; i++ {
 		wg.Add(1)
+		b.consumersWG.Add(1)
 		workerID := i
 		go func() {
 			defer wg.Done()
+			defer b.consumersWG.Done()
 			b.runWorkerLoop(ctx, workerID, handler)
 		}()
 	}
@@ -368,12 +380,15 @@ func (b *AMQPBroker) handleDelivery(ctx context.Context, ch *amqp.Channel, deliv
 	}
 
 	nextAttempt := attempt + 1
+	backoff := retryBackoffDuration(nextAttempt)
 	b.cfg.Logger.Warn("Transient consumer failure; scheduling bounded retry",
 		slog.String("queue", b.cfg.QueueName),
 		slog.Int("attempt", nextAttempt),
 		slog.Int("max_retries", b.cfg.MaxRetries),
+		slog.Duration("backoff", backoff),
 		slog.Any("error", err),
 	)
+	sleepOrCancel(ctx, backoff)
 
 	ts := delivery.Timestamp
 	if ts.IsZero() {
@@ -389,6 +404,20 @@ func (b *AMQPBroker) handleDelivery(ctx context.Context, ch *amqp.Channel, deliv
 		return
 	}
 	_ = delivery.Ack(false)
+}
+
+func retryBackoffDuration(attempt int) time.Duration {
+	if attempt <= 1 {
+		return time.Second
+	}
+	if attempt >= 6 {
+		return 30 * time.Second
+	}
+	d := time.Second * time.Duration(1<<uint(attempt-1))
+	if d > 30*time.Second {
+		return 30 * time.Second
+	}
+	return d
 }
 
 func (b *AMQPBroker) invokeTerminalFailure(msg Delivery, err error, permanent bool) {

@@ -248,10 +248,12 @@ func (r *Repository) GetFormByID(ctx context.Context, festID, formID string) (*F
 func (r *Repository) GetFormsByRemoteID(ctx context.Context, remoteFormID string) ([]Form, error) {
 	rows, err := r.db.Query(ctx, `
 		SELECT id, fest_id, event_id, connection_id, remote_form_id, title, builder_url,
-		       purpose, access_mode, is_active, schema_json, schema_synced_at,
+		       purpose, access_mode, is_active, deadline, schema_json, schema_synced_at,
 		       auto_sync_action, field_mappings_json, created_by, created_at, updated_at
 		FROM canvasflow_forms
 		WHERE remote_form_id = $1
+		  AND is_active = TRUE
+		  AND (deadline IS NULL OR deadline > CURRENT_TIMESTAMP)
 	`, remoteFormID)
 	if err != nil {
 		return nil, fmt.Errorf("get canvasflow forms by remote id: %w", err)
@@ -264,7 +266,7 @@ func (r *Repository) GetFormsByRemoteID(ctx context.Context, remoteFormID string
 		var mappingsRaw []byte
 		if err := rows.Scan(
 			&f.ID, &f.FestID, &f.EventID, &f.ConnectionID, &f.RemoteFormID, &f.Title, &f.BuilderURL,
-			&f.Purpose, &f.AccessMode, &f.IsActive, &f.SchemaJSON, &f.SchemaSyncedAt,
+			&f.Purpose, &f.AccessMode, &f.IsActive, &f.Deadline, &f.SchemaJSON, &f.SchemaSyncedAt,
 			&f.AutoSyncAction, &mappingsRaw, &f.CreatedBy, &f.CreatedAt, &f.UpdatedAt,
 		); err != nil {
 			return nil, err
@@ -278,11 +280,13 @@ func (r *Repository) GetFormsByRemoteID(ctx context.Context, remoteFormID string
 func (r *Repository) ListActiveFormsForReconcile(ctx context.Context) ([]Form, error) {
 	rows, err := r.db.Query(ctx, `
 		SELECT f.id, f.fest_id, f.event_id, f.connection_id, f.remote_form_id, f.title, f.builder_url,
-		       f.purpose, f.access_mode, f.is_active, f.schema_json, f.schema_synced_at,
+		       f.purpose, f.access_mode, f.is_active, f.deadline, f.schema_json, f.schema_synced_at,
 		       f.auto_sync_action, f.field_mappings_json, f.created_by, f.created_at, f.updated_at
 		FROM canvasflow_forms f
 		JOIN canvasflow_connections c ON c.id = f.connection_id
-		WHERE f.is_active = TRUE AND c.status = 'active'
+		WHERE f.is_active = TRUE
+		  AND c.status = 'active'
+		  AND (f.deadline IS NULL OR f.deadline > CURRENT_TIMESTAMP)
 		ORDER BY f.updated_at DESC
 		LIMIT 200
 	`)
@@ -297,7 +301,7 @@ func (r *Repository) ListActiveFormsForReconcile(ctx context.Context) ([]Form, e
 		var mappingsRaw []byte
 		if err := rows.Scan(
 			&f.ID, &f.FestID, &f.EventID, &f.ConnectionID, &f.RemoteFormID, &f.Title, &f.BuilderURL,
-			&f.Purpose, &f.AccessMode, &f.IsActive, &f.SchemaJSON, &f.SchemaSyncedAt,
+			&f.Purpose, &f.AccessMode, &f.IsActive, &f.Deadline, &f.SchemaJSON, &f.SchemaSyncedAt,
 			&f.AutoSyncAction, &mappingsRaw, &f.CreatedBy, &f.CreatedAt, &f.UpdatedAt,
 		); err != nil {
 			return nil, err

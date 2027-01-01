@@ -511,6 +511,11 @@ func (s *Service) CreateBudgetItem(ctx context.Context, festSlug, guestID, userI
 		return nil, ErrInvalidBudgetAmount
 	}
 
+	proofURL, err := pnl.ValidateOptionalProofURL(req.ProofURL)
+	if err != nil {
+		return nil, err
+	}
+
 	initStatus, revBy, revAt, shouldMerge := pnl.ResolveInitialBudgetStatus(access.HasPermission(fests.PermFestPnLCreate), userID, time.Now().UTC())
 	b := BudgetItem{
 		FestID:     fest.ID,
@@ -519,7 +524,7 @@ func (s *Service) CreateBudgetItem(ctx context.Context, festSlug, guestID, userI
 		EntryType:  entryType,
 		Amount:     req.Amount,
 		Reason:     strings.TrimSpace(req.Reason),
-		ProofURL:   req.ProofURL,
+		ProofURL:   proofURL,
 		Status:     initStatus,
 		CreatedBy:  &userID,
 		ReviewedBy: revBy,
@@ -545,13 +550,17 @@ func (s *Service) CreateBudgetItem(ctx context.Context, festSlug, guestID, userI
 }
 
 func (s *Service) UpdateBudgetItem(ctx context.Context, festSlug, guestID, itemID, userID string, req UpdateBudgetItemRequest) (*BudgetItem, error) {
-	fest, _, guest, err := s.authorizeGuestAccess(ctx, festSlug, guestID, userID)
+	fest, access, guest, err := s.authorizeGuestAccess(ctx, festSlug, guestID, userID)
 	if err != nil {
 		return nil, err
 	}
 	existing, err := s.repo.GetBudgetItemByID(ctx, guest.ID, itemID)
 	if err != nil {
 		return nil, err
+	}
+	isCreator := existing.CreatedBy != nil && *existing.CreatedBy == userID
+	if !isCreator && !access.HasPermission(fests.PermFestHospitalityManage) && !access.HasPermission(fests.PermFestPnLUpdate) {
+		return nil, ErrForbidden
 	}
 	if existing.Status == BudgetStatusApproved {
 		return nil, ErrBudgetAlreadyApproved
@@ -580,7 +589,11 @@ func (s *Service) UpdateBudgetItem(ctx context.Context, festSlug, guestID, itemI
 		existing.Reason = strings.TrimSpace(*req.Reason)
 	}
 	if req.ProofURL != nil {
-		existing.ProofURL = req.ProofURL
+		proofURL, err := pnl.ValidateOptionalProofURL(req.ProofURL)
+		if err != nil {
+			return nil, err
+		}
+		existing.ProofURL = proofURL
 	}
 	existing.Status = BudgetStatusPendingApproval
 	updated, err := s.repo.UpdateBudgetItem(ctx, *existing)
@@ -597,13 +610,17 @@ func (s *Service) UpdateBudgetItem(ctx context.Context, festSlug, guestID, itemI
 }
 
 func (s *Service) DeleteBudgetItem(ctx context.Context, festSlug, guestID, itemID, userID string) error {
-	fest, _, guest, err := s.authorizeGuestAccess(ctx, festSlug, guestID, userID)
+	fest, access, guest, err := s.authorizeGuestAccess(ctx, festSlug, guestID, userID)
 	if err != nil {
 		return err
 	}
 	existing, err := s.repo.GetBudgetItemByID(ctx, guest.ID, itemID)
 	if err != nil {
 		return err
+	}
+	isCreator := existing.CreatedBy != nil && *existing.CreatedBy == userID
+	if !isCreator && !access.HasPermission(fests.PermFestHospitalityManage) && !access.HasPermission(fests.PermFestPnLUpdate) {
+		return ErrForbidden
 	}
 	if existing.Status == BudgetStatusApproved {
 		return ErrBudgetAlreadyApproved

@@ -213,11 +213,44 @@ func (h *Handler) HandleRefresh(w http.ResponseWriter, r *http.Request) {
 	utils.JSON(w, http.StatusOK, MessageResponse{Message: "session refreshed"})
 }
 
-// HandleLogout revokes our local refresh token (if present) and clears our cookies (no Kael OIDC revoke).
-func (h *Handler) HandleLogout(w http.ResponseWriter, r *http.Request) {
-	if refreshToken, err := h.cookieManager.GetSignedCookie(r, utils.RefreshTokenCookieName); err == nil && refreshToken != "" {
-		_ = h.service.Logout(r.Context(), refreshToken)
+// isAllowedCookieOrigin enforces an Origin/Referer check on state-changing cookie endpoints
+// when cookies are configured with SameSite=None.
+func (h *Handler) isAllowedCookieOrigin(r *http.Request) bool {
+	if h.cfg == nil || !strings.EqualFold(h.cfg.CookieSameSite, "none") || strings.TrimSpace(h.cfg.FrontendURL) == "" {
+		return true
 	}
+	allowed, err := url.Parse(strings.TrimSpace(h.cfg.FrontendURL))
+	if err != nil || allowed.Scheme == "" || allowed.Host == "" {
+		return true
+	}
+	allowedOrigin := strings.ToLower(allowed.Scheme + "://" + allowed.Host)
+
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		u, uErr := url.Parse(origin)
+		if uErr != nil || u.Scheme == "" || u.Host == "" {
+			return false
+		}
+		return strings.ToLower(u.Scheme+"://"+u.Host) == allowedOrigin
+	}
+	if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
+		u, uErr := url.Parse(ref)
+		if uErr != nil || u.Scheme == "" || u.Host == "" {
+			return false
+		}
+		return strings.ToLower(u.Scheme+"://"+u.Host) == allowedOrigin
+	}
+	return false
+}
+
+// HandleLogout revokes our local refresh token family (if present), disconnects active WebSockets,
+// and clears our cookies (no Kael OIDC revoke).
+func (h *Handler) HandleLogout(w http.ResponseWriter, r *http.Request) {
+	if !h.isAllowedCookieOrigin(r) {
+		utils.ErrorJSON(w, http.StatusForbidden, "origin not allowed")
+		return
+	}
+	refreshToken, _ := h.cookieManager.GetSignedCookie(r, utils.RefreshTokenCookieName)
+	_ = h.service.Logout(r.Context(), refreshToken)
 	h.clearAuthCookies(w)
 	utils.JSON(w, http.StatusOK, MessageResponse{Message: "logged out"})
 }
@@ -353,7 +386,8 @@ func (h *Handler) HandleRevokeSessions(w http.ResponseWriter, r *http.Request) {
 			h.clearAuthCookies(w)
 		}
 	} else {
-		revoked, err = h.service.RevokeOtherSessions(r.Context(), userID, ratelimit.GetDeviceID(r.Context()))
+		refreshToken, _ := h.cookieManager.GetSignedCookie(r, utils.RefreshTokenCookieName)
+		revoked, err = h.service.RevokeOtherSessionsByFamily(r.Context(), userID, refreshToken, ratelimit.GetDeviceID(r.Context()))
 	}
 	if err != nil {
 		utils.ErrorJSON(w, http.StatusInternalServerError, "failed to revoke sessions")

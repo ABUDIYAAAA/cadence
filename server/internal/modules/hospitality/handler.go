@@ -9,7 +9,17 @@ import (
 	"devclubxnst.com/cadence/internal/modules/fests"
 	"devclubxnst.com/cadence/pkg/utils"
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 )
+
+func requireUUIDParam(w http.ResponseWriter, r *http.Request, name string) (string, bool) {
+	val := chi.URLParam(r, name)
+	if _, err := uuid.Parse(val); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid "+name)
+		return "", false
+	}
+	return val, true
+}
 
 type Handler struct {
 	service *Service
@@ -41,7 +51,11 @@ func (h *Handler) HandleGetGuest(w http.ResponseWriter, r *http.Request) {
 		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	guest, err := h.service.GetGuest(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "guestId"), userID)
+	guestID, ok := requireUUIDParam(w, r, "guestId")
+	if !ok {
+		return
+	}
+	guest, err := h.service.GetGuest(r.Context(), chi.URLParam(r, "slug"), guestID, userID)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -79,7 +93,11 @@ func (h *Handler) HandleUpdateGuest(w http.ResponseWriter, r *http.Request) {
 		utils.ErrorJSON(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	guest, err := h.service.UpdateGuest(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "guestId"), userID, req)
+	guestID, ok := requireUUIDParam(w, r, "guestId")
+	if !ok {
+		return
+	}
+	guest, err := h.service.UpdateGuest(r.Context(), chi.URLParam(r, "slug"), guestID, userID, req)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -93,7 +111,11 @@ func (h *Handler) HandleDeleteGuest(w http.ResponseWriter, r *http.Request) {
 		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	if err := h.service.DeleteGuest(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "guestId"), userID); err != nil {
+	guestID, ok := requireUUIDParam(w, r, "guestId")
+	if !ok {
+		return
+	}
+	if err := h.service.DeleteGuest(r.Context(), chi.URLParam(r, "slug"), guestID, userID); err != nil {
 		writeError(w, err)
 		return
 	}

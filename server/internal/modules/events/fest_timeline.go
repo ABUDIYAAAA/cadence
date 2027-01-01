@@ -74,6 +74,7 @@ type FestJudgingRoundsProvider func(
 	festID string,
 	canReadAll bool,
 	organiserEventIDs []string,
+	judgeUserID string,
 	from, to *time.Time,
 ) ([]FestTimelineJudgingRound, error)
 
@@ -91,7 +92,8 @@ type FestTimelineHospitalityItem struct {
 }
 
 // FestHospitalityProvider fetches hospitality schedule items for authorized callers.
-type FestHospitalityProvider func(ctx context.Context, festID string, from, to *time.Time) ([]FestTimelineHospitalityItem, error)
+// When onlyForUserID is non-empty, results are restricted to guests where that user is an assigned POC.
+type FestHospitalityProvider func(ctx context.Context, festID, onlyForUserID string, from, to *time.Time) ([]FestTimelineHospitalityItem, error)
 
 // FestTimelineCheckinGate is a narrow check-in gate window projection.
 type FestTimelineCheckinGate struct {
@@ -500,12 +502,17 @@ func (s *Service) GetFestTimeline(ctx context.Context, festSlug, userID, userEma
 		}
 	}
 
-	canReadAllJudging := access.IsOwner || access.IsOrganiser ||
+	canReadAllJudging := access.IsOwner ||
 		access.HasPermission(fests.PermFestJudgingManage) ||
 		access.HasPermission(fests.PermFestJudgingCoordinate)
-	canReadJudging := canReadAllJudging || access.HasPermission(fests.PermFestJudgingScore) || len(organiserEventIDs) > 0
+	canScoreJudging := access.HasPermission(fests.PermFestJudgingScore)
+	canReadJudging := canReadAllJudging || canScoreJudging || len(organiserEventIDs) > 0
 	if filter.IncludeJudging && s.judgingRoundsProvider != nil && canReadJudging {
-		rounds, err := s.judgingRoundsProvider(ctx, fest.ID, canReadAllJudging || access.HasPermission(fests.PermFestJudgingScore), organiserEventIDs, filter.From, filter.To)
+		judgeUserID := ""
+		if !canReadAllJudging && canScoreJudging {
+			judgeUserID = userID
+		}
+		rounds, err := s.judgingRoundsProvider(ctx, fest.ID, canReadAllJudging, organiserEventIDs, judgeUserID, filter.From, filter.To)
 		if err != nil {
 			return nil, err
 		}
@@ -528,11 +535,16 @@ func (s *Service) GetFestTimeline(ctx context.Context, festSlug, userID, userEma
 		}
 	}
 
-	canReadHospitality := access.IsOwner || access.IsOrganiser ||
-		access.HasPermission(fests.PermFestHospitalityManage) ||
+	canReadAllHospitality := access.IsOwner ||
+		access.HasPermission(fests.PermFestHospitalityManage)
+	canReadHospitality := canReadAllHospitality ||
 		access.HasPermission(fests.PermFestHospitalityCoord)
 	if filter.IncludeHospitality && s.hospitalityProvider != nil && canReadHospitality {
-		hospItems, err := s.hospitalityProvider(ctx, fest.ID, filter.From, filter.To)
+		onlyForUserID := ""
+		if !canReadAllHospitality {
+			onlyForUserID = userID
+		}
+		hospItems, err := s.hospitalityProvider(ctx, fest.ID, onlyForUserID, filter.From, filter.To)
 		if err != nil {
 			return nil, err
 		}
@@ -553,7 +565,7 @@ func (s *Service) GetFestTimeline(ctx context.Context, festSlug, userID, userEma
 		}
 	}
 
-	canReadAllCheckins := access.IsOwner || access.IsOrganiser ||
+	canReadAllCheckins := access.IsOwner ||
 		access.HasPermission(fests.PermFestCheckinsManage) ||
 		access.HasPermission(fests.PermFestCheckinsScan)
 	if filter.IncludeCheckins && s.checkinGatesProvider != nil && (canReadAllCheckins || len(organiserEventIDs) > 0) {

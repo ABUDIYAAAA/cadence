@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"devclubxnst.com/cadence/internal/modules/fests"
+	"devclubxnst.com/cadence/internal/modules/pnl"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
@@ -489,12 +490,16 @@ func (s *Service) UpdateTaskFinance(ctx context.Context, festSlug, taskID, userI
 	if !canSyncTaskFinance(callerAccess) {
 		return nil, ErrForbidden
 	}
+	safeProofURL, err := pnl.ValidateOptionalProofURL(req.ProofURL)
+	if err != nil {
+		return nil, err
+	}
 	updated, err := s.repo.UpdateTaskFinance(ctx, fest.ID, taskID, req.ActualAmount)
 	if err != nil {
 		return nil, err
 	}
 	if s.taskFinanceSync != nil {
-		s.taskFinanceSync(ctx, fest, updated, userID, req.ProofURL, strings.TrimSpace(req.Note))
+		s.taskFinanceSync(ctx, fest, updated, userID, safeProofURL, strings.TrimSpace(req.Note))
 	}
 	return updated, nil
 }

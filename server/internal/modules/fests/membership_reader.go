@@ -75,7 +75,7 @@ func (r *Repository) ResolveEligibleMember(ctx context.Context, festID, memberID
 	var m EligibleMemberInfo
 	err := r.db.QueryRow(ctx, `
 		SELECT fm.id::text, fm.user_id::text,
-		       COALESCE(NULLIF(fm.name, ''), u.name, ''),
+		       COALESCE(NULLIF(fm.invited_name, ''), u.name, ''),
 		       COALESCE(NULLIF(fm.email, ''), u.email, ''),
 		       COALESCE(BOOL_OR(g.is_organiser), FALSE)
 		FROM fest_members fm
@@ -112,7 +112,7 @@ func (r *Repository) UserHasSystemRole(ctx context.Context, festID, userID, role
 // ListMembersBySystemRole returns all claimed fest members holding the given system role.
 func (r *Repository) ListMembersBySystemRole(ctx context.Context, festID, roleName string) ([]SystemRoleMember, error) {
 	rows, err := r.db.Query(ctx, `
-		SELECT fm.id::text, fm.user_id::text, COALESCE(NULLIF(fm.name, ''), u.name, ''), fm.email
+		SELECT fm.id::text, fm.user_id::text, COALESCE(NULLIF(fm.invited_name, ''), u.name, ''), fm.email
 		FROM fest_members fm
 		JOIN fest_member_groups mg ON mg.member_id = fm.id
 		JOIN fest_permission_groups g ON g.id = mg.group_id
@@ -121,7 +121,7 @@ func (r *Repository) ListMembersBySystemRole(ctx context.Context, festID, roleNa
 		  AND fm.user_id IS NOT NULL
 		  AND g.is_system = TRUE
 		  AND g.name = $2
-		ORDER BY COALESCE(NULLIF(fm.name, ''), u.name, fm.email) ASC
+		ORDER BY COALESCE(NULLIF(fm.invited_name, ''), u.name, fm.email) ASC
 	`, festID, roleName)
 	if err != nil {
 		return nil, fmt.Errorf("list fest members by system role %q: %w", roleName, err)

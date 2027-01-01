@@ -421,41 +421,66 @@ func (r *Repository) CancelRegistration(
 	regID, callerID string,
 	isOrganiser bool,
 ) (cancelled *Registration, autoPromoted *Registration, teamDisbanded bool, err error) {
+	cancelled, autoPromoted, teamDisbanded, _, err = r.cancelRegistrationWithAffected(ctx, fest, ev, regID, callerID, isOrganiser)
+	return cancelled, autoPromoted, teamDisbanded, err
+}
+
+func (r *Repository) cancelRegistrationWithAffected(
+	ctx context.Context,
+	fest *fests.Fest,
+	ev *Event,
+	regID, callerID string,
+	isOrganiser bool,
+) (cancelled *Registration, autoPromoted *Registration, teamDisbanded bool, affectedUserIDs []string, err error) {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
-		return nil, nil, false, fmt.Errorf("begin cancel registration tx: %w", err)
+		return nil, nil, false, nil, fmt.Errorf("begin cancel registration tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	// Canonical lock order: events -> event_teams -> event_registrations
 	liveEv, err := lockEventForWriteTx(ctx, tx, ev)
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, false, nil, err
 	}
 
 	// Pre-read team_id (without locking) so if it's a team registration we lock event_teams BEFORE event_registrations.
 	var maybeTeamID *string
 	if err := tx.QueryRow(ctx, `SELECT team_id FROM event_registrations WHERE id = $1 AND event_id = $2`, regID, liveEv.ID).Scan(&maybeTeamID); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, nil, false, ErrRegistrationNotFound
+			return nil, nil, false, nil, ErrRegistrationNotFound
 		}
-		return nil, nil, false, fmt.Errorf("lookup registration team: %w", err)
+		return nil, nil, false, nil, fmt.Errorf("lookup registration team: %w", err)
 	}
 	if maybeTeamID != nil {
 		if _, err := tx.Exec(ctx, `SELECT id FROM event_teams WHERE id = $1 FOR UPDATE`, *maybeTeamID); err != nil {
-			return nil, nil, false, fmt.Errorf("lock team for cancel: %w", err)
+			return nil, nil, false, nil, fmt.Errorf("lock team for cancel: %w", err)
+		}
+		// Capture team member user IDs BEFORE cancelRegistrationTx may delete event_teams (ON DELETE SET NULL clears team_id).
+		mRows, mErr := tx.Query(ctx, `SELECT user_id FROM event_team_members WHERE team_id = $1 AND user_id IS NOT NULL`, *maybeTeamID)
+		if mErr == nil {
+			for mRows.Next() {
+				var uid string
+				if mRows.Scan(&uid) == nil && uid != "" {
+					affectedUserIDs = append(affectedUserIDs, uid)
+				}
+			}
+			mRows.Close()
 		}
 	}
 
 	cancelled, autoPromoted, teamDisbanded, err = r.cancelRegistrationTx(ctx, tx, fest, liveEv, regID, callerID, isOrganiser, false)
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, false, nil, err
+	}
+	if len(affectedUserIDs) == 0 && cancelled != nil && cancelled.UserID != nil && *cancelled.UserID != "" {
+		affectedUserIDs = append(affectedUserIDs, *cancelled.UserID)
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return nil, nil, false, fmt.Errorf("commit cancel registration tx: %w", err)
+		return nil, nil, false, nil, fmt.Errorf("commit cancel registration tx: %w", err)
 	}
-	return cancelled, autoPromoted, teamDisbanded, nil
+	return cancelled, autoPromoted, teamDisbanded, affectedUserIDs, nil
 }
 
 // cancelRegistrationTx executes cancellation + optional team disband + auto_fifo promotion inside an active tx
@@ -639,11 +664,12 @@ func (r *Repository) PromoteRegistration(ctx context.Context, fest *fests.Fest, 
 	}
 
 	var status string
+	var teamID *string
 	err = tx.QueryRow(ctx, `
-		SELECT status FROM event_registrations
+		SELECT status, team_id FROM event_registrations
 		WHERE id = $1 AND event_id = $2
 		FOR UPDATE
-	`, regID, liveEv.ID).Scan(&status)
+	`, regID, liveEv.ID).Scan(&status, &teamID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrRegistrationNotFound
@@ -652,6 +678,16 @@ func (r *Repository) PromoteRegistration(ctx context.Context, fest *fests.Fest, 
 	}
 	if status != RegStatusWaitlisted {
 		return nil, ErrNotWaitlisted
+	}
+
+	if teamID != nil && *teamID != "" && liveEv.ParticipationMode == ParticipationTeam {
+		var memberCount int
+		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM event_team_members WHERE team_id = $1`, *teamID).Scan(&memberCount); err != nil {
+			return nil, fmt.Errorf("count team members for promote: %w", err)
+		}
+		if memberCount < liveEv.MinTeamSize || memberCount > liveEv.MaxTeamSize {
+			return nil, ErrTeamSizeOutOfBounds
+		}
 	}
 
 	if liveEv.MaxCapacity != nil {
@@ -930,7 +966,14 @@ func (s *Service) RegisterSolo(ctx context.Context, festSlug, eventSlug, userID,
 	if err := checkRegistrationOpen(ev, time.Now().UTC()); err != nil {
 		return nil, err
 	}
-	return s.repo.RegisterSolo(ctx, fest, ev, userID)
+	reg, err := s.repo.RegisterSolo(ctx, fest, ev, userID)
+	if err != nil {
+		return nil, err
+	}
+	if s.onAccessChanged != nil {
+		s.onAccessChanged(ctx, ev.ID, userID)
+	}
+	return reg, nil
 }
 
 func (s *Service) RegisterTeam(ctx context.Context, festSlug, eventSlug, teamID, userID, userEmail string) (*Registration, error) {
@@ -944,7 +987,12 @@ func (s *Service) RegisterTeam(ctx context.Context, festSlug, eventSlug, teamID,
 	if err := checkRegistrationOpen(ev, time.Now().UTC()); err != nil {
 		return nil, err
 	}
-	return s.repo.RegisterTeam(ctx, fest, ev, teamID, userID)
+	reg, err := s.repo.RegisterTeam(ctx, fest, ev, teamID, userID)
+	if err != nil {
+		return nil, err
+	}
+	s.notifyAccessChangedForReg(ctx, ev.ID, reg)
+	return reg, nil
 }
 
 func (s *Service) ListRegistrations(ctx context.Context, festSlug, eventSlug, userID, userEmail, statusFilter string, mineOnly bool, limit, offset int) ([]Registration, int, int, error) {
@@ -978,25 +1026,30 @@ func (s *Service) CancelRegistration(ctx context.Context, festSlug, eventSlug, r
 			isOrganiser = true
 		}
 	}
-	cancelled, promoted, didPromote, err := s.repo.CancelRegistration(ctx, fest, ev, regID, callerID, isOrganiser)
+	cancelled, promoted, teamDisbanded, affectedUserIDs, err := s.repo.cancelRegistrationWithAffected(ctx, fest, ev, regID, callerID, isOrganiser)
 	if err != nil {
 		return nil, nil, false, err
 	}
 	if s.onAccessChanged != nil {
-		if uids, uerr := s.repo.ResolveRegistrationRecipientUserIDs(ctx, cancelled); uerr == nil {
-			for _, uid := range uids {
-				s.onAccessChanged(ctx, ev.ID, uid)
-			}
+		for _, uid := range affectedUserIDs {
+			s.onAccessChanged(ctx, ev.ID, uid)
 		}
-		if didPromote && promoted != nil {
-			if uids, uerr := s.repo.ResolveRegistrationRecipientUserIDs(ctx, promoted); uerr == nil {
-				for _, uid := range uids {
-					s.onAccessChanged(ctx, ev.ID, uid)
-				}
-			}
+		if promoted != nil {
+			s.notifyAccessChangedForReg(ctx, ev.ID, promoted)
 		}
 	}
-	return cancelled, promoted, didPromote, nil
+	return cancelled, promoted, teamDisbanded, nil
+}
+
+func (s *Service) notifyAccessChangedForReg(ctx context.Context, eventID string, reg *Registration) {
+	if s.onAccessChanged == nil || reg == nil {
+		return
+	}
+	if uids, err := s.repo.ResolveRegistrationRecipientUserIDs(ctx, reg); err == nil {
+		for _, uid := range uids {
+			s.onAccessChanged(ctx, eventID, uid)
+		}
+	}
 }
 
 func (r *Repository) ResolveRegistrationRecipientUserIDs(ctx context.Context, reg *Registration) ([]string, error) {
@@ -1037,6 +1090,7 @@ func (s *Service) PromoteRegistration(ctx context.Context, festSlug, eventSlug, 
 	if err != nil {
 		return nil, err
 	}
+	s.notifyAccessChangedForReg(ctx, ev.ID, reg)
 	if s.regStatusNotifier != nil {
 		if userIDs, uErr := s.repo.ResolveRegistrationRecipientUserIDs(ctx, reg); uErr == nil && len(userIDs) > 0 {
 			s.regStatusNotifier(ctx, fest, ev, reg, "promoted", nil, userIDs)
@@ -1058,6 +1112,7 @@ func (s *Service) ReviewRegistration(ctx context.Context, festSlug, eventSlug, r
 	if err != nil {
 		return nil, err
 	}
+	s.notifyAccessChangedForReg(ctx, ev.ID, reg)
 	if s.regStatusNotifier != nil {
 		if userIDs, uErr := s.repo.ResolveRegistrationRecipientUserIDs(ctx, reg); uErr == nil && len(userIDs) > 0 {
 			notifStatus := decision

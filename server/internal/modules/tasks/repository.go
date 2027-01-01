@@ -428,6 +428,19 @@ func (r *Repository) DeleteTask(ctx context.Context, fest *fests.Fest, taskID st
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	var hasApproved bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM task_budget_items
+			WHERE fest_id = $1::uuid AND task_id = $2::uuid AND status = 'approved'
+		)
+	`, fest.ID, taskID).Scan(&hasApproved); err != nil {
+		return fmt.Errorf("check approved task budget items: %w", err)
+	}
+	if hasApproved {
+		return ErrBudgetAlreadyApproved
+	}
+
 	var title string
 	err = tx.QueryRow(ctx, `DELETE FROM fest_tasks WHERE id = $1 AND fest_id = $2 RETURNING title`, taskID, fest.ID).Scan(&title)
 	if err != nil {

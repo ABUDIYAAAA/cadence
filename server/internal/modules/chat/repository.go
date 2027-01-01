@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"devclubxnst.com/cadence/internal/media"
 	"devclubxnst.com/cadence/internal/outbox"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -316,6 +317,9 @@ func decodeCursor(cursor string) (time.Time, string, bool) {
 	if err != nil {
 		return time.Time{}, "", false
 	}
+	if _, err := uuid.Parse(parts[1]); err != nil {
+		return time.Time{}, "", false
+	}
 	return t, parts[1], true
 }
 
@@ -515,14 +519,22 @@ func (r *Repository) hydrateMessages(ctx context.Context, msgs []Message, viewer
 	if len(msgs) == 0 {
 		return nil
 	}
-	ids := make([]string, len(msgs))
+	ids := make([]string, 0, len(msgs))
 	replyIDs := make([]string, 0)
 	byIdx := make(map[string]int, len(msgs))
 	for i := range msgs {
-		ids[i] = msgs[i].ID
-		byIdx[msgs[i].ID] = i
 		msgs[i].Attachments = []Attachment{}
 		msgs[i].Reactions = []ReactionSummary{}
+		if msgs[i].DeletedAt != nil {
+			msgs[i].Body = ""
+			msgs[i].ReplyToID = nil
+			msgs[i].ReplyTo = nil
+			msgs[i].MentionedUserIDs = []string{}
+			msgs[i].MentionedRoleIDs = []string{}
+			continue
+		}
+		ids = append(ids, msgs[i].ID)
+		byIdx[msgs[i].ID] = i
 		if msgs[i].MentionedUserIDs == nil {
 			msgs[i].MentionedUserIDs = []string{}
 		}
@@ -532,6 +544,9 @@ func (r *Repository) hydrateMessages(ctx context.Context, msgs []Message, viewer
 		if msgs[i].ReplyToID != nil && *msgs[i].ReplyToID != "" {
 			replyIDs = append(replyIDs, *msgs[i].ReplyToID)
 		}
+	}
+	if len(ids) == 0 {
+		return nil
 	}
 
 	// Attachments
@@ -638,8 +653,14 @@ func (r *Repository) EditMessage(ctx context.Context, channelID, messageID, call
 }
 
 func (r *Repository) SoftDeleteMessage(ctx context.Context, channelID, messageID, callerID string, canModerate bool) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin soft delete chat message tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
 	var authorID *string
-	err := r.db.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		SELECT author_id FROM chat_messages WHERE channel_id = $1::uuid AND id = $2::uuid AND deleted_at IS NULL
 	`, channelID, messageID).Scan(&authorID)
 	if err != nil {
@@ -652,12 +673,55 @@ func (r *Repository) SoftDeleteMessage(ctx context.Context, channelID, messageID
 		return ErrForbidden
 	}
 
-	_, err = r.db.Exec(ctx, `
+	if _, err := tx.Exec(ctx, `
 		UPDATE chat_messages
-		SET body = '', is_pinned = FALSE, deleted_at = CURRENT_TIMESTAMP, deleted_by = $3::uuid
+		SET body = '', reply_to_id = NULL, is_pinned = FALSE, deleted_at = CURRENT_TIMESTAMP, deleted_by = $3::uuid
 		WHERE channel_id = $1::uuid AND id = $2::uuid
-	`, channelID, messageID, callerID)
-	return err
+	`, channelID, messageID, callerID); err != nil {
+		return fmt.Errorf("soft delete chat message: %w", err)
+	}
+
+	rows, err := tx.Query(ctx, `
+		DELETE FROM chat_message_attachments
+		WHERE message_id = $1::uuid
+		RETURNING COALESCE(storage_key, '')
+	`, messageID)
+	if err != nil {
+		return fmt.Errorf("delete chat message attachments: %w", err)
+	}
+	var deleteKeys []string
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan deleted attachment storage key: %w", err)
+		}
+		if key != "" {
+			deleteKeys = append(deleteKeys, key)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	if _, err := tx.Exec(ctx, `DELETE FROM chat_message_reactions WHERE message_id = $1::uuid`, messageID); err != nil {
+		return fmt.Errorf("delete chat message reactions: %w", err)
+	}
+
+	if len(deleteKeys) > 0 && r.outboxWriter != nil {
+		jobID := uuid.NewString()
+		if err := r.outboxWriter.EnqueueTx(ctx, tx, jobID, media.QueueName, "media.delete_objects", media.FestLogoJob{
+			JobID:      jobID,
+			Kind:       media.KindDeleteObjects,
+			DeleteKeys: deleteKeys,
+		}); err != nil {
+			return fmt.Errorf("enqueue chat attachment deletion: %w", err)
+		}
+	}
+
+	return tx.Commit(ctx)
 }
 
 func (r *Repository) SetReaction(ctx context.Context, channelID, messageID, userID, emoji string, add bool) error {
@@ -689,22 +753,28 @@ func (r *Repository) SetReaction(ctx context.Context, channelID, messageID, user
 }
 
 func (r *Repository) SetPinned(ctx context.Context, channelID, messageID, actorID string, pin bool) (*Message, error) {
-	var err error
+	var (
+		tag pgconn.CommandTag
+		err error
+	)
 	if pin {
-		_, err = r.db.Exec(ctx, `
+		tag, err = r.db.Exec(ctx, `
 			UPDATE chat_messages
 			SET is_pinned = TRUE, pinned_at = CURRENT_TIMESTAMP, pinned_by = $3::uuid
 			WHERE channel_id = $1::uuid AND id = $2::uuid AND deleted_at IS NULL
 		`, channelID, messageID, actorID)
 	} else {
-		_, err = r.db.Exec(ctx, `
+		tag, err = r.db.Exec(ctx, `
 			UPDATE chat_messages
 			SET is_pinned = FALSE, pinned_at = NULL, pinned_by = NULL
-			WHERE channel_id = $1::uuid AND id = $2::uuid
+			WHERE channel_id = $1::uuid AND id = $2::uuid AND deleted_at IS NULL
 		`, channelID, messageID)
 	}
 	if err != nil {
 		return nil, err
+	}
+	if tag.RowsAffected() == 0 {
+		return nil, ErrMessageNotFound
 	}
 	return r.GetMessageByID(ctx, channelID, messageID, actorID)
 }

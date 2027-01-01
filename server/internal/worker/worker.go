@@ -58,6 +58,9 @@ func (w *QueueWorker) Run(ctx context.Context) error {
 	w.broker.StartConsumers(ctx, w.concurrency, w.handler)
 	<-ctx.Done()
 	w.logger.Info("stopping queue worker")
+	if waiter, ok := w.broker.(interface{ Wait() }); ok {
+		waiter.Wait()
+	}
 	return nil
 }
 

@@ -27,15 +27,23 @@ type Service struct {
 	store     storage.ObjectStore
 	limiter   *ratelimit.Limiter
 	publisher Publisher
-	logger           *slog.Logger
-	auditor          pkgAudit.Recorder
-	onChannelRevoked func(ctx context.Context, userID, channelID string)
+	logger             *slog.Logger
+	auditor            pkgAudit.Recorder
+	onChannelRevoked   func(ctx context.Context, userID, channelID string)
+	onChannelRevokeAll func(ctx context.Context, channelID string)
 }
 
 // WithChannelRevokeHook registers a callback invoked when a user loses read access to a chat channel
 // (used to immediately revoke live WebSocket subscriptions).
 func (s *Service) WithChannelRevokeHook(fn func(ctx context.Context, userID, channelID string)) *Service {
 	s.onChannelRevoked = fn
+	return s
+}
+
+// WithChannelRevokeAllHook registers a callback invoked when channel access rules are tightened
+// (used to immediately drop all live WebSocket subscribers for that channel).
+func (s *Service) WithChannelRevokeAllHook(fn func(ctx context.Context, channelID string)) *Service {
+	s.onChannelRevokeAll = fn
 	return s
 }
 
@@ -175,12 +183,12 @@ func (s *Service) CreateChannel(ctx context.Context, festSlug, userID string, re
 		allowMentionEveryone = *req.AllowMentionEveryoneReaders
 	}
 
-	for _, rule := range req.Rules {
-		if rule.TargetType != RuleTargetRole && rule.TargetType != RuleTargetEventParticipants && rule.TargetType != RuleTargetEventOrganisers {
-			return nil, ErrInvalidRuleTarget
-		}
-		if _, err := uuid.Parse(rule.TargetID); err != nil {
-			return nil, ErrInvalidRuleTarget
+	if err := s.validateChannelRules(ctx, fest.ID, req.Rules); err != nil {
+		return nil, err
+	}
+	for _, member := range req.Members {
+		if err := s.validateChannelMember(ctx, fest.ID, member.UserID); err != nil {
+			return nil, err
 		}
 	}
 
@@ -252,12 +260,66 @@ func (s *Service) UpdateChannel(ctx context.Context, festSlug, channelID, userID
 	}
 	updated, err := s.repo.UpdateChannel(ctx, *existing)
 	if err == nil {
+		if s.onChannelRevokeAll != nil && ((req.AllowReadAllFest != nil && !*req.AllowReadAllFest) || (req.IsArchived != nil && *req.IsArchived)) {
+			s.onChannelRevokeAll(ctx, updated.ID)
+		}
 		s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionChatChannelUpdated, pkgAudit.TargetChatChannel, updated.ID,
 			fmt.Sprintf("Updated chat channel #%s (archived=%v)", updated.Slug, updated.IsArchived),
 			map[string]any{"name": updated.Name, "is_archived": updated.IsArchived},
 		)
 	}
 	return updated, err
+}
+
+func (s *Service) validateChannelRules(ctx context.Context, festID string, rules []ChannelRule) error {
+	for _, rule := range rules {
+		if rule.TargetType != RuleTargetRole && rule.TargetType != RuleTargetEventParticipants && rule.TargetType != RuleTargetEventOrganisers {
+			return ErrInvalidRuleTarget
+		}
+		if _, err := uuid.Parse(rule.TargetID); err != nil {
+			return ErrInvalidRuleTarget
+		}
+		if rule.TargetType == RuleTargetEventParticipants || rule.TargetType == RuleTargetEventOrganisers {
+			if s.repo.eventAudience == nil {
+				return ErrAudienceUnavailable
+			}
+			ok, evErr := s.repo.eventAudience.EventBelongsToFest(ctx, festID, rule.TargetID)
+			if evErr != nil {
+				return evErr
+			}
+			if !ok {
+				return ErrForbidden
+			}
+		} else if rule.TargetType == RuleTargetRole {
+			var roleExists bool
+			if err := s.repo.db.QueryRow(ctx, `
+				SELECT EXISTS(SELECT 1 FROM fest_permission_groups WHERE id = $1::uuid AND fest_id = $2::uuid)
+			`, rule.TargetID, festID).Scan(&roleExists); err != nil {
+				return err
+			}
+			if !roleExists {
+				return ErrForbidden
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Service) validateChannelMember(ctx context.Context, festID, userID string) error {
+	if _, err := uuid.Parse(strings.TrimSpace(userID)); err != nil {
+		return ErrForbidden
+	}
+	if s.repo.festAudience == nil {
+		return ErrAudienceUnavailable
+	}
+	isMember, err := s.repo.festAudience.IsMemberUser(ctx, festID, strings.TrimSpace(userID))
+	if err != nil {
+		return err
+	}
+	if !isMember {
+		return ErrForbidden
+	}
+	return nil
 }
 
 func (s *Service) ReplaceRules(ctx context.Context, festSlug, channelID, userID string, rules []ChannelRule) ([]ChannelRule, error) {
@@ -268,38 +330,14 @@ func (s *Service) ReplaceRules(ctx context.Context, festSlug, channelID, userID 
 	if _, err := s.repo.GetChannelByID(ctx, fest.ID, channelID, false); err != nil {
 		return nil, err
 	}
-	for _, rule := range rules {
-		if rule.TargetType != RuleTargetRole && rule.TargetType != RuleTargetEventParticipants && rule.TargetType != RuleTargetEventOrganisers {
-			return nil, ErrInvalidRuleTarget
-		}
-		if _, err := uuid.Parse(rule.TargetID); err != nil {
-			return nil, ErrInvalidRuleTarget
-		}
-		if rule.TargetType == RuleTargetEventParticipants || rule.TargetType == RuleTargetEventOrganisers {
-			if s.repo.eventAudience == nil {
-				return nil, ErrAudienceUnavailable
-			}
-			ok, evErr := s.repo.eventAudience.EventBelongsToFest(ctx, fest.ID, rule.TargetID)
-			if evErr != nil {
-				return nil, evErr
-			}
-			if !ok {
-				return nil, ErrForbidden
-			}
-		} else if rule.TargetType == RuleTargetRole {
-			var roleExists bool
-			if err := s.repo.db.QueryRow(ctx, `
-				SELECT EXISTS(SELECT 1 FROM fest_permission_groups WHERE id = $1::uuid AND fest_id = $2::uuid)
-			`, rule.TargetID, fest.ID).Scan(&roleExists); err != nil {
-				return nil, err
-			}
-			if !roleExists {
-				return nil, ErrForbidden
-			}
-		}
+	if err := s.validateChannelRules(ctx, fest.ID, rules); err != nil {
+		return nil, err
 	}
 	out, err := s.repo.ReplaceRules(ctx, channelID, rules)
 	if err == nil {
+		if s.onChannelRevokeAll != nil {
+			s.onChannelRevokeAll(ctx, channelID)
+		}
 		s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionChatRulesReplaced, pkgAudit.TargetChatChannel, channelID,
 			fmt.Sprintf("Replaced %d permission rule(s) on channel %s", len(out), channelID),
 			map[string]any{"rule_count": len(out)},
@@ -316,15 +354,8 @@ func (s *Service) UpsertMember(ctx context.Context, festSlug, channelID, actorID
 	if _, err := s.repo.GetChannelByID(ctx, fest.ID, channelID, false); err != nil {
 		return err
 	}
-	if s.repo.festAudience == nil {
-		return ErrAudienceUnavailable
-	}
-	isMember, err := s.repo.festAudience.IsMemberUser(ctx, fest.ID, req.UserID)
-	if err != nil {
+	if err := s.validateChannelMember(ctx, fest.ID, req.UserID); err != nil {
 		return err
-	}
-	if !isMember {
-		return ErrForbidden
 	}
 	canRead, canSend, canMention := true, true, false
 	if req.CanRead != nil {
@@ -422,7 +453,7 @@ func (s *Service) SendMessage(ctx context.Context, festSlug, channelID, userID s
 	// Per-user-per-channel sliding window rate limit (15 msgs / 10s).
 	if s.limiter != nil {
 		rlKey := fmt.Sprintf("ratelimit:chat:%s:%s", channelID, userID)
-		if res, rlErr := s.limiter.Allow(ctx, rlKey, SendRateLimitCount, SendRateLimitWindow); rlErr == nil && !res.Allowed {
+		if res := s.limiter.AllowOrLocal(ctx, rlKey, SendRateLimitCount, SendRateLimitWindow); !res.Allowed {
 			return nil, ErrRateLimited
 		}
 	}

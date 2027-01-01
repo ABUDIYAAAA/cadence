@@ -152,6 +152,21 @@ const (
 	ActionPnLEntryUpdated Action = "pnl.entry_updated"
 	ActionPnLEntryDeleted Action = "pnl.entry_deleted"
 
+	// Hospitality actions
+	ActionHospitalityGuestCreated    Action = "hospitality.guest_created"
+	ActionHospitalityGuestUpdated    Action = "hospitality.guest_updated"
+	ActionHospitalityGuestDeleted    Action = "hospitality.guest_deleted"
+	ActionHospitalityPOCAssigned     Action = "hospitality.poc_assigned"
+	ActionHospitalityPOCUpdated      Action = "hospitality.poc_updated"
+	ActionHospitalityPOCRemoved      Action = "hospitality.poc_removed"
+	ActionHospitalityTimelineCreated Action = "hospitality.timeline_created"
+	ActionHospitalityTimelineUpdated Action = "hospitality.timeline_updated"
+	ActionHospitalityTimelineDeleted Action = "hospitality.timeline_deleted"
+	ActionHospitalityBudgetCreated   Action = "hospitality.budget_created"
+	ActionHospitalityBudgetUpdated   Action = "hospitality.budget_updated"
+	ActionHospitalityBudgetDeleted   Action = "hospitality.budget_deleted"
+	ActionHospitalityBudgetReviewed  Action = "hospitality.budget_reviewed"
+
 	// System actions (no human actor)
 	ActionSystemBackupFailed    Action = "system.backup_failed"
 	ActionSystemBackupRecovered Action = "system.backup_recovered"
@@ -183,6 +198,7 @@ const (
 	TargetChatMessage      TargetType = "chat_message"
 	TargetDepartment       TargetType = "department"
 	TargetPnLEntry         TargetType = "pnl_entry"
+	TargetHospitalityGuest TargetType = "hospitality_guest"
 	TargetSystem           TargetType = "system"
 )
 

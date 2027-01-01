@@ -341,6 +341,9 @@ func (s *Service) SendApprovalRequested(
 	case "budget_item":
 		title = "Budget item approval needed"
 		body = fmt.Sprintf("Budget item %q (%.2f) is waiting for approval.", meta.Title, meta.Amount)
+	case "hospitality_budget_item":
+		title = "Hospitality budget approval needed"
+		body = fmt.Sprintf("Guest budget item %q (%.2f) is waiting for approval.", meta.Title, meta.Amount)
 	default:
 		title = "Approval needed"
 		body = fmt.Sprintf("%q is waiting for approval.", meta.Title)

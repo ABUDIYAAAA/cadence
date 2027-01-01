@@ -28,6 +28,7 @@ import (
 	"devclubxnst.com/cadence/internal/modules/departments"
 	"devclubxnst.com/cadence/internal/modules/events"
 	"devclubxnst.com/cadence/internal/modules/fests"
+	"devclubxnst.com/cadence/internal/modules/hospitality"
 	"devclubxnst.com/cadence/internal/modules/judging"
 	"devclubxnst.com/cadence/internal/modules/notifications"
 	"devclubxnst.com/cadence/internal/modules/pnl"
@@ -835,6 +836,27 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	)
 	judgingHandler := judging.NewHandler(judgingService)
 
+	// Fest Hospitality (guest records, organiser/volunteer POCs, arrival timelines & guest-linked budget items)
+	hospRepo := hospitality.NewRepository(dbPool)
+	hospService := hospitality.NewService(hospRepo, festsService).WithAuditor(auditRecorder).WithBudgetPnLMerger(
+		func(mergeCtx context.Context, festID, entryType, title string, amount float64, reason string, proofURL *string, actorID string) (string, error) {
+			return pnlService.CreateFromHospitalityBudget(mergeCtx, festID, entryType, title, amount, reason, proofURL, actorID)
+		},
+	).WithApprovalNotifier(
+		func(notifyCtx context.Context, fest *fests.Fest, guestID, itemID, title string, amount float64, requestedBy string) {
+			notifyApprovers(notifyCtx, fest, notifications.ApprovalRequestedMetadata{
+				Kind:        "hospitality_budget_item",
+				EntityID:    itemID,
+				Title:       title,
+				FestSlug:    fest.Slug,
+				FestName:    fest.Name,
+				Amount:      amount,
+				RequestedBy: requestedBy,
+			})
+		},
+	)
+	hospHandler := hospitality.NewHandler(hospService)
+
 	router.Route("/api/v3", func(r chi.Router) {
 		r.Get("/health", healthHandlerWithState(cfg, dbPool, redisClient, mailQueue, dbState, appLogger))
 		r.Group(func(r chi.Router) {
@@ -854,6 +876,7 @@ func NewApplication(ctx context.Context) (*Application, error) {
 			departments.RegisterRoutes(r, deptHandler, authMiddleware)
 			checkins.RegisterRoutes(r, checkinsHandler, authMiddleware)
 			judging.RegisterRoutes(r, judgingHandler, authMiddleware)
+			hospitality.RegisterRoutes(r, hospHandler, authMiddleware)
 		})
 	})
 

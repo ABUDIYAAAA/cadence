@@ -61,6 +61,8 @@ const (
 	PermFestJudgingManage       = "fest.judging.manage"
 	PermFestJudgingCoordinate   = "fest.judging.coordinate"
 	PermFestJudgingScore        = "fest.judging.score"
+	PermFestHospitalityManage   = "fest.hospitality.manage"
+	PermFestHospitalityCoord    = "fest.hospitality.coordinate"
 )
 
 // FestPreferences holds per-fest visibility and behavior settings.

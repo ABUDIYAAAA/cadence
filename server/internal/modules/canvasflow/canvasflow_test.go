@@ -232,3 +232,42 @@ func TestResolveImportRole_OverridePrecedence(t *testing.T) {
 		t.Fatalf("got %q, want empty", got)
 	}
 }
+
+func TestExecuteAutoSyncHook_MissingHooksFailExplicitly(t *testing.T) {
+	eventID := "evt-1"
+	svc := &Service{}
+
+	cases := []struct {
+		name   string
+		form   *Form
+		expect string
+	}{
+		{
+			name:   "add_fest_member missing hook",
+			form:   &Form{FestID: "fest-1", AutoSyncAction: AutoSyncAddFestMember},
+			expect: "auto-sync hook not configured for add_fest_member",
+		},
+		{
+			name:   "add_event_user missing hook",
+			form:   &Form{FestID: "fest-1", EventID: &eventID, AutoSyncAction: AutoSyncAddEventUser},
+			expect: "auto-sync hook not configured for add_event_user",
+		},
+		{
+			name:   "register_event missing hook",
+			form:   &Form{FestID: "fest-1", EventID: &eventID, AutoSyncAction: AutoSyncRegisterEvent},
+			expect: "auto-sync hook not configured for register_event",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			uid, err := svc.executeAutoSyncHook(context.Background(), tc.form, "actor-1", "a@example.com", "Alice")
+			if uid != nil {
+				t.Fatalf("expected nil userID, got %v", *uid)
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.expect) {
+				t.Fatalf("got err=%v, want substring %q", err, tc.expect)
+			}
+		})
+	}
+}

@@ -237,33 +237,7 @@ func (s *Service) runAutoSync(ctx context.Context, form *Form, rec *ResponseReco
 		actorID = *form.CreatedBy
 	}
 
-	var (
-		resolvedUserID *string
-		syncErr        error
-	)
-	switch form.AutoSyncAction {
-	case AutoSyncAddFestMember:
-		if s.hooks.AddFestMember != nil && s.hooks.FestSlugByID != nil {
-			slug, slugErr := s.hooks.FestSlugByID(ctx, form.FestID)
-			if slugErr != nil {
-				syncErr = slugErr
-			} else {
-				resolvedUserID, syncErr = s.hooks.AddFestMember(ctx, slug, actorID, email, name, form.FieldMappings.RoleID)
-			}
-		}
-	case AutoSyncAddEventUser:
-		if form.EventID == nil || *form.EventID == "" {
-			syncErr = errors.New("form is not linked to an event")
-		} else if s.hooks.AddEventUser != nil {
-			resolvedUserID, syncErr = s.hooks.AddEventUser(ctx, form.FestID, *form.EventID, actorID, email, name)
-		}
-	case AutoSyncRegisterEvent:
-		if form.EventID == nil || *form.EventID == "" {
-			syncErr = errors.New("form is not linked to an event")
-		} else if s.hooks.RegisterEvent != nil {
-			resolvedUserID, syncErr = s.hooks.RegisterEvent(ctx, form.FestID, *form.EventID, actorID, email, name)
-		}
-	}
+	resolvedUserID, syncErr := s.executeAutoSyncHook(ctx, form, actorID, email, name)
 
 	if syncErr != nil {
 		errMsg := syncErr.Error()
@@ -271,6 +245,38 @@ func (s *Service) runAutoSync(ctx context.Context, form *Form, rec *ResponseReco
 		return
 	}
 	_ = s.repo.UpdateResponseSyncStatus(ctx, rec.ID, SyncStatusSynced, nil, resolvedUserID)
+}
+
+func (s *Service) executeAutoSyncHook(ctx context.Context, form *Form, actorID, email, name string) (*string, error) {
+	switch form.AutoSyncAction {
+	case AutoSyncAddFestMember:
+		if s.hooks.AddFestMember == nil || s.hooks.FestSlugByID == nil {
+			return nil, errors.New("auto-sync hook not configured for add_fest_member")
+		}
+		slug, slugErr := s.hooks.FestSlugByID(ctx, form.FestID)
+		if slugErr != nil {
+			return nil, slugErr
+		}
+		return s.hooks.AddFestMember(ctx, slug, actorID, email, name, form.FieldMappings.RoleID)
+	case AutoSyncAddEventUser:
+		if form.EventID == nil || *form.EventID == "" {
+			return nil, errors.New("form is not linked to an event")
+		}
+		if s.hooks.AddEventUser == nil {
+			return nil, errors.New("auto-sync hook not configured for add_event_user")
+		}
+		return s.hooks.AddEventUser(ctx, form.FestID, *form.EventID, actorID, email, name)
+	case AutoSyncRegisterEvent:
+		if form.EventID == nil || *form.EventID == "" {
+			return nil, errors.New("form is not linked to an event")
+		}
+		if s.hooks.RegisterEvent == nil {
+			return nil, errors.New("auto-sync hook not configured for register_event")
+		}
+		return s.hooks.RegisterEvent(ctx, form.FestID, *form.EventID, actorID, email, name)
+	default:
+		return nil, nil
+	}
 }
 
 // RunKeepaliveAndReconcile refreshes connections idle >30 days (preventing CanvasFlow's 90-day

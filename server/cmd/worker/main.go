@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"devclubxnst.com/cadence/internal/bootstrap"
 	"devclubxnst.com/cadence/internal/config"
 	"devclubxnst.com/cadence/internal/database"
 	"devclubxnst.com/cadence/internal/media"
@@ -131,6 +132,12 @@ func main() {
 	}
 
 	reg := worker.NewRegistry()
+	outboxWriter := outbox.NewWriter(dbPool)
+	auditRecorder := audit.NewOutboxRecorder(outboxWriter)
+	festsRepo := fests.NewRepository(dbPool, outboxWriter, auditRecorder)
+	festsService := fests.NewService(festsRepo, nil)
+	eventsRepo := events.NewRepository(dbPool, outboxWriter, auditRecorder)
+
 	reg.Register(outbox.NewRelay(
 		dbPool,
 		relayBrokers,
@@ -142,69 +149,32 @@ func main() {
 		},
 	))
 	reg.Register(audit.NewWorker(auditBroker, audit.NewRepository(dbPool), concurrency, appLogger))
-	reg.Register(fests.NewAutoArchiveWorker(fests.NewRepository(dbPool, nil, nil), time.Hour, appLogger))
+	reg.Register(fests.NewAutoArchiveWorker(festsRepo, time.Hour, appLogger))
 
 	if cfg.CanvasFlowEnabled() && cfSyncBroker != nil {
-		cfCipher, cErr := canvasflow.NewTokenCipher(cfg.CanvasFlowTokenEncryptionKey())
-		if cErr != nil {
-			log.Fatalf("Failed to init canvasflow token cipher: %v", cErr)
-		}
-		cfClient := canvasflow.NewClient(cfg.GetCanvasFlowAPIOrigin(), cfg.CanvasFlowClientID, cfg.CanvasFlowClientSecret)
-		cfTokens := canvasflow.NewTokenManager(dbPool, cfClient, cfCipher)
-		cfFestsRepo := fests.NewRepository(dbPool, nil, nil)
-		cfFestsSvc := fests.NewService(cfFestsRepo, nil)
-		cfSvc := canvasflow.NewService(
-			canvasflow.NewRepository(dbPool, nil),
-			cfClient,
-			cfTokens,
-			cfCipher,
-			cfFestsSvc,
-			nil,
-			cfg.GetCanvasFlowRedirectURI(),
-			cfg.FrontendURL,
-			cfg.CanvasFlowWebhookSecretList(),
+		_, cfSvc := bootstrap.NewCanvasFlowService(
+			cfg,
+			dbPool,
+			outboxWriter,
+			nil, // Redis is only needed for HTTP OAuth state/fill links; keep worker resilient without it.
+			festsRepo,
+			festsService,
+			eventsRepo,
 			appLogger,
-		).WithAutoSyncHooks(canvasflow.AutoSyncHooks{
-			FestSlugByID: func(hookCtx context.Context, festID string) (string, error) {
-				var slug string
-				if err := dbPool.QueryRow(hookCtx, `SELECT slug FROM fests WHERE id = $1::uuid`, festID).Scan(&slug); err != nil {
-					return "", err
-				}
-				return slug, nil
-			},
-			AddFestMember: func(hookCtx context.Context, festSlug, actorUserID, email, name, roleID string) (*string, error) {
-				groupIDs := []string{}
-				if roleID != "" {
-					groupIDs = []string{roleID}
-				}
-				nameCopy := name
-				m, err := cfFestsSvc.AddMember(hookCtx, festSlug, actorUserID, fests.AddMemberRequest{
-					Email:    email,
-					Name:     &nameCopy,
-					GroupIDs: groupIDs,
-				})
-				if err != nil {
-					if err == fests.ErrMemberAlreadyExists {
-						return nil, nil
-					}
-					return nil, err
-				}
-				return m.UserID, nil
-			},
-		})
-		reg.Register(canvasflow.NewSyncWorker(cfSyncBroker, cfSvc, concurrency, appLogger))
-		maintenanceInterval := 24 * time.Hour
-		if len(cfg.CanvasFlowWebhookSecretList()) == 0 {
-			// No webhooks configured: poll active forms every 5 minutes as a safety net.
-			maintenanceInterval = 5 * time.Minute
-			appLogger.Info("canvasflow webhooks not configured; enabling 5-minute response reconciliation polling")
+		)
+		if cfSvc.IsConfigured() {
+			reg.Register(canvasflow.NewSyncWorker(cfSyncBroker, cfSvc, concurrency, appLogger))
+			maintenanceInterval := 24 * time.Hour
+			if len(cfg.CanvasFlowWebhookSecretList()) == 0 {
+				// No webhooks configured: poll active forms every 5 minutes as a safety net.
+				maintenanceInterval = 5 * time.Minute
+				appLogger.Info("canvasflow webhooks not configured; enabling 5-minute response reconciliation polling")
+			}
+			reg.Register(canvasflow.NewMaintenanceWorker(cfSvc, maintenanceInterval, appLogger))
 		}
-		reg.Register(canvasflow.NewMaintenanceWorker(cfSvc, maintenanceInterval, appLogger))
 	}
 
-	chatFestsRepo := fests.NewRepository(dbPool, nil, nil)
-	chatEventsRepo := events.NewRepository(dbPool, nil, nil)
-	chatRepo := chat.NewRepository(dbPool, nil).WithAudience(chatFestsRepo, chatEventsRepo)
+	chatRepo := chat.NewRepository(dbPool, nil).WithAudience(festsRepo, eventsRepo)
 
 	// Publish-only Redis Pub/Sub broker so worker-delivered notifications push live over API WebSockets.
 	var notifPublisher notifications.Publisher
@@ -257,8 +227,6 @@ func main() {
 		if err != nil {
 			log.Fatalf("Failed to init media R2 store: %v", err)
 		}
-		festsRepo := fests.NewRepository(dbPool, nil, nil)
-		eventsRepo := events.NewRepository(dbPool, nil, nil)
 		reg.Register(media.NewMultiWorker(mediaBroker, mediaStore, map[string]media.ImageUpdater{
 			media.KindFestLogo:    media.AdaptFestLogoUpdater(festsRepo),
 			media.KindSponsorLogo: festsRepo.SponsorLogoUpdater(),

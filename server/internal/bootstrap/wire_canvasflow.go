@@ -15,7 +15,9 @@ import (
 	"devclubxnst.com/cadence/internal/outbox"
 )
 
-func wireCanvasFlow(
+// NewCanvasFlowService constructs the canonical canvasflow repository & service with all
+// AutoSyncHooks wired through fests and events so API and worker processes behave identically.
+func NewCanvasFlowService(
 	cfg *config.Config,
 	dbPool *pgxpool.Pool,
 	outboxWriter *outbox.Writer,
@@ -24,7 +26,7 @@ func wireCanvasFlow(
 	festsService *fests.Service,
 	eventsRepo *events.Repository,
 	appLogger *slog.Logger,
-) (*canvasflow.Repository, *canvasflow.Handler) {
+) (*canvasflow.Repository, *canvasflow.Service) {
 	cfRepo := canvasflow.NewRepository(dbPool, outboxWriter)
 	var cfClient *canvasflow.Client
 	var cfTokens *canvasflow.TokenManager
@@ -107,5 +109,19 @@ func wireCanvasFlow(
 			return eventsRepo.SyncEventRegEnd(hookCtx, festID, eventID, regEnd)
 		},
 	})
+	return cfRepo, cfService
+}
+
+func wireCanvasFlow(
+	cfg *config.Config,
+	dbPool *pgxpool.Pool,
+	outboxWriter *outbox.Writer,
+	redisClient *redis.Client,
+	festsRepo *fests.Repository,
+	festsService *fests.Service,
+	eventsRepo *events.Repository,
+	appLogger *slog.Logger,
+) (*canvasflow.Repository, *canvasflow.Handler) {
+	cfRepo, cfService := NewCanvasFlowService(cfg, dbPool, outboxWriter, redisClient, festsRepo, festsService, eventsRepo, appLogger)
 	return cfRepo, canvasflow.NewHandler(cfService, cfg.FrontendURL)
 }

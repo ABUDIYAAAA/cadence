@@ -240,9 +240,9 @@ func (h *Handler) HandleExportGateCSV(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	safeName := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(gate.Name)), " ", "-")
-	if safeName == "" {
-		safeName = gate.ID
+	safeName := utils.SanitizeFilePart(gate.Name)
+	if safeName == "export" && gate.ID != "" {
+		safeName = utils.SanitizeFilePart(gate.ID)
 	}
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="checkins-%s.csv"`, safeName))
@@ -251,7 +251,7 @@ func (h *Handler) HandleExportGateCSV(w http.ResponseWriter, r *http.Request) {
 	cw := csv.NewWriter(w)
 	_ = cw.Write([]string{"gate_name", "user_name", "email", "team_name", "method", "scanned_by", "checked_in_at"})
 	for _, rec := range recs {
-		_ = cw.Write([]string{
+		_ = cw.Write(utils.SanitizeCSVRow([]string{
 			gate.Name,
 			rec.UserName,
 			rec.UserEmail,
@@ -259,7 +259,7 @@ func (h *Handler) HandleExportGateCSV(w http.ResponseWriter, r *http.Request) {
 			rec.Method,
 			rec.ScannerName,
 			rec.CheckedInAt.UTC().Format(time.RFC3339),
-		})
+		}))
 	}
 	cw.Flush()
 }
@@ -280,6 +280,8 @@ func writeError(w http.ResponseWriter, err error) {
 		utils.ErrorJSON(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, ErrForbidden), errors.Is(err, fests.ErrForbidden), errors.Is(err, ErrWrongFestTicket):
 		utils.ErrorJSON(w, http.StatusForbidden, err.Error())
+	case errors.Is(err, ErrTooManyAttempts):
+		utils.ErrorJSON(w, http.StatusTooManyRequests, err.Error())
 	case errors.Is(err, ErrGateInactive),
 		errors.Is(err, ErrGateClosed),
 		errors.Is(err, ErrSelfCheckinOff),

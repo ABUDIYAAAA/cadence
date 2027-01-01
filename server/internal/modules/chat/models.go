@@ -31,7 +31,7 @@ var (
 	ErrChannelSlugTaken     = errors.New("channel slug already exists in this fest")
 	ErrForbidden            = errors.New("insufficient permissions for this chat channel")
 	ErrChannelArchived      = errors.New("channel is archived and read-only")
-	ErrMentionEveryoneBlock = errors.New("you do not have permission to mention @everyone in this channel")
+	ErrMentionEveryoneBlock = errors.New("you do not have permission to mention @everyone or roles in this channel")
 	ErrInvalidScope         = errors.New("scope_type must be fest, event, or custom")
 	ErrEventIDRequired      = errors.New("event_id is required when scope_type is event")
 	ErrInvalidChannelName   = errors.New("channel name must be between 2 and 80 characters")

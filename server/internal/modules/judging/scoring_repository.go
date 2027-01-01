@@ -513,7 +513,9 @@ func (r *Repository) ListSubmittedScorecardsForRound(ctx context.Context, roundI
 
 func (r *Repository) RotatePublicLeaderboardToken(ctx context.Context, eventID, roundID string) (string, error) {
 	b := make([]byte, 16)
-	_, _ = rand.Read(b)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("generate leaderboard token: %w", err)
+	}
 	token := "lb_" + hex.EncodeToString(b)
 	tag, err := r.db.Exec(ctx, `
 		UPDATE event_judging_rounds

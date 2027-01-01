@@ -43,7 +43,8 @@ func ParseCSVScoreRows(raw []byte, opts CSVScoreImportOptions) ([]parsedCSVScore
 	if err != nil && err != io.EOF {
 		return nil, nil, fmt.Errorf("%w: %v", ErrInvalidImportData, err)
 	}
-	if len(records) < 2 {
+	const maxCSVScoreRows = 2000
+	if len(records) < 2 || len(records)-1 > maxCSVScoreRows {
 		return nil, nil, ErrInvalidImportData
 	}
 
@@ -393,7 +394,7 @@ func (s *Service) ImportScoresCSV(ctx context.Context, festSlug, eventSlug, roun
 		}
 	}
 
-	if res.SubmittedCount > 0 && round.LeaderboardLive {
+	if res.SubmittedCount > 0 && round.LeaderboardLive && round.LeaderboardVisibility == LeaderboardVisibilityPublic {
 		s.publishEventUpdate(ctx, ev.ID, "judging.leaderboard_updated", map[string]any{
 			"round_id": round.ID,
 			"track_id": round.TrackID,
@@ -429,6 +430,7 @@ func (h *Handler) HandleImportScoresCSV(w http.ResponseWriter, r *http.Request) 
 
 	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
 	if strings.HasPrefix(ct, "multipart/form-data") {
+		r.Body = http.MaxBytesReader(w, r.Body, maxImportBytes+(1<<20))
 		if err := r.ParseMultipartForm(maxImportBytes); err != nil {
 			utils.ErrorJSON(w, http.StatusBadRequest, ErrInvalidImportData.Error())
 			return

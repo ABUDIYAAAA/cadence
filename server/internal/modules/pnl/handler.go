@@ -156,7 +156,8 @@ func writeError(w http.ResponseWriter, err error) {
 	case errors.Is(err, ErrInvalidEntryType),
 		errors.Is(err, ErrInvalidTitle),
 		errors.Is(err, ErrInvalidAmount),
-		errors.Is(err, ErrInvalidReimbursement):
+		errors.Is(err, ErrInvalidReimbursement),
+		errors.Is(err, utils.ErrInvalidURLScheme):
 		utils.ErrorJSON(w, http.StatusBadRequest, err.Error())
 	default:
 		utils.ErrorJSON(w, http.StatusInternalServerError, "internal server error")

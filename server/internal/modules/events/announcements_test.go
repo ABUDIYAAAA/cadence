@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"devclubxnst.com/cadence/pkg/utils"
 )
 
 func TestAnnouncementValidationAndNormalization(t *testing.T) {
@@ -20,16 +22,22 @@ func TestAnnouncementValidationAndNormalization(t *testing.T) {
 		t.Fatalf("expected ErrInvalidAnnouncementCat, got %v", err)
 	}
 
-	atts := normalizeAnnouncementAttachments([]AnnouncementAttachment{
+	atts, err := normalizeAnnouncementAttachments([]AnnouncementAttachment{
 		{Label: "", URL: "  https://example.com/ps.pdf  "},
 		{Label: "Rules", URL: "https://example.com/rules"},
 		{Label: "Empty", URL: "   "},
 	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if len(atts) != 2 {
 		t.Fatalf("len(atts) = %d, want 2", len(atts))
 	}
 	if atts[0].Label != "https://example.com/ps.pdf" {
 		t.Fatalf("expected blank label to fall back to URL, got %q", atts[0].Label)
+	}
+	if _, err := normalizeAnnouncementAttachments([]AnnouncementAttachment{{Label: "XSS", URL: "javascript:alert(1)"}}); !errors.Is(err, utils.ErrInvalidURLScheme) {
+		t.Fatalf("expected ErrInvalidURLScheme for javascript: URL, got %v", err)
 	}
 }
 

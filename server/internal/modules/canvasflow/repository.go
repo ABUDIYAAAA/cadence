@@ -407,7 +407,7 @@ func (r *Repository) UpsertResponse(ctx context.Context, rec ResponseRecord) (*R
 			sync_status, sync_error, submitted_at
 		)
 		VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-		ON CONFLICT (remote_response_id) DO UPDATE
+		ON CONFLICT (form_id, remote_response_id) DO UPDATE
 		SET answers_json = EXCLUDED.answers_json,
 		    files_json   = EXCLUDED.files_json,
 		    updated_at   = CURRENT_TIMESTAMP

@@ -29,6 +29,7 @@ var (
 	ErrAnnouncementNotPending    = errors.New("announcement is not pending approval")
 	ErrInvalidAnnouncementTitle  = errors.New("announcement title must be between 2 and 200 characters")
 	ErrInvalidAnnouncementCat    = errors.New("invalid announcement category")
+	ErrInvalidTimelineItemRef    = errors.New("timeline_item_id does not belong to this event")
 	allowedAnnouncementCategories = map[string]struct{}{
 		"general":           {},
 		"problem_statement": {},
@@ -261,10 +262,13 @@ func validateAnnouncementCategory(raw string) (string, error) {
 	return cat, nil
 }
 
-func normalizeAnnouncementAttachments(in []AnnouncementAttachment) []AnnouncementAttachment {
+func normalizeAnnouncementAttachments(in []AnnouncementAttachment) ([]AnnouncementAttachment, error) {
 	out := make([]AnnouncementAttachment, 0, len(in))
 	for _, a := range in {
-		u := strings.TrimSpace(a.URL)
+		u, err := utils.ValidateSafeURL(a.URL)
+		if err != nil {
+			return nil, err
+		}
 		if u == "" {
 			continue
 		}
@@ -274,7 +278,21 @@ func normalizeAnnouncementAttachments(in []AnnouncementAttachment) []Announcemen
 		}
 		out = append(out, AnnouncementAttachment{Label: label, URL: u})
 	}
-	return out
+	return out, nil
+}
+
+func (r *Repository) TimelineItemBelongsToEvent(ctx context.Context, eventID, timelineItemID string) (bool, error) {
+	var ok bool
+	err := r.db.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM event_timeline_items
+			WHERE id = $1::uuid AND event_id = $2::uuid
+		)
+	`, timelineItemID, eventID).Scan(&ok)
+	if err != nil {
+		return false, fmt.Errorf("verify timeline item belongs to event: %w", err)
+	}
+	return ok, nil
 }
 
 func (s *Service) ListEventAnnouncements(ctx context.Context, festSlug, eventSlug, userID, userEmail string) ([]Announcement, error) {
@@ -316,15 +334,33 @@ func (s *Service) CreateAnnouncement(ctx context.Context, festSlug, eventSlug, u
 	_, _, festPermErr := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestEventsUpdate)
 	isFullFestOrg := festPermErr == nil
 
+	var timelineItemID *string
+	if req.TimelineItemID != nil && strings.TrimSpace(*req.TimelineItemID) != "" {
+		tid := strings.TrimSpace(*req.TimelineItemID)
+		ok, err := s.repo.TimelineItemBelongsToEvent(ctx, ev.ID, tid)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, ErrInvalidTimelineItemRef
+		}
+		timelineItemID = &tid
+	}
+
+	attachments, err := normalizeAnnouncementAttachments(req.Attachments)
+	if err != nil {
+		return nil, err
+	}
+
 	now := time.Now().UTC()
 	a := Announcement{
 		FestID:         fest.ID,
 		EventID:        ev.ID,
-		TimelineItemID: req.TimelineItemID,
+		TimelineItemID: timelineItemID,
 		Title:          title,
 		Body:           strings.TrimSpace(req.Body),
 		Category:       cat,
-		Attachments:    normalizeAnnouncementAttachments(req.Attachments),
+		Attachments:    attachments,
 		Status:         AnnouncementStatusDraft,
 		CreatedBy:      &userID,
 	}
@@ -382,14 +418,26 @@ func (s *Service) UpdateAnnouncement(ctx context.Context, festSlug, eventSlug, a
 		existing.Category = cat
 	}
 	if req.TimelineItemID != nil {
-		if strings.TrimSpace(*req.TimelineItemID) == "" {
+		tid := strings.TrimSpace(*req.TimelineItemID)
+		if tid == "" {
 			existing.TimelineItemID = nil
 		} else {
-			existing.TimelineItemID = req.TimelineItemID
+			ok, err := s.repo.TimelineItemBelongsToEvent(ctx, ev.ID, tid)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				return nil, ErrInvalidTimelineItemRef
+			}
+			existing.TimelineItemID = &tid
 		}
 	}
 	if req.Attachments != nil {
-		existing.Attachments = normalizeAnnouncementAttachments(*req.Attachments)
+		attachments, err := normalizeAnnouncementAttachments(*req.Attachments)
+		if err != nil {
+			return nil, err
+		}
+		existing.Attachments = attachments
 	}
 
 	if wasPublished {
@@ -648,7 +696,7 @@ func writeAnnouncementErr(w http.ResponseWriter, err error) {
 		utils.ErrorJSON(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, ErrAnnouncementNotPending):
 		utils.ErrorJSON(w, http.StatusConflict, err.Error())
-	case errors.Is(err, ErrInvalidAnnouncementTitle), errors.Is(err, ErrInvalidAnnouncementCat):
+	case errors.Is(err, ErrInvalidAnnouncementTitle), errors.Is(err, ErrInvalidAnnouncementCat), errors.Is(err, ErrInvalidTimelineItemRef), errors.Is(err, utils.ErrInvalidURLScheme):
 		utils.ErrorJSON(w, http.StatusBadRequest, err.Error())
 	default:
 		writeServiceError(w, err)

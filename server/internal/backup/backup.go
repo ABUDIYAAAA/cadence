@@ -191,6 +191,9 @@ func (s *Service) dump(ctx context.Context, out *os.File) error {
 	if err != nil {
 		return fmt.Errorf("parse database url: %w", errors.New("invalid DATABASE_URL"))
 	}
+	if u.User == nil {
+		return errors.New("DATABASE_URL is missing user info")
+	}
 	password, _ := u.User.Password()
 	q := u.Query()
 	sslmode := q.Get("sslmode")
@@ -208,7 +211,12 @@ func (s *Service) dump(ctx context.Context, out *os.File) error {
 		"--dbname", strings.TrimPrefix(u.Path, "/"),
 		"--file", out.Name(),
 	)
-	cmd.Env = append(os.Environ(), "PGPASSWORD="+password, "PGSSLMODE="+sslmode)
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + os.TempDir(),
+		"PGPASSWORD=" + password,
+		"PGSSLMODE=" + sslmode,
+	}
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("pg_dump: %w: %s", err, strings.TrimSpace(string(output)))
 	}

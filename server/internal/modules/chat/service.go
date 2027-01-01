@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
 	"devclubxnst.com/cadence/internal/modules/fests"
 	"devclubxnst.com/cadence/internal/ratelimit"
@@ -414,7 +415,7 @@ func (s *Service) SendMessage(ctx context.Context, festSlug, channelID, userID s
 	if !chAccess.CanSend && !chAccess.CanModerate {
 		return nil, ErrForbidden
 	}
-	if req.MentionEveryone && !chAccess.CanMentionEveryone && !chAccess.CanModerate {
+	if (req.MentionEveryone || len(req.MentionedRoleIDs) > 0) && !chAccess.CanMentionEveryone && !chAccess.CanModerate {
 		return nil, ErrMentionEveryoneBlock
 	}
 
@@ -438,27 +439,53 @@ func (s *Service) SendMessage(ctx context.Context, festSlug, channelID, userID s
 		return nil, err
 	}
 
-	// Upload attachments to R2 if provided.
-	attachments := make([]Attachment, 0, len(uploads))
+	// Validate all attachments (extension, size, and magic-byte sniffing) before uploading any to R2.
+	type preparedUpload struct {
+		safeName    string
+		contentType string
+		data        []byte
+	}
+	prepared := make([]preparedUpload, 0, len(uploads))
 	for _, up := range uploads {
-		safeName, ct, valErr := ValidateAttachment(up.FileName, int64(len(up.Data)))
+		safeName, ct, valErr := ValidateAttachmentContent(up.FileName, up.Data)
 		if valErr != nil {
 			return nil, valErr
 		}
 		if s.store == nil {
 			return nil, ErrStorageUnavailable
 		}
-		key := fmt.Sprintf("chat/%s/%s/%s-%s", fest.ID, ch.ID, uuid.NewString(), safeName)
-		if putErr := s.store.Put(ctx, key, bytes.NewReader(up.Data), int64(len(up.Data)), ct, "public, max-age=31536000, immutable"); putErr != nil {
+		prepared = append(prepared, preparedUpload{safeName: safeName, contentType: ct, data: up.Data})
+	}
+
+	// Upload attachments to R2 and track keys so we can delete orphans on any subsequent failure.
+	attachments := make([]Attachment, 0, len(prepared))
+	uploadedKeys := make([]string, 0, len(prepared))
+	cleanupUploads := func() {
+		if len(uploadedKeys) == 0 || s.store == nil {
+			return
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		for _, k := range uploadedKeys {
+			if delErr := s.store.Delete(cleanupCtx, k); delErr != nil && s.logger != nil {
+				s.logger.Warn("failed to clean up orphaned chat attachment", slog.String("key", k), slog.Any("error", delErr))
+			}
+		}
+	}
+	for _, up := range prepared {
+		key := fmt.Sprintf("chat/%s/%s/%s-%s", fest.ID, ch.ID, uuid.NewString(), up.safeName)
+		if putErr := s.store.Put(ctx, key, bytes.NewReader(up.data), int64(len(up.data)), up.contentType, "public, max-age=31536000, immutable"); putErr != nil {
+			cleanupUploads()
 			return nil, fmt.Errorf("upload chat attachment: %w", putErr)
 		}
+		uploadedKeys = append(uploadedKeys, key)
 		url := s.store.PublicURL(key)
 		attachments = append(attachments, Attachment{
-			FileName:    safeName,
+			FileName:    up.safeName,
 			FileURL:     url,
 			StorageKey:  key,
-			ContentType: ct,
-			SizeBytes:   int64(len(up.Data)),
+			ContentType: up.contentType,
+			SizeBytes:   int64(len(up.data)),
 		})
 	}
 
@@ -489,6 +516,7 @@ func (s *Service) SendMessage(ctx context.Context, festSlug, channelID, userID s
 		MentionEveryone:  req.MentionEveryone,
 	}, attachments, notifJob)
 	if err != nil {
+		cleanupUploads()
 		return nil, err
 	}
 
@@ -499,11 +527,14 @@ func (s *Service) SendMessage(ctx context.Context, festSlug, channelID, userID s
 }
 
 func (s *Service) EditMessage(ctx context.Context, festSlug, channelID, messageID, userID, rawBody string) (*Message, error) {
-	_, _, chAccess, err := s.authorizeChannel(ctx, festSlug, channelID, userID)
+	_, ch, chAccess, err := s.authorizeChannel(ctx, festSlug, channelID, userID)
 	if err != nil {
 		return nil, err
 	}
-	if !chAccess.CanRead && !chAccess.CanModerate {
+	if ch.IsArchived && !chAccess.CanModerate {
+		return nil, ErrChannelArchived
+	}
+	if !chAccess.CanSend && !chAccess.CanModerate {
 		return nil, ErrForbidden
 	}
 	body, err := SanitizeMessageBody(rawBody, false)
@@ -519,9 +550,15 @@ func (s *Service) EditMessage(ctx context.Context, festSlug, channelID, messageI
 }
 
 func (s *Service) DeleteMessage(ctx context.Context, festSlug, channelID, messageID, userID string) error {
-	fest, _, chAccess, err := s.authorizeChannel(ctx, festSlug, channelID, userID)
+	fest, ch, chAccess, err := s.authorizeChannel(ctx, festSlug, channelID, userID)
 	if err != nil {
 		return err
+	}
+	if ch.IsArchived && !chAccess.CanModerate {
+		return ErrChannelArchived
+	}
+	if !chAccess.CanSend && !chAccess.CanModerate {
+		return ErrForbidden
 	}
 	if err := s.repo.SoftDeleteMessage(ctx, channelID, messageID, userID, chAccess.CanModerate); err != nil {
 		return err

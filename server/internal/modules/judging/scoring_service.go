@@ -688,7 +688,7 @@ func (s *Service) SubmitScorecard(ctx context.Context, festSlug, eventSlug, roun
 		}
 	}
 
-	if status == ScorecardStatusSubmitted && round.LeaderboardLive {
+	if status == ScorecardStatusSubmitted && round.LeaderboardLive && round.LeaderboardVisibility == LeaderboardVisibilityPublic {
 		s.publishEventUpdate(ctx, ev.ID, "judging.leaderboard_updated", map[string]any{
 			"round_id":       round.ID,
 			"track_id":       round.TrackID,

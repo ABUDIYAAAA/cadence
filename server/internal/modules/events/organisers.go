@@ -175,25 +175,26 @@ func (r *Repository) AddEventOrganiser(ctx context.Context, fest *fests.Fest, ev
 	}, nil
 }
 
-func (r *Repository) RemoveEventOrganiser(ctx context.Context, fest *fests.Fest, ev *Event, memberID string) error {
+func (r *Repository) RemoveEventOrganiser(ctx context.Context, fest *fests.Fest, ev *Event, memberID string) (*string, error) {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("begin remove event organiser tx: %w", err)
+		return nil, fmt.Errorf("begin remove event organiser tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var email string
+	var userID *string
 	err = tx.QueryRow(ctx, `
 		DELETE FROM event_organisers eo
 		USING fest_members fm
 		WHERE eo.event_id = $1 AND eo.member_id = $2 AND fm.id = eo.member_id
-		RETURNING fm.email
-	`, ev.ID, memberID).Scan(&email)
+		RETURNING fm.email, fm.user_id::text
+	`, ev.ID, memberID).Scan(&email, &userID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrEventOrganiserNotFound
+			return nil, ErrEventOrganiserNotFound
 		}
-		return fmt.Errorf("delete event organiser: %w", err)
+		return nil, fmt.Errorf("delete event organiser: %w", err)
 	}
 
 	if r.auditor != nil {
@@ -213,17 +214,17 @@ func (r *Repository) RemoveEventOrganiser(ctx context.Context, fest *fests.Fest,
 			},
 		)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if err := r.auditor.RecordTx(ctx, tx, aev); err != nil {
-			return fmt.Errorf("record event organiser remove audit: %w", err)
+			return nil, fmt.Errorf("record event organiser remove audit: %w", err)
 		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit remove event organiser tx: %w", err)
+		return nil, fmt.Errorf("commit remove event organiser tx: %w", err)
 	}
-	return nil
+	return userID, nil
 }
 
 // --- Service ---
@@ -241,11 +242,11 @@ func (s *Service) authorizeEventManager(ctx context.Context, festSlug, eventSlug
 	if err != nil {
 		return nil, nil, mapFestErr(err)
 	}
-	if access == nil {
+	if access == nil || !fests.CanViewFest(fest, access) {
 		return nil, nil, ErrForbidden
 	}
 
-	hasFestPerm := access.HasPermission(festPerm) && fests.CanViewFest(fest, access)
+	hasFestPerm := access.HasPermission(festPerm)
 	ev, err := s.repo.GetEventBySlug(ctx, fest.ID, fests.NormalizeSlug(eventSlug), true)
 	if err != nil {
 		return nil, nil, err
@@ -272,11 +273,13 @@ func (s *Service) ListEventOrganisers(ctx context.Context, festSlug, eventSlug, 
 	return s.repo.ListEventOrganisers(ctx, ev.ID)
 }
 
-// AddEventOrganiser is strictly gated by fest-level fest.events.update (event organisers cannot add others).
-// AddEventOrganiser allows fest-level event managers OR existing event organisers (e.g. department heads
-// assigned to the event) to add more organisers to that event.
+// AddEventOrganiser is strictly gated by fest-level fest.events.update (event organisers cannot self-delegate).
 func (s *Service) AddEventOrganiser(ctx context.Context, festSlug, eventSlug, callerID, memberID string) (*EventOrganiser, error) {
-	fest, ev, err := s.authorizeEventManager(ctx, festSlug, eventSlug, callerID, fests.PermFestEventsUpdate)
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, callerID, fests.PermFestEventsUpdate)
+	if err != nil {
+		return nil, mapFestErr(err)
+	}
+	ev, err := s.repo.GetEventBySlug(ctx, fest.ID, fests.NormalizeSlug(eventSlug), false)
 	if err != nil {
 		return nil, err
 	}
@@ -293,7 +296,14 @@ func (s *Service) RemoveEventOrganiser(ctx context.Context, festSlug, eventSlug,
 	if err != nil {
 		return err
 	}
-	return s.repo.RemoveEventOrganiser(ctx, fest, ev, memberID)
+	removedUserID, err := s.repo.RemoveEventOrganiser(ctx, fest, ev, memberID)
+	if err != nil {
+		return err
+	}
+	if s.onAccessChanged != nil && removedUserID != nil && *removedUserID != "" {
+		s.onAccessChanged(ctx, ev.ID, *removedUserID)
+	}
+	return nil
 }
 
 // --- Handlers ---

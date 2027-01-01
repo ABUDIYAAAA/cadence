@@ -56,7 +56,7 @@ services:
     volumes:
       - cadence_prod_redis_data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"${REDIS_PASSWORD}\" redis-cli ping"]
       interval: 5s
       timeout: 5s
       retries: 5

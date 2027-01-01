@@ -64,4 +64,16 @@ func TestBudgetWorkflow_InitialStatusAndTransitions(t *testing.T) {
 	if err != nil || next != BudgetStatusApproved || !shouldMerge {
 		t.Fatalf("expected approved + merge from needs_revision, got next=%s err=%v merge=%v", next, err, shouldMerge)
 	}
+
+	// AUD-049: separation-of-duties prevents creator from approving their own submission.
+	creator := "u1"
+	if err := CheckBudgetReviewSeparationOfDuties(&creator, "u1", BudgetStatusApproved); !errors.Is(err, ErrBudgetSelfApproval) {
+		t.Fatalf("expected ErrBudgetSelfApproval for self-approval, got %v", err)
+	}
+	if err := CheckBudgetReviewSeparationOfDuties(&creator, "u2", BudgetStatusApproved); err != nil {
+		t.Fatalf("expected different reviewer approval to succeed, got %v", err)
+	}
+	if err := CheckBudgetReviewSeparationOfDuties(&creator, "u1", BudgetStatusRejected); err != nil {
+		t.Fatalf("expected creator rejection/withdrawal to succeed, got %v", err)
+	}
 }

@@ -262,10 +262,13 @@ func validateFestAnnouncementCategory(raw string) (string, error) {
 	return cat, nil
 }
 
-func normalizeFestAttachments(in []AnnouncementAttachment) []AnnouncementAttachment {
+func normalizeFestAttachments(in []AnnouncementAttachment) ([]AnnouncementAttachment, error) {
 	out := make([]AnnouncementAttachment, 0, len(in))
 	for _, a := range in {
-		u := strings.TrimSpace(a.URL)
+		u, err := utils.ValidateSafeURL(a.URL)
+		if err != nil {
+			return nil, err
+		}
 		if u == "" {
 			continue
 		}
@@ -275,7 +278,7 @@ func normalizeFestAttachments(in []AnnouncementAttachment) []AnnouncementAttachm
 		}
 		out = append(out, AnnouncementAttachment{Label: label, URL: u})
 	}
-	return out
+	return out, nil
 }
 
 func (s *Service) canPublishFestAnnouncements(access *MemberAccess) bool {
@@ -373,13 +376,18 @@ func (s *Service) CreateFestAnnouncement(ctx context.Context, festSlug, userID s
 		return nil, err
 	}
 
+	attachments, err := normalizeFestAttachments(req.Attachments)
+	if err != nil {
+		return nil, err
+	}
+
 	now := time.Now().UTC()
 	a := Announcement{
 		FestID:        fest.ID,
 		Title:         title,
 		Body:          strings.TrimSpace(req.Body),
 		Category:      cat,
-		Attachments:   normalizeFestAttachments(req.Attachments),
+		Attachments:   attachments,
 		TargetRoleIDs: req.TargetRoleIDs,
 		Status:        AnnouncementStatusDraft,
 		CreatedBy:     &userID,
@@ -440,7 +448,11 @@ func (s *Service) UpdateFestAnnouncement(ctx context.Context, festSlug, id, user
 		existing.Category = cat
 	}
 	if req.Attachments != nil {
-		existing.Attachments = normalizeFestAttachments(*req.Attachments)
+		attachments, err := normalizeFestAttachments(*req.Attachments)
+		if err != nil {
+			return nil, err
+		}
+		existing.Attachments = attachments
 	}
 	if req.TargetRoleIDs != nil {
 		existing.TargetRoleIDs = *req.TargetRoleIDs
@@ -687,7 +699,7 @@ func writeFestAnnouncementErr(w http.ResponseWriter, err error) {
 		utils.ErrorJSON(w, http.StatusForbidden, err.Error())
 	case errors.Is(err, ErrAnnouncementNotPending):
 		utils.ErrorJSON(w, http.StatusConflict, err.Error())
-	case errors.Is(err, ErrInvalidAnnouncementTitle), errors.Is(err, ErrInvalidAnnouncementCat):
+	case errors.Is(err, ErrInvalidAnnouncementTitle), errors.Is(err, ErrInvalidAnnouncementCat), errors.Is(err, utils.ErrInvalidURLScheme):
 		utils.ErrorJSON(w, http.StatusBadRequest, err.Error())
 	default:
 		utils.ErrorJSON(w, http.StatusInternalServerError, "internal server error")

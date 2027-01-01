@@ -186,7 +186,10 @@ func (r *Repository) RegenerateTeamJoinCode(ctx context.Context, ev *Event, team
 	for attempt := 0; attempt < 5; attempt++ {
 		buf := make([]byte, 8)
 		for i := range buf {
-			n, _ := rand.Int(rand.Reader, big.NewInt(int64(len(alphabet))))
+			n, err := rand.Int(rand.Reader, big.NewInt(int64(len(alphabet))))
+			if err != nil {
+				return "", fmt.Errorf("generate join code: %w", err)
+			}
 			buf[i] = alphabet[n.Int64()]
 		}
 		code := string(buf)

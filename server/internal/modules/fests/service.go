@@ -38,13 +38,21 @@ type Service struct {
 	store                storage.ObjectStore
 	announcementNotifier AnnouncementNotifier
 	approvalNotifier     ApprovalNotifier
-	onMemberRemoved      func(ctx context.Context, festID, userID string)
+	onMemberRemoved       func(ctx context.Context, festID, userID string)
+	onMemberAccessChanged func(ctx context.Context, festID, userID string)
 }
 
 // WithMemberRemovedHook registers a callback invoked after a bound user is removed from a fest
-// (used to revoke live WebSocket subscriptions).
+// (used to revoke live WebSocket subscriptions and invalidate cached chat permissions).
 func (s *Service) WithMemberRemovedHook(fn func(ctx context.Context, festID, userID string)) *Service {
 	s.onMemberRemoved = fn
+	return s
+}
+
+// WithMemberAccessChangedHook registers a callback invoked after a bound member's fest role changes
+// (used to invalidate cached chat permissions).
+func (s *Service) WithMemberAccessChangedHook(fn func(ctx context.Context, festID, userID string)) *Service {
+	s.onMemberAccessChanged = fn
 	return s
 }
 
@@ -449,7 +457,14 @@ func (s *Service) UpdateMemberRoles(ctx context.Context, slug, memberID, userID 
 	if len(roleIDs) == 0 {
 		return nil, ErrEmptyRoles
 	}
-	return s.repo.UpdateMemberGroups(ctx, fest, memberID, roleIDs, access)
+	member, err := s.repo.UpdateMemberGroups(ctx, fest, memberID, roleIDs, access)
+	if err != nil {
+		return nil, err
+	}
+	if s.onMemberAccessChanged != nil && member != nil && member.UserID != nil && *member.UserID != "" {
+		s.onMemberAccessChanged(ctx, fest.ID, *member.UserID)
+	}
+	return member, nil
 }
 
 // BulkAddMembers validates and bulk-adds members (emails, names, role_id) with per-row results.

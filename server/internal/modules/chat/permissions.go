@@ -297,6 +297,29 @@ func (r *Repository) InvalidateUserPermCache(ctx context.Context, channelID, use
 	_ = r.redis.Del(ctx, permCacheKey(channelID, userID)).Err()
 }
 
+// InvalidateAllUserPermCache drops cached permission entries across all channels for userID
+// (called when fest role/membership, event registration, or event organiser status changes).
+func (r *Repository) InvalidateAllUserPermCache(ctx context.Context, userID string) {
+	if r.redis == nil || userID == "" {
+		return
+	}
+	pattern := permCachePrefix + "*:" + userID
+	var cursor uint64
+	for {
+		keys, next, err := r.redis.Scan(ctx, cursor, pattern, 200).Result()
+		if err != nil {
+			return
+		}
+		if len(keys) > 0 {
+			_ = r.redis.Del(ctx, keys...).Err()
+		}
+		cursor = next
+		if cursor == 0 {
+			break
+		}
+	}
+}
+
 // CanReadChannel checks if userID may subscribe to chat:<channelID> (used by WebSocket TopicAuthorizer).
 func (r *Repository) CanReadChannel(ctx context.Context, channelID, userID string) (bool, error) {
 	if r.festAudience == nil || r.eventAudience == nil {
@@ -339,7 +362,9 @@ func (r *Repository) CanReadChannel(ctx context.Context, channelID, userID strin
 		}
 	}
 
-	access, err := r.ResolveAccess(ctx, &fests.Fest{ID: ch.FestID}, &ch, userID, false)
+	// Always resolve fresh from Postgres for WebSocket subscribe authorization so revoked
+	// roles, memberships, registrations, or organiser flags can never ride a stale cache entry.
+	access, err := r.resolveAccessFromDB(ctx, ch.FestID, &ch, userID)
 	if err != nil {
 		return false, err
 	}

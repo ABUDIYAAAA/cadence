@@ -346,8 +346,8 @@ func NewApplication(ctx context.Context) (*Application, error) {
 			if _, err := uuid.Parse(id); err != nil {
 				return fmt.Errorf("invalid event topic id")
 			}
-			isMember, err := eventsRepo.IsUserMemberOfEventFest(authCtx, id, userID)
-			if err != nil || !isMember {
+			canView, err := eventsService.CanUserViewEvent(authCtx, id, userID)
+			if err != nil || !canView {
 				return fmt.Errorf("forbidden event topic")
 			}
 			return nil
@@ -395,10 +395,17 @@ func NewApplication(ctx context.Context) (*Application, error) {
 		})
 	chatHandler := chat.NewHandler(chatService)
 
-	// Wire active WebSocket revocation hooks (AUD-015) across auth and fests.
+	// Wire active WebSocket revocation hooks (AUD-015) and chat permission cache invalidation across auth, fests, and events.
 	authService.WithUserDisconnectHook(wsHub.DisconnectUser)
 	festsService.WithMemberRemovedHook(func(revokeCtx context.Context, festID, userID string) {
+		chatRepo.InvalidateAllUserPermCache(revokeCtx, userID)
 		wsHub.RevokeUserTopic(revokeCtx, userID, "fest:"+festID)
+	})
+	festsService.WithMemberAccessChangedHook(func(revokeCtx context.Context, festID, userID string) {
+		chatRepo.InvalidateAllUserPermCache(revokeCtx, userID)
+	})
+	eventsService.WithAccessChangedHook(func(revokeCtx context.Context, eventID, userID string) {
+		chatRepo.InvalidateAllUserPermCache(revokeCtx, userID)
 	})
 
 	// CanvasFlow first-class forms integration (OAuth PKCE, AES-256-GCM tokens, fill links, webhooks)
@@ -409,10 +416,13 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	deptService := departments.NewService(deptRepo, festsService).WithAuditor(auditRecorder).WithMemberVerifier(festsRepo.IsMemberIDInFest)
 	deptHandler := departments.NewHandler(deptService)
 
-	// Fest-wide Check-Ins (HMAC tickets, chained gates, team-leader scans, self check-in codes, analytics & CSV export)
+	// Fest-wide Check-Ins (expiring HMAC tickets with dedicated secret, live membership check, chained gates, analytics & CSV export)
+	if cfg.IsProduction() && cfg.CheckinTicketSecret == "" {
+		appLogger.Warn("CHECKIN_TICKET_SECRET not set in production; falling back to domain-separated JWTAccessSecret — configure a dedicated secret")
+	}
 	checkinsRepo := checkins.NewRepository(dbPool)
-	checkinsSigner := checkins.NewTicketSigner(cfg.JWTAccessSecret)
-	checkinsService := checkins.NewService(checkinsRepo, festsService, checkinsSigner).WithAuditor(auditRecorder).WithMemberIDReader(
+	checkinsSigner := checkins.NewTicketSigner(cfg.GetCheckinTicketSecret())
+	checkinsService := checkins.NewService(checkinsRepo, festsService, checkinsSigner).WithAuditor(auditRecorder).WithRateLimiter(limiter).WithMemberIDReader(
 		festsRepo.GetMemberIDByUser,
 	).WithEventOwnershipChecker(
 		eventsRepo.EventBelongsToFest,
@@ -561,9 +571,16 @@ func NewApplication(ctx context.Context) (*Application, error) {
 		r.Get("/health", healthHandlerWithState(cfg, dbPool, redisClient, mailQueue, dbState, appLogger))
 		r.Group(func(r chi.Router) {
 			r.Use(RequireDBMiddleware(dbState))
+			// Resolve auth claims (when present) before ArchivedFreezeMiddleware so unauthenticated
+			// requests never trigger a fest-status DB query or leak 423 vs 401.
+			r.Use(optionalAuthMiddleware)
 			r.Use(fests.ArchivedFreezeMiddleware(dbPool, fests.ArchivedFreezeConfig{
-				FestPathPrefix:     "/api/v3/fests/",
-				AllowedSubPrefixes: []string{"/forms"}, // CanvasFlow post-event feedback forms remain open while archived
+				FestPathPrefix: "/api/v3/fests/",
+				// Only post-event respondent submission routes remain writable while archived.
+				AllowedRoutes: []fests.ArchivedAllowedRoute{
+					{Method: http.MethodPost, Pattern: "/forms/*/fill-link"},
+					{Method: http.MethodPost, Pattern: "/forms/*/responses/confirm"},
+				},
 			}))
 			r.With(authMiddleware).Post("/ws/ticket", wsHandler.HandleIssueTicket)
 			r.Get("/ws", wsHandler.HandleConnect)

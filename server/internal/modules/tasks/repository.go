@@ -750,6 +750,66 @@ func (r *Repository) AddComment(ctx context.Context, fest *fests.Fest, taskID, a
 	return &c, taskTitle, nil
 }
 
+// ValidateLinkInFest verifies that event-scoped polymorphic task links (event, timeline_item)
+// belong to festID. Unknown/custom link types return true.
+func (r *Repository) ValidateLinkInFest(ctx context.Context, festID, linkedType, linkedID string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(linkedType)) {
+	case "event":
+		var ok bool
+		err := r.db.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM events WHERE id = $1::uuid AND fest_id = $2::uuid
+			)
+		`, linkedID, festID).Scan(&ok)
+		if err != nil {
+			return false, fmt.Errorf("validate event link in fest: %w", err)
+		}
+		return ok, nil
+	case "timeline_item":
+		var ok bool
+		err := r.db.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1
+				FROM event_timeline_items ti
+				JOIN events e ON e.id = ti.event_id
+				WHERE ti.id = $1::uuid AND e.fest_id = $2::uuid
+			)
+		`, linkedID, festID).Scan(&ok)
+		if err != nil {
+			return false, fmt.Errorf("validate timeline item link in fest: %w", err)
+		}
+		return ok, nil
+	default:
+		return true, nil
+	}
+}
+
+// FilterFestMemberUserIDs returns the subset of userIDs that are active members of festID.
+func (r *Repository) FilterFestMemberUserIDs(ctx context.Context, festID string, userIDs []string) ([]string, error) {
+	if len(userIDs) == 0 {
+		return []string{}, nil
+	}
+	rows, err := r.db.Query(ctx, `
+		SELECT DISTINCT user_id::text
+		FROM fest_members
+		WHERE fest_id = $1::uuid AND user_id = ANY($2::uuid[])
+	`, festID, userIDs)
+	if err != nil {
+		return nil, fmt.Errorf("filter fest member user ids: %w", err)
+	}
+	defer rows.Close()
+
+	valid := make([]string, 0, len(userIDs))
+	for rows.Next() {
+		var uid string
+		if err := rows.Scan(&uid); err != nil {
+			return nil, err
+		}
+		valid = append(valid, uid)
+	}
+	return valid, rows.Err()
+}
+
 func (r *Repository) DeleteComment(ctx context.Context, festID, taskID, commentID, callerID string, canManage bool) error {
 	var authorID string
 	err := r.db.QueryRow(ctx, `

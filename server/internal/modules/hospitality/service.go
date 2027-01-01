@@ -80,7 +80,7 @@ func (s *Service) authorizeGuestAccess(ctx context.Context, festSlug, guestID, u
 	if err != nil {
 		return nil, nil, nil, mapFestErr(err)
 	}
-	if access == nil {
+	if access == nil || !fests.CanViewFest(fest, access) {
 		return nil, nil, nil, ErrForbidden
 	}
 	guest, err := s.repo.GetGuestByID(ctx, fest.ID, guestID)
@@ -107,7 +107,7 @@ func (s *Service) ListGuests(ctx context.Context, festSlug, userID string) ([]Gu
 	if err != nil {
 		return nil, mapFestErr(err)
 	}
-	if access == nil {
+	if access == nil || !fests.CanViewFest(fest, access) {
 		return nil, ErrForbidden
 	}
 	if access.HasPermission(fests.PermFestHospitalityManage) {
@@ -297,13 +297,22 @@ func (s *Service) AssignPOC(ctx context.Context, festSlug, guestID, actorID stri
 }
 
 func (s *Service) UpdatePOC(ctx context.Context, festSlug, guestID, pocID, actorID string, req UpdatePOCRequest) (*GuestPOC, error) {
-	fest, _, guest, err := s.authorizeGuestAccess(ctx, festSlug, guestID, actorID)
+	fest, access, guest, err := s.authorizeGuestAccess(ctx, festSlug, guestID, actorID)
 	if err != nil {
 		return nil, err
 	}
 	existing, err := s.repo.GetPOCByID(ctx, guest.ID, pocID)
 	if err != nil {
 		return nil, err
+	}
+	isManager := access.HasPermission(fests.PermFestHospitalityManage)
+	if !isManager {
+		if existing.UserID == nil || *existing.UserID != actorID {
+			return nil, ErrForbidden
+		}
+		if req.IsPrimary != nil && *req.IsPrimary != existing.IsPrimary {
+			return nil, ErrForbidden
+		}
 	}
 	if req.Phone != nil {
 		existing.Phone = strings.TrimSpace(*req.Phone)
@@ -320,7 +329,7 @@ func (s *Service) UpdatePOC(ctx context.Context, festSlug, guestID, pocID, actor
 	if req.ShiftNotes != nil {
 		existing.ShiftNotes = strings.TrimSpace(*req.ShiftNotes)
 	}
-	if req.IsPrimary != nil {
+	if isManager && req.IsPrimary != nil {
 		existing.IsPrimary = *req.IsPrimary
 	}
 	updated, err := s.repo.UpdatePOC(ctx, *existing)

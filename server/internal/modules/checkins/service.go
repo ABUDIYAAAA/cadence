@@ -2,11 +2,13 @@ package checkins
 
 import (
 	"context"
+	"crypto/hmac"
 	"fmt"
 	"strings"
 	"time"
 
 	"devclubxnst.com/cadence/internal/modules/fests"
+	"devclubxnst.com/cadence/internal/ratelimit"
 	pkgAudit "devclubxnst.com/cadence/pkg/audit"
 )
 
@@ -38,6 +40,7 @@ type Service struct {
 	teamRosterFn    EventTeamRosterReader
 	eventTeamsFn    EventTeamsReader
 	eventBelongsFn  EventOwnershipChecker
+	limiter         *ratelimit.Limiter
 }
 
 func NewService(repo *Repository, festsSvc *fests.Service, signer *TicketSigner) *Service {
@@ -61,6 +64,11 @@ func (s *Service) WithEventTeamReaders(findFn EventTeamRosterReader, listFn Even
 
 func (s *Service) WithEventOwnershipChecker(fn EventOwnershipChecker) *Service {
 	s.eventBelongsFn = fn
+	return s
+}
+
+func (s *Service) WithRateLimiter(l *ratelimit.Limiter) *Service {
+	s.limiter = l
 	return s
 }
 
@@ -104,7 +112,7 @@ func (s *Service) GetMyTicket(ctx context.Context, festSlug, userID string) (*Ti
 	if err != nil {
 		return nil, err
 	}
-	if access == nil {
+	if access == nil || !fests.CanViewFest(fest, access) {
 		return nil, ErrForbidden
 	}
 	memberID, err := s.getMemberID(ctx, fest.ID, userID)
@@ -139,7 +147,7 @@ func (s *Service) ListAvailableSelfCheckinGates(ctx context.Context, festSlug, u
 	if err != nil {
 		return nil, err
 	}
-	if access == nil {
+	if access == nil || !fests.CanViewFest(fest, access) {
 		return nil, ErrForbidden
 	}
 	return s.repo.ListAvailableSelfCheckinGates(ctx, fest.ID, userID)
@@ -191,8 +199,14 @@ func (s *Service) CreateGate(ctx context.Context, festSlug, userID string, req C
 	if req.IsActive != nil {
 		isActive = *req.IsActive
 	}
-	staticCode := GenerateStaticCode()
-	rotatingSecret := GenerateRotatingSecret()
+	staticCode, err := GenerateStaticCode()
+	if err != nil {
+		return nil, err
+	}
+	rotatingSecret, err := GenerateRotatingSecret()
+	if err != nil {
+		return nil, err
+	}
 	createdBy := userID
 
 	gate, err := s.repo.CreateGate(ctx, Gate{
@@ -360,8 +374,14 @@ func (s *Service) RegenerateGateCode(ctx context.Context, festSlug, gateID, user
 	if err != nil {
 		return nil, err
 	}
-	staticCode := GenerateStaticCode()
-	rotatingSecret := GenerateRotatingSecret()
+	staticCode, err := GenerateStaticCode()
+	if err != nil {
+		return nil, err
+	}
+	rotatingSecret, err := GenerateRotatingSecret()
+	if err != nil {
+		return nil, err
+	}
 	gate.StaticCode = &staticCode
 	gate.RotatingSecret = &rotatingSecret
 
@@ -411,6 +431,15 @@ func (s *Service) ScanTicket(ctx context.Context, festSlug, gateID, scannerUserI
 	if payload.FestID != fest.ID {
 		return nil, ErrWrongFestTicket
 	}
+	// Enforce live fest membership and member_id binding so removed (or removed + re-invited)
+	// users cannot reuse a previously captured QR pass.
+	liveMemberID, mErr := s.getMemberID(ctx, fest.ID, payload.UserID)
+	if mErr != nil || liveMemberID == "" {
+		return nil, ErrForbidden
+	}
+	if payload.MemberID != "" && payload.MemberID != liveMemberID {
+		return nil, ErrInvalidTicket
+	}
 	gate, err := s.repo.GetGateByID(ctx, fest.ID, gateID)
 	if err != nil {
 		return nil, err
@@ -422,11 +451,8 @@ func (s *Service) ScanTicket(ctx context.Context, festSlug, gateID, scannerUserI
 		return nil, err
 	}
 
-	var memberIDPtr *string
-	if payload.MemberID != "" {
-		m := payload.MemberID
-		memberIDPtr = &m
-	}
+	mCopy := liveMemberID
+	memberIDPtr := &mCopy
 	scannerPtr := scannerUserID
 
 	if gate.ScanMode == ScanModeTeamLeader {
@@ -515,8 +541,15 @@ func (s *Service) SelfCheckin(ctx context.Context, festSlug, userID, gateID, sup
 	if err != nil {
 		return nil, err
 	}
-	if access == nil {
+	if access == nil || !fests.CanViewFest(fest, access) {
 		return nil, ErrForbidden
+	}
+	if s.limiter != nil {
+		key := fmt.Sprintf("checkin:self:%s:%s:%s", fest.ID, gateID, userID)
+		res, rlErr := s.limiter.Allow(ctx, key, 10, time.Minute)
+		if rlErr == nil && res != nil && !res.Allowed {
+			return nil, ErrTooManyAttempts
+		}
 	}
 	gate, err := s.repo.GetGateByID(ctx, fest.ID, gateID)
 	if err != nil {
@@ -587,7 +620,9 @@ func verifyGateCode(gate *Gate, supplied string, now time.Time) bool {
 	if gate.StaticCode == nil || *gate.StaticCode == "" {
 		return false
 	}
-	return strings.EqualFold(strings.TrimSpace(supplied), strings.TrimSpace(*gate.StaticCode))
+	got := strings.ToUpper(strings.TrimSpace(supplied))
+	want := strings.ToUpper(strings.TrimSpace(*gate.StaticCode))
+	return got != "" && hmac.Equal([]byte(got), []byte(want))
 }
 
 func (s *Service) checkPrerequisite(ctx context.Context, gate *Gate, userID string) error {

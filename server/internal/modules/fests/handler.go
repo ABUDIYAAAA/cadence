@@ -435,7 +435,6 @@ func (h *Handler) HandleListAuditLogs(w http.ResponseWriter, r *http.Request) {
 			TargetID:    e.TargetID,
 			Description: e.Description,
 			Metadata:    meta,
-			DeviceID:    e.DeviceID,
 			UserAgent:   e.UserAgent,
 			IPAddress:   e.IPAddress,
 			CreatedAt:   e.CreatedAt,
@@ -664,7 +663,8 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		errors.Is(err, ErrInvalidPermission),
 		errors.Is(err, ErrMultipleRolesNotAllowed),
 		errors.Is(err, ErrInvalidSponsorName),
-		errors.Is(err, ErrInvalidSponsorTitle):
+		errors.Is(err, ErrInvalidSponsorTitle),
+		errors.Is(err, utils.ErrInvalidURLScheme):
 		utils.ErrorJSON(w, http.StatusBadRequest, err.Error())
 	default:
 		utils.ErrorJSON(w, http.StatusInternalServerError, "internal server error")

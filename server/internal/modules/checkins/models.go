@@ -33,6 +33,7 @@ var (
 	ErrTeamEventRequired = errors.New("team_leader scan mode requires the gate to be linked to an event")
 	ErrNotInTeam         = errors.New("user is not a member of any team in this event")
 	ErrForbidden         = errors.New("insufficient permissions for check-in operation")
+	ErrTooManyAttempts   = errors.New("too many self check-in attempts; please wait and try again")
 )
 
 // PrerequisiteNotMetError names the exact gate the user must complete first.

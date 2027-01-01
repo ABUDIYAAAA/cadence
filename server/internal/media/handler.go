@@ -64,6 +64,9 @@ func HandleServeMedia(store storage.ObjectStore) http.HandlerFunc {
 		w.Header().Set("Content-Type", contentType)
 		if !inline {
 			w.Header().Set("Content-Disposition", "attachment")
+		} else if contentType == "application/pdf" {
+			// Sandbox inline PDFs so embedded scripting cannot execute on the API origin.
+			w.Header().Set("Content-Security-Policy", "sandbox")
 		}
 		w.Header().Set("Cache-Control", immutableCacheControl)
 		w.Header().Set("X-Content-Type-Options", "nosniff")

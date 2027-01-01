@@ -4,25 +4,44 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const tokenRefreshSkew = 5 * time.Minute
+const (
+	tokenRefreshSkew   = 5 * time.Minute
+	refreshHTTPTimeout = 8 * time.Second
+)
 
 // TokenManager provides multi-replica safe access-token retrieval and rotation.
-// It uses a PostgreSQL row lock (SELECT ... FOR UPDATE) on canvasflow_connections so two
-// concurrent callers across API or worker replicas never spend the same rotating refresh token twice.
+// It coalesces concurrent refreshes per connection in-process and uses a bounded
+// PostgreSQL row lock (SELECT ... FOR UPDATE with lock_timeout) so two concurrent
+// callers across API or worker replicas never spend the same rotating refresh token twice.
 type TokenManager struct {
 	db     *pgxpool.Pool
 	client *Client
 	cipher *TokenCipher
+
+	mu    sync.Mutex
+	locks map[string]*sync.Mutex
 }
 
 func NewTokenManager(db *pgxpool.Pool, client *Client, cipher *TokenCipher) *TokenManager {
-	return &TokenManager{db: db, client: client, cipher: cipher}
+	return &TokenManager{db: db, client: client, cipher: cipher, locks: make(map[string]*sync.Mutex)}
+}
+
+func (tm *TokenManager) lockFor(connectionID string) *sync.Mutex {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	m, ok := tm.locks[connectionID]
+	if !ok {
+		m = &sync.Mutex{}
+		tm.locks[connectionID] = m
+	}
+	return m
 }
 
 // AccessToken returns a valid plaintext access token for connectionID, refreshing if it expires
@@ -57,11 +76,19 @@ func (tm *TokenManager) AccessToken(ctx context.Context, connectionID string, fo
 }
 
 func (tm *TokenManager) refreshWithLock(ctx context.Context, connectionID string, forceRefresh bool) (string, error) {
+	// Coalesce concurrent refreshes on this replica before acquiring a DB pool connection.
+	connMu := tm.lockFor(connectionID)
+	connMu.Lock()
+	defer connMu.Unlock()
+
 	tx, err := tm.db.Begin(ctx)
 	if err != nil {
 		return "", fmt.Errorf("begin canvasflow refresh tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Fail fast instead of queueing indefinitely on a contended row lock.
+	_, _ = tx.Exec(ctx, `SET LOCAL lock_timeout = '3s'`)
 
 	var (
 		status     string
@@ -98,7 +125,9 @@ func (tm *TokenManager) refreshWithLock(ctx context.Context, connectionID string
 		return "", fmt.Errorf("decrypt refresh token: %w", err)
 	}
 
-	pair, refreshErr := tm.client.RefreshToken(ctx, refreshToken)
+	refreshCtx, cancel := context.WithTimeout(ctx, refreshHTTPTimeout)
+	pair, refreshErr := tm.client.RefreshToken(refreshCtx, refreshToken)
+	cancel()
 	if refreshErr != nil {
 		var apiErr *APIError
 		if errors.As(refreshErr, &apiErr) && !apiErr.Reconnect {

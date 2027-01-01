@@ -22,7 +22,16 @@ const (
 var (
 	ErrBudgetAlreadyApproved = errors.New("approved budget items cannot be edited or deleted")
 	ErrBudgetNotReviewable   = errors.New("budget item is not awaiting approval or revision")
+	ErrBudgetSelfApproval    = errors.New("cannot approve a budget item you created")
 )
+
+// CheckBudgetReviewSeparationOfDuties prevents a creator from approving their own budget item.
+func CheckBudgetReviewSeparationOfDuties(createdBy *string, reviewerID, decision string) error {
+	if decision == BudgetStatusApproved && createdBy != nil && *createdBy != "" && *createdBy == reviewerID {
+		return ErrBudgetSelfApproval
+	}
+	return nil
+}
 
 // BudgetMergeRequest is the single canonical input for merging any approved budget item
 // (from tasks, hospitality, or future modules) into fest_pnl_entries.

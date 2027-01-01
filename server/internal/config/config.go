@@ -44,9 +44,10 @@ type Config struct {
 	SMTPSSL       bool   `env:"SMTP_SSL"`
 
 	// JWT Settings (Cadence-owned access tokens; refresh tokens are opaque random strings hashed with SHA-256)
-	JWTAccessSecret  string        `env:"JWT_ACCESS_SECRET,required"`
-	JWTAccessExpiry  time.Duration `env:"JWT_ACCESS_EXPIRY,required"`
-	JWTRefreshExpiry time.Duration `env:"JWT_REFRESH_EXPIRY,required"`
+	JWTAccessSecret     string        `env:"JWT_ACCESS_SECRET,required"`
+	JWTAccessExpiry     time.Duration `env:"JWT_ACCESS_EXPIRY,required"`
+	JWTRefreshExpiry    time.Duration `env:"JWT_REFRESH_EXPIRY,required"`
+	CheckinTicketSecret string        `env:"CHECKIN_TICKET_SECRET"`
 
 	// Cookie Settings (cookie TTLs derive from JWTAccessExpiry / JWTRefreshExpiry)
 	CookieSecret   string `env:"COOKIE_SECRET,required"`
@@ -244,6 +245,15 @@ func (c *Config) CanvasFlowTokenEncryptionKey() []byte {
 	}
 	sum := sha256.Sum256([]byte("canvasflow:" + c.CookieSecret))
 	return sum[:]
+}
+
+// GetCheckinTicketSecret returns the dedicated CHECKIN_TICKET_SECRET when configured,
+// falling back to a domain-separated derivation of JWTAccessSecret for local/upgrade compatibility.
+func (c *Config) GetCheckinTicketSecret() string {
+	if s := strings.TrimSpace(c.CheckinTicketSecret); s != "" {
+		return s
+	}
+	return "checkin-ticket-fallback:" + c.JWTAccessSecret
 }
 
 func NewConfig() (*Config, error) {

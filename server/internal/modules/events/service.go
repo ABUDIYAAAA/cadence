@@ -61,6 +61,14 @@ type Service struct {
 	regStatusNotifier    RegistrationStatusNotifier
 	eventAccessNotifier  EventAccessNotifier
 	approvalNotifier     ApprovalNotifier
+	onAccessChanged      func(ctx context.Context, eventID, userID string)
+}
+
+// WithAccessChangedHook registers a callback invoked when a user's event registration
+// or organiser status changes (used to invalidate cached chat permissions).
+func (s *Service) WithAccessChangedHook(fn func(ctx context.Context, eventID, userID string)) *Service {
+	s.onAccessChanged = fn
+	return s
 }
 
 func NewService(repo *Repository, festsSvc *fests.Service, store storage.ObjectStore) *Service {
@@ -262,12 +270,10 @@ func (s *Service) ListEvents(ctx context.Context, festSlug, userID, userEmail, s
 	if err != nil {
 		return nil, 0, 0, mapFestErr(err)
 	}
-	canReadAll := access != nil && access.HasPermission(fests.PermFestEventsRead)
-	if !canReadAll {
-		if !fests.CanViewFest(fest, access) {
-			return nil, 0, 0, ErrForbidden
-		}
+	if access == nil || !fests.CanViewFest(fest, access) {
+		return nil, 0, 0, ErrForbidden
 	}
+	canReadAll := access.HasPermission(fests.PermFestEventsRead)
 	limit, offset = clampPage(limit, offset)
 	items, err := s.repo.ListEvents(ctx, fest.ID, strings.ToLower(strings.TrimSpace(statusFilter)), canReadAll, userID, userEmail, limit, offset)
 	return items, limit, offset, err
@@ -513,6 +519,27 @@ func (s *Service) resolveEventForViewer(ctx context.Context, festSlug, eventSlug
 		}
 	}
 	return fest, access, ev, nil
+}
+
+// CanUserViewEvent reports whether userID is authorized to view eventID under the
+// same rules as HTTP event reads (fest visibility, event status, organiser bypass,
+// and restricted event allowlist/role access).
+func (s *Service) CanUserViewEvent(ctx context.Context, eventID, userID string) (bool, error) {
+	festSlug, eventSlug, userEmail, found, err := s.repo.GetEventViewerLookup(ctx, eventID, userID)
+	if err != nil {
+		return false, err
+	}
+	if !found {
+		return false, nil
+	}
+	_, _, _, err = s.resolveEventForViewer(ctx, festSlug, eventSlug, userID, userEmail)
+	if err != nil {
+		if errors.Is(err, ErrForbidden) || errors.Is(err, ErrEventNotFound) || errors.Is(err, fests.ErrFestNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 func validateRegConfig(regStart, regEnd *time.Time, eventEnd time.Time, maxCap *int, prefs *EventPreferencesRequest) error {

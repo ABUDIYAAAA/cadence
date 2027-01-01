@@ -307,6 +307,11 @@ func (r *Repository) UpdateMemberGroups(ctx context.Context, fest *Fest, memberI
 		return nil, ErrPrivilegeEscalation
 	}
 
+	var liveOwnerID string
+	if err := tx.QueryRow(ctx, `SELECT owner_id FROM fests WHERE id = $1 FOR SHARE`, fest.ID).Scan(&liveOwnerID); err != nil {
+		return nil, fmt.Errorf("lock fest owner: %w", err)
+	}
+
 	var m Member
 	err = tx.QueryRow(ctx, `
 		SELECT fm.id, fm.fest_id, fm.user_id, fm.email, COALESCE(u.name, fm.invited_name), fm.created_at
@@ -321,7 +326,7 @@ func (r *Repository) UpdateMemberGroups(ctx context.Context, fest *Fest, memberI
 		}
 		return nil, fmt.Errorf("lock fest member: %w", err)
 	}
-	if m.UserID != nil && *m.UserID == fest.OwnerID {
+	if m.UserID != nil && *m.UserID == liveOwnerID {
 		return nil, ErrCannotModifyOwner
 	}
 	if err := ensureCallerDominatesMemberRolesTx(ctx, tx, m.ID, caller); err != nil {
@@ -833,6 +838,12 @@ func (r *Repository) ClaimPendingMemberships(ctx context.Context, userID, email 
 		SET user_id = $1
 		WHERE LOWER(email) = $2
 		  AND user_id IS NULL
+		  AND NOT EXISTS (
+		      SELECT 1
+		      FROM fest_members existing
+		      WHERE existing.fest_id = fest_members.fest_id
+		        AND existing.user_id = $1
+		  )
 	`
 	tag, err := r.db.Exec(ctx, q, userID, email)
 	if err != nil {

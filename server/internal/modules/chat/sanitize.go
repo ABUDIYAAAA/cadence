@@ -63,6 +63,22 @@ func ValidateAttachment(fileName string, size int64) (safeName, contentType stri
 	return safeBase + ext, ct, nil
 }
 
+// ValidateAttachmentContent validates filename, size, and magic-byte compatibility
+// against the declared extension using media.IsSniffedContentCompatible.
+func ValidateAttachmentContent(fileName string, data []byte) (safeName, contentType string, err error) {
+	safeBase, ext, ct, valErr := media.ValidateAttachment(fileName, int64(len(data)), MaxAttachmentBytes)
+	if valErr != nil {
+		if errors.Is(valErr, media.ErrAttachmentTooLarge) {
+			return "", "", ErrAttachmentTooLarge
+		}
+		return "", "", ErrInvalidAttachment
+	}
+	if !media.IsSniffedContentCompatible(ext, data) {
+		return "", "", ErrInvalidAttachment
+	}
+	return safeBase + ext, ct, nil
+}
+
 // ValidateMentions deduplicates mentions and enforces per-message caps.
 func ValidateMentions(userIDs, roleIDs []string, authorID string) (users, roles []string, err error) {
 	seenU := make(map[string]struct{}, len(userIDs))

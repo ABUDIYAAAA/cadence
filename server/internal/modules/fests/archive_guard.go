@@ -2,14 +2,17 @@ package fests
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
+	"devclubxnst.com/cadence/internal/modules/auth"
 	"devclubxnst.com/cadence/internal/worker"
 	"devclubxnst.com/cadence/pkg/utils"
 	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -76,11 +79,18 @@ func (w *AutoArchiveWorker) Run(ctx context.Context) error {
 	}
 }
 
-// ArchivedFreezeConfig declares the fest route mount prefix and any sub-route prefixes
-// owned by other modules that remain writable while a fest is archived.
+// ArchivedAllowedRoute declares an exact method + path-segment pattern (where "*" matches
+// a single non-empty path segment) relative to /fests/{slug} that remains allowed while archived.
+type ArchivedAllowedRoute struct {
+	Method  string // e.g. http.MethodPost
+	Pattern string // e.g. "/forms/*/responses/confirm"
+}
+
+// ArchivedFreezeConfig declares the fest route mount prefix and the narrow set of
+// sub-routes owned by other modules that remain writable while a fest is archived.
 type ArchivedFreezeConfig struct {
-	FestPathPrefix     string   // e.g. "/api/v3/fests/"
-	AllowedSubPrefixes []string // e.g. []string{"/forms"}
+	FestPathPrefix string                 // e.g. "/api/v3/fests/"
+	AllowedRoutes  []ArchivedAllowedRoute // strict method + segment-pattern allowlist
 }
 
 func (c ArchivedFreezeConfig) normalizedPrefix() string {
@@ -94,8 +104,29 @@ func (c ArchivedFreezeConfig) normalizedPrefix() string {
 	return p
 }
 
-// isAllowedWhenArchived returns true for read-only requests, fest restore/delete,
-// and any sub-route prefixes explicitly exempted by ArchivedFreezeConfig.
+func matchSubRoutePattern(pattern, sub string) bool {
+	patSegs := strings.Split(strings.Trim(strings.TrimSpace(pattern), "/"), "/")
+	subSegs := strings.Split(strings.Trim(strings.TrimSpace(sub), "/"), "/")
+	if len(patSegs) != len(subSegs) {
+		return false
+	}
+	for i := range patSegs {
+		if patSegs[i] == "*" {
+			if subSegs[i] == "" {
+				return false
+			}
+			continue
+		}
+		if patSegs[i] != subSegs[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// isAllowedWhenArchived returns true for read-only requests, deleting an archived fest,
+// and exact method+pattern routes explicitly exempted by ArchivedFreezeConfig.
+// PATCH /fests/{slug} is intentionally NOT exempted so metadata/preferences stay frozen.
 func isAllowedWhenArchived(method, path string, cfg ArchivedFreezeConfig) bool {
 	switch method {
 	case http.MethodGet, http.MethodHead, http.MethodOptions:
@@ -113,16 +144,15 @@ func isAllowedWhenArchived(method, path string, cfg ArchivedFreezeConfig) bool {
 	}
 	parts := strings.SplitN(rest, "/", 2)
 	if len(parts) == 1 || parts[1] == "" {
-		// Allow PATCH /fests/{slug} (bring back to draft) and DELETE /fests/{slug}.
-		return method == http.MethodPatch || method == http.MethodDelete
+		// Allow only DELETE /fests/{slug} on archived fests; PATCH stays frozen.
+		return method == http.MethodDelete
 	}
 	sub := "/" + strings.TrimSuffix(parts[1], "/")
-	for _, allowed := range cfg.AllowedSubPrefixes {
-		clean := "/" + strings.Trim(strings.TrimSpace(allowed), "/")
-		if clean == "/" {
+	for _, rule := range cfg.AllowedRoutes {
+		if rule.Method != "" && !strings.EqualFold(rule.Method, method) {
 			continue
 		}
-		if sub == clean || strings.HasPrefix(sub, clean+"/") {
+		if matchSubRoutePattern(rule.Pattern, sub) {
 			return true
 		}
 	}
@@ -130,12 +160,20 @@ func isAllowedWhenArchived(method, path string, cfg ArchivedFreezeConfig) bool {
 }
 
 // ArchivedFreezeMiddleware blocks mutating requests (423 Locked) on archived fests except
-// bringing the fest back to draft and any sub-route prefixes declared in cfg.
+// deleting the fest and exact method+pattern routes declared in cfg.
+// Unauthenticated requests are passed through without querying Postgres so they hit
+// route-level authMiddleware (401) instead of leaking archived-fest existence (423 vs 401 oracle).
+// Database errors fail closed with 503 Service Unavailable.
 func ArchivedFreezeMiddleware(db *pgxpool.Pool, cfg ArchivedFreezeConfig) func(http.Handler) http.Handler {
 	prefix := cfg.normalizedPrefix()
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if db == nil || isAllowedWhenArchived(r.Method, r.URL.Path, cfg) {
+				next.ServeHTTP(w, r)
+				return
+			}
+			// Must run after auth/optionalAuth middleware: never query Postgres or return 423 pre-auth.
+			if userID, ok := auth.GetUserID(r.Context()); !ok || userID == "" {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -155,8 +193,16 @@ func ArchivedFreezeMiddleware(db *pgxpool.Pool, cfg ArchivedFreezeConfig) func(h
 
 			var status string
 			err := db.QueryRow(r.Context(), `SELECT status::text FROM fests WHERE slug = $1`, slug).Scan(&status)
-			if err == nil && status == StatusArchived {
-				utils.ErrorJSON(w, http.StatusLocked, "fest is archived and frozen; restore it to draft to edit data (post-event feedback forms remain open)")
+			if err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					next.ServeHTTP(w, r)
+					return
+				}
+				utils.ErrorJSON(w, http.StatusServiceUnavailable, "unable to verify fest archive status")
+				return
+			}
+			if status == StatusArchived {
+				utils.ErrorJSON(w, http.StatusLocked, "fest is archived and frozen; post-event feedback submissions remain open")
 				return
 			}
 			next.ServeHTTP(w, r)

@@ -219,6 +219,10 @@ func (r *Repository) ReviewBudgetItemTx(
 		return &existing, nil
 	}
 
+	if err := pnl.CheckBudgetReviewSeparationOfDuties(existing.CreatedBy, reviewerID, decision); err != nil {
+		return nil, ErrForbidden
+	}
+
 	nextStatus, revBy, revAt, revComment, shouldMerge, err := pnl.TransitionBudgetReview(existing.Status, decision, comment, reviewerID, time.Now().UTC())
 	if err != nil {
 		if errors.Is(err, pnl.ErrBudgetAlreadyApproved) {

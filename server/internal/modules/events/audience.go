@@ -2,8 +2,11 @@ package events
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // IsUserMemberOfEventFest reports whether userID is a member of the fest that owns eventID.
@@ -21,6 +24,25 @@ func (r *Repository) IsUserMemberOfEventFest(ctx context.Context, eventID, userI
 		return false, fmt.Errorf("check user membership for event fest: %w", err)
 	}
 	return ok, nil
+}
+
+// GetEventViewerLookup resolves the fest slug, event slug, and viewer email needed
+// to evaluate full event viewer visibility for an event ID and user ID.
+func (r *Repository) GetEventViewerLookup(ctx context.Context, eventID, userID string) (festSlug, eventSlug, userEmail string, found bool, err error) {
+	err = r.db.QueryRow(ctx, `
+		SELECT f.slug, e.slug, COALESCE(u.email, '')
+		FROM events e
+		JOIN fests f ON f.id = e.fest_id
+		LEFT JOIN users u ON u.id = $2::uuid
+		WHERE e.id = $1::uuid
+	`, eventID, userID).Scan(&festSlug, &eventSlug, &userEmail)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", "", "", false, nil
+		}
+		return "", "", "", false, fmt.Errorf("lookup event viewer info: %w", err)
+	}
+	return festSlug, eventSlug, userEmail, true, nil
 }
 
 // TeamRoster is the narrow team + member user IDs snapshot owned by events.

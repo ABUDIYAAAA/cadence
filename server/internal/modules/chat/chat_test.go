@@ -87,6 +87,18 @@ func TestValidateAttachment(t *testing.T) {
 	if _, _, err := ValidateAttachment("empty.png", 0); !errors.Is(err, ErrInvalidAttachment) {
 		t.Fatalf("expected ErrInvalidAttachment for 0 bytes, got %v", err)
 	}
+
+	// Spoofed extension: HTML bytes claiming to be PNG/PDF must be rejected.
+	if _, _, err := ValidateAttachmentContent("fake.png", []byte("<html><script>alert(1)</script></html>")); !errors.Is(err, ErrInvalidAttachment) {
+		t.Fatalf("expected ErrInvalidAttachment for spoofed PNG, got %v", err)
+	}
+	if _, _, err := ValidateAttachmentContent("fake.pdf", []byte("<html>not a pdf</html>")); !errors.Is(err, ErrInvalidAttachment) {
+		t.Fatalf("expected ErrInvalidAttachment for spoofed PDF, got %v", err)
+	}
+	// Valid PNG header passes.
+	if _, ct, err := ValidateAttachmentContent("ok.png", []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 0}); err != nil || ct != "image/png" {
+		t.Fatalf("expected valid PNG to pass, got ct=%q err=%v", ct, err)
+	}
 }
 
 func TestValidateEmoji(t *testing.T) {

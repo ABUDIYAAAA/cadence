@@ -978,7 +978,25 @@ func (s *Service) CancelRegistration(ctx context.Context, festSlug, eventSlug, r
 			isOrganiser = true
 		}
 	}
-	return s.repo.CancelRegistration(ctx, fest, ev, regID, callerID, isOrganiser)
+	cancelled, promoted, didPromote, err := s.repo.CancelRegistration(ctx, fest, ev, regID, callerID, isOrganiser)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if s.onAccessChanged != nil {
+		if uids, uerr := s.repo.ResolveRegistrationRecipientUserIDs(ctx, cancelled); uerr == nil {
+			for _, uid := range uids {
+				s.onAccessChanged(ctx, ev.ID, uid)
+			}
+		}
+		if didPromote && promoted != nil {
+			if uids, uerr := s.repo.ResolveRegistrationRecipientUserIDs(ctx, promoted); uerr == nil {
+				for _, uid := range uids {
+					s.onAccessChanged(ctx, ev.ID, uid)
+				}
+			}
+		}
+	}
+	return cancelled, promoted, didPromote, nil
 }
 
 func (r *Repository) ResolveRegistrationRecipientUserIDs(ctx context.Context, reg *Registration) ([]string, error) {

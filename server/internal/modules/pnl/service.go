@@ -8,6 +8,7 @@ import (
 
 	"devclubxnst.com/cadence/internal/modules/fests"
 	pkgAudit "devclubxnst.com/cadence/pkg/audit"
+	"devclubxnst.com/cadence/pkg/utils"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -119,9 +120,14 @@ func (s *Service) Create(ctx context.Context, festSlug, userID string, req Creat
 	}
 
 	var proofURL *string
-	if req.ProofURL != nil && strings.TrimSpace(*req.ProofURL) != "" {
-		trimmed := strings.TrimSpace(*req.ProofURL)
-		proofURL = &trimmed
+	if req.ProofURL != nil {
+		safeURL, err := utils.ValidateSafeURL(*req.ProofURL)
+		if err != nil {
+			return nil, err
+		}
+		if safeURL != "" {
+			proofURL = &safeURL
+		}
 	}
 
 	createdBy := userID
@@ -197,11 +203,14 @@ func (s *Service) Update(ctx context.Context, festSlug, entryID, userID string, 
 		updated.ActualAmount = *req.ActualAmount
 	}
 	if req.ProofURL != nil {
-		trimmed := strings.TrimSpace(*req.ProofURL)
-		if trimmed == "" {
+		safeURL, err := utils.ValidateSafeURL(*req.ProofURL)
+		if err != nil {
+			return nil, err
+		}
+		if safeURL == "" {
 			updated.ProofURL = nil
 		} else {
-			updated.ProofURL = &trimmed
+			updated.ProofURL = &safeURL
 		}
 	}
 	if req.IncurredByMemberID != nil {

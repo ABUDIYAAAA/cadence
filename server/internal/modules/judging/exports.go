@@ -36,7 +36,7 @@ func FormatLeaderboardCSV(lb *LeaderboardResponse) []byte {
 	for _, cn := range critNames {
 		header = append(header, "avg_"+cn)
 	}
-	_ = cw.Write(header)
+	_ = cw.Write(utils.SanitizeCSVRow(header))
 
 	for _, e := range lb.Entries {
 		name := e.TeamName
@@ -60,7 +60,7 @@ func FormatLeaderboardCSV(lb *LeaderboardResponse) []byte {
 				row = append(row, "")
 			}
 		}
-		_ = cw.Write(row)
+		_ = cw.Write(utils.SanitizeCSVRow(row))
 	}
 	cw.Flush()
 	return buf.Bytes()
@@ -86,7 +86,7 @@ func FormatJudgeAnalyticsCSV(judges []JudgeAnalyticsRow) []byte {
 	for _, cn := range critNames {
 		header = append(header, "avg_"+cn)
 	}
-	_ = cw.Write(header)
+	_ = cw.Write(utils.SanitizeCSVRow(header))
 
 	for _, j := range judges {
 		byName := make(map[string]float64, len(j.ByCriterion))
@@ -107,7 +107,7 @@ func FormatJudgeAnalyticsCSV(judges []JudgeAnalyticsRow) []byte {
 				row = append(row, "")
 			}
 		}
-		_ = cw.Write(row)
+		_ = cw.Write(utils.SanitizeCSVRow(row))
 	}
 	cw.Flush()
 	return buf.Bytes()
@@ -210,7 +210,7 @@ func FormatRawScorecardsCSV(cards []rawExportScorecard) []byte {
 	cw := csv.NewWriter(&buf)
 	header := []string{"panel_name", "entry_name", "judge_name", "judge_email", "source", "status", "total_score", "duration_seconds", "submitted_at", "notes"}
 	header = append(header, critNames...)
-	_ = cw.Write(header)
+	_ = cw.Write(utils.SanitizeCSVRow(header))
 
 	for _, c := range cards {
 		subAt := ""
@@ -236,7 +236,7 @@ func FormatRawScorecardsCSV(cards []rawExportScorecard) []byte {
 				row = append(row, "")
 			}
 		}
-		_ = cw.Write(row)
+		_ = cw.Write(utils.SanitizeCSVRow(row))
 	}
 	cw.Flush()
 	return buf.Bytes()
@@ -327,10 +327,5 @@ func writeCSVDownload(w http.ResponseWriter, filename string, data []byte) {
 }
 
 func sanitizeFilePart(raw string) string {
-	s := strings.ToLower(strings.TrimSpace(raw))
-	s = strings.ReplaceAll(s, " ", "-")
-	if s == "" {
-		return "export"
-	}
-	return s
+	return utils.SanitizeFilePart(raw)
 }

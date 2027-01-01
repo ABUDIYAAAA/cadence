@@ -362,8 +362,12 @@ func (s *Service) CreateSponsor(ctx context.Context, slug, userID string, req Cr
 	}
 	var website *string
 	if req.WebsiteURL != nil {
-		if trimmed := strings.TrimSpace(*req.WebsiteURL); trimmed != "" {
-			website = &trimmed
+		safeURL, err := utils.ValidateSafeURL(*req.WebsiteURL)
+		if err != nil {
+			return nil, err
+		}
+		if safeURL != "" {
+			website = &safeURL
 		}
 	}
 	return s.repo.CreateSponsor(ctx, fest, name, title, website, req.SortOrder)
@@ -392,8 +396,12 @@ func (s *Service) UpdateSponsor(ctx context.Context, slug, sponsorID, userID str
 	}
 	var website *string
 	if req.HasWebsite && req.WebsiteURL != nil {
-		if trimmed := strings.TrimSpace(*req.WebsiteURL); trimmed != "" {
-			website = &trimmed
+		safeURL, err := utils.ValidateSafeURL(*req.WebsiteURL)
+		if err != nil {
+			return nil, err
+		}
+		if safeURL != "" {
+			website = &safeURL
 		}
 	}
 	return s.repo.UpdateSponsor(ctx, fest, sponsorID, name, title, req.HasWebsite, website, req.SortOrder)

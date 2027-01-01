@@ -12,32 +12,41 @@ import (
 
 func TestTicketSignerRoundTripAndTamper(t *testing.T) {
 	signer := NewTicketSigner("test-secret-key")
-	tok, err := signer.Issue("fest-1", "user-1", "member-1")
+	now := time.Now().UTC().Truncate(time.Second)
+	tok, err := signer.IssueWithTTL("fest-1", "user-1", "member-1", 2*time.Hour, now)
 	if err != nil {
 		t.Fatalf("Issue failed: %v", err)
 	}
-	if !strings.HasPrefix(tok, "ct1.") {
-		t.Fatalf("expected ct1. prefix, got %q", tok)
+	if !strings.HasPrefix(tok, "ct2.") {
+		t.Fatalf("expected ct2. prefix, got %q", tok)
 	}
 
-	payload, err := signer.Verify(tok)
+	payload, err := signer.VerifyAt(tok, now.Add(time.Hour))
 	if err != nil {
-		t.Fatalf("Verify failed: %v", err)
+		t.Fatalf("VerifyAt failed: %v", err)
 	}
 	if payload.FestID != "fest-1" || payload.UserID != "user-1" || payload.MemberID != "member-1" {
 		t.Fatalf("unexpected payload: %+v", payload)
 	}
+	if payload.IssuedAt != now.Unix() || payload.ExpiresAt != now.Add(2*time.Hour).Unix() {
+		t.Fatalf("unexpected iat/exp: %+v", payload)
+	}
+
+	// Expired ticket must reject.
+	if _, err := signer.VerifyAt(tok, now.Add(2*time.Hour+time.Second)); !errors.Is(err, ErrInvalidTicket) {
+		t.Fatalf("expected ErrInvalidTicket for expired ticket, got %v", err)
+	}
 
 	// Wrong secret must reject.
 	other := NewTicketSigner("different-secret")
-	if _, err := other.Verify(tok); !errors.Is(err, ErrInvalidTicket) {
+	if _, err := other.VerifyAt(tok, now); !errors.Is(err, ErrInvalidTicket) {
 		t.Fatalf("expected ErrInvalidTicket for wrong secret, got %v", err)
 	}
 
-	// Wrong prefix must reject.
-	badPrefix := "ct2." + strings.TrimPrefix(tok, "ct1.")
-	if _, err := signer.Verify(badPrefix); !errors.Is(err, ErrInvalidTicket) {
-		t.Fatalf("expected ErrInvalidTicket for wrong prefix, got %v", err)
+	// Legacy ct1 prefix must reject.
+	badPrefix := "ct1." + strings.TrimPrefix(tok, "ct2.")
+	if _, err := signer.VerifyAt(badPrefix, now); !errors.Is(err, ErrInvalidTicket) {
+		t.Fatalf("expected ErrInvalidTicket for legacy ct1 prefix, got %v", err)
 	}
 
 	// Tampered signature must reject.
@@ -49,7 +58,10 @@ func TestTicketSignerRoundTripAndTamper(t *testing.T) {
 }
 
 func TestRotatingCodeAndGraceWindow(t *testing.T) {
-	secret := GenerateRotatingSecret()
+	secret, err := GenerateRotatingSecret()
+	if err != nil {
+		t.Fatalf("GenerateRotatingSecret failed: %v", err)
+	}
 	rot := 120
 	now := time.Unix(1_700_000_040, 0).UTC()
 

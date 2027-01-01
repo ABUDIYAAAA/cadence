@@ -15,16 +15,18 @@ import (
 
 var (
 	ErrMaxConnectionsReached = errors.New("server websocket connection limit reached")
+	ErrMaxTopicsPerClient    = errors.New("maximum topic subscriptions per connection reached")
 	ErrHubClosed             = errors.New("realtime hub is shutting down")
 )
 
 // HubConfig controls connection limits and presence coalescing.
 type HubConfig struct {
-	MaxConns            int
-	MaxConnsPerUser     int
-	PresenceDebounce    time.Duration
-	SendBufferSize      int
-	Logger              *slog.Logger
+	MaxConns           int
+	MaxConnsPerUser    int
+	MaxTopicsPerClient int
+	PresenceDebounce   time.Duration
+	SendBufferSize     int
+	Logger             *slog.Logger
 }
 
 // Hub manages all active WebSocket clients, topic subscriptions, and presence counts.
@@ -47,6 +49,9 @@ func NewHub(cfg HubConfig, broker Broker) *Hub {
 	}
 	if cfg.MaxConnsPerUser <= 0 {
 		cfg.MaxConnsPerUser = 3
+	}
+	if cfg.MaxTopicsPerClient <= 0 {
+		cfg.MaxTopicsPerClient = 50
 	}
 	if cfg.PresenceDebounce <= 0 {
 		cfg.PresenceDebounce = 150 * time.Millisecond
@@ -280,12 +285,32 @@ func (h *Hub) removeClientLocked(c *Client) []string {
 	return affectedFestTopics
 }
 
+// CanSubscribe reports whether c is already subscribed to topic and whether adding it
+// would stay within MaxTopicsPerClient. Callers use this to reject over-cap requests
+// before executing expensive database authorization queries.
+func (h *Hub) CanSubscribe(c *Client, topic string) (alreadySubscribed bool, allowed bool) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if _, exists := h.clients[c]; !exists {
+		return false, false
+	}
+	if _, already := c.topics[topic]; already {
+		return true, true
+	}
+	return false, len(c.topics) < h.cfg.MaxTopicsPerClient
+}
+
 // Subscribe adds a client to a topic and triggers a debounced presence update for fest topics.
-func (h *Hub) Subscribe(c *Client, topic string) (onlineCount int) {
+func (h *Hub) Subscribe(c *Client, topic string) (onlineCount int, err error) {
 	h.mu.Lock()
 	if _, exists := h.clients[c]; !exists {
 		h.mu.Unlock()
-		return 0
+		return 0, nil
+	}
+	_, already := c.topics[topic]
+	if !already && len(c.topics) >= h.cfg.MaxTopicsPerClient {
+		h.mu.Unlock()
+		return 0, ErrMaxTopicsPerClient
 	}
 	members, ok := h.topics[topic]
 	if !ok {
@@ -299,10 +324,10 @@ func (h *Hub) Subscribe(c *Client, topic string) (onlineCount int) {
 	}
 	h.mu.Unlock()
 
-	if strings.HasPrefix(topic, "fest:") {
+	if !already && strings.HasPrefix(topic, "fest:") {
 		h.schedulePresenceBroadcast(topic)
 	}
-	return onlineCount
+	return onlineCount, nil
 }
 
 // Unsubscribe removes a client from a topic and triggers a debounced presence update for fest topics.

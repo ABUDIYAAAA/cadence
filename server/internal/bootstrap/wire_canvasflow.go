@@ -33,6 +33,9 @@ func NewCanvasFlowService(
 	var cfTokens *canvasflow.TokenManager
 	var cfCipher *canvasflow.TokenCipher
 	if cfg.CanvasFlowEnabled() {
+		if cfg.IsProduction() && cfg.CanvasFlowTokenEncKey == "" {
+			appLogger.Warn("CANVASFLOW_TOKEN_ENC_KEY not set in production; falling back to SHA-256 derived from COOKIE_SECRET — configure a dedicated 32-byte key")
+		}
 		var cErr error
 		cfCipher, cErr = canvasflow.NewTokenCipher(cfg.CanvasFlowTokenEncryptionKey())
 		if cErr != nil {

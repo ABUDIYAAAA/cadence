@@ -638,8 +638,13 @@ func (s *Service) ImportTeams(ctx context.Context, festSlug, eventSlug, callerID
 	if ev.ParticipationMode != ParticipationTeam {
 		return nil, ErrTeamEventOnly
 	}
-	if len(teams) == 0 {
+	if len(teams) == 0 || len(teams) > maxImportRows {
 		return nil, ErrInvalidImportPayload
+	}
+	if confirmAddToFest {
+		if _, _, permErr := s.festsSvc.Authorize(ctx, festSlug, callerID, fests.PermFestMembersAdd); permErr != nil {
+			return nil, ErrForbidden
+		}
 	}
 	return s.repo.ImportTeams(ctx, fest, ev, callerID, teams, autoRegister, confirmAddToFest)
 }
@@ -653,8 +658,13 @@ func (s *Service) ImportSoloRegistrations(ctx context.Context, festSlug, eventSl
 	if ev.ParticipationMode != ParticipationSolo {
 		return nil, ErrSoloEventOnly
 	}
-	if len(participants) == 0 {
+	if len(participants) == 0 || len(participants) > maxImportRows {
 		return nil, ErrInvalidImportPayload
+	}
+	if confirmAddToFest {
+		if _, _, permErr := s.festsSvc.Authorize(ctx, festSlug, callerID, fests.PermFestMembersAdd); permErr != nil {
+			return nil, ErrForbidden
+		}
 	}
 	return s.repo.ImportSoloRegistrations(ctx, fest, ev, callerID, participants, confirmAddToFest)
 }

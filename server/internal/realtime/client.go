@@ -16,7 +16,43 @@ const (
 	defaultWriteWait    = 10 * time.Second
 	defaultPongWait     = 45 * time.Second
 	defaultPingInterval = 30 * time.Second
+
+	defaultInboundRatePerSec   = 20.0
+	defaultInboundBurst        = 40.0
+	defaultSubscribeRatePerSec = 10.0
+	defaultSubscribeBurst      = 20.0
 )
+
+type tokenBucket struct {
+	tokens     float64
+	burst      float64
+	ratePerSec float64
+	last       time.Time
+}
+
+func newTokenBucket(ratePerSec, burst float64, now time.Time) *tokenBucket {
+	return &tokenBucket{
+		tokens:     burst,
+		burst:      burst,
+		ratePerSec: ratePerSec,
+		last:       now,
+	}
+}
+
+func (b *tokenBucket) allow(now time.Time) bool {
+	if elapsed := now.Sub(b.last).Seconds(); elapsed > 0 {
+		b.tokens += elapsed * b.ratePerSec
+		if b.tokens > b.burst {
+			b.tokens = b.burst
+		}
+		b.last = now
+	}
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
 
 // Client represents a single authenticated WebSocket connection.
 type Client struct {
@@ -27,10 +63,12 @@ type Client struct {
 	authorizer TopicAuthorizer
 	logger     *slog.Logger
 
-	send      chan []byte
-	topics    map[string]struct{} // guarded by hub.mu
-	closeOnce sync.Once
-	closed    chan struct{}
+	send             chan []byte
+	topics           map[string]struct{} // guarded by hub.mu
+	inboundLimiter   *tokenBucket        // accessed only from readPump goroutine
+	subscribeLimiter *tokenBucket        // accessed only from readPump goroutine
+	closeOnce        sync.Once
+	closed           chan struct{}
 }
 
 func newClient(
@@ -40,16 +78,19 @@ func newClient(
 	authorizer TopicAuthorizer,
 	logger *slog.Logger,
 ) *Client {
+	now := time.Now()
 	return &Client{
-		hub:        hub,
-		conn:       conn,
-		userID:     userID,
-		deviceID:   deviceID,
-		authorizer: authorizer,
-		logger:     logger,
-		send:       make(chan []byte, hub.cfg.SendBufferSize),
-		topics:     make(map[string]struct{}),
-		closed:     make(chan struct{}),
+		hub:              hub,
+		conn:             conn,
+		userID:           userID,
+		deviceID:         deviceID,
+		authorizer:       authorizer,
+		logger:           logger,
+		send:             make(chan []byte, hub.cfg.SendBufferSize),
+		topics:           make(map[string]struct{}),
+		inboundLimiter:   newTokenBucket(defaultInboundRatePerSec, defaultInboundBurst, now),
+		subscribeLimiter: newTokenBucket(defaultSubscribeRatePerSec, defaultSubscribeBurst, now),
+		closed:           make(chan struct{}),
 	}
 }
 
@@ -118,6 +159,13 @@ func (c *Client) readPump() {
 		if err != nil {
 			return
 		}
+		if c.inboundLimiter == nil {
+			c.inboundLimiter = newTokenBucket(defaultInboundRatePerSec, defaultInboundBurst, time.Now())
+		}
+		if !c.inboundLimiter.allow(time.Now()) {
+			c.sendError("", "rate_limited", "too many inbound frames")
+			continue
+		}
 		var env Envelope
 		if err := json.Unmarshal(msgBytes, &env); err != nil {
 			c.sendError("", "invalid_frame", "malformed JSON frame")
@@ -140,7 +188,24 @@ func (c *Client) handleInbound(env Envelope) {
 			c.sendError(env.ID, "invalid_topic", "topic is required")
 			return
 		}
-		if c.authorizer != nil {
+		prefix, _, ok := ParseTopic(env.Topic)
+		if !ok {
+			c.sendError(env.ID, "invalid_topic", "invalid topic format")
+			return
+		}
+		if c.subscribeLimiter == nil {
+			c.subscribeLimiter = newTokenBucket(defaultSubscribeRatePerSec, defaultSubscribeBurst, time.Now())
+		}
+		if !c.subscribeLimiter.allow(time.Now()) {
+			c.sendError(env.ID, "rate_limited", "too many subscribe requests")
+			return
+		}
+		already, allowed := c.hub.CanSubscribe(c, env.Topic)
+		if !allowed {
+			c.sendError(env.ID, "topic_limit", "maximum topic subscriptions per connection reached")
+			return
+		}
+		if !already && c.authorizer != nil {
 			authCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			err := c.authorizer(authCtx, c.userID, env.Topic)
 			cancel()
@@ -149,9 +214,13 @@ func (c *Client) handleInbound(env Envelope) {
 				return
 			}
 		}
-		onlineCount := c.hub.Subscribe(c, env.Topic)
+		onlineCount, err := c.hub.Subscribe(c, env.Topic)
+		if err != nil {
+			c.sendError(env.ID, "topic_limit", "maximum topic subscriptions per connection reached")
+			return
+		}
 		var ackPayload any
-		if prefix, _, ok := ParseTopic(env.Topic); ok && prefix == "fest" {
+		if prefix == "fest" {
 			ackPayload = PresencePayload{OnlineCount: onlineCount}
 		}
 		ack, _ := NewEnvelope(MsgSubscribed, env.Topic, ackPayload)

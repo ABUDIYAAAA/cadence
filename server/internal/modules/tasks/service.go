@@ -131,6 +131,15 @@ func (s *Service) CreateTask(ctx context.Context, festSlug, userID string, req C
 			return nil, ErrForbidden
 		}
 	}
+	if linkedType != nil && linkedID != nil {
+		ok, err := s.repo.ValidateLinkInFest(ctx, fest.ID, *linkedType, *linkedID)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, ErrInvalidLink
+		}
+	}
 
 	title := strings.TrimSpace(req.Title)
 	if len(title) < 2 || len(title) > 200 {
@@ -318,6 +327,14 @@ func (s *Service) UpdateTask(ctx context.Context, festSlug, taskID, userID strin
 			if !ok {
 				return nil, ErrForbidden
 			}
+		} else if lt != nil && lid != nil {
+			ok, err := s.repo.ValidateLinkInFest(ctx, fest.ID, *lt, *lid)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				return nil, ErrInvalidLink
+			}
 		}
 		updated.LinkedType = lt
 		updated.LinkedID = lid
@@ -499,11 +516,21 @@ func (s *Service) AddComment(ctx context.Context, festSlug, taskID, userID strin
 		if uid == "" || uid == userID {
 			continue
 		}
+		if _, err := uuid.Parse(uid); err != nil {
+			continue
+		}
 		if _, dup := seen[uid]; dup {
 			continue
 		}
 		seen[uid] = struct{}{}
 		mentions = append(mentions, uid)
+	}
+	if len(mentions) > 0 {
+		validMentions, err := s.repo.FilterFestMemberUserIDs(ctx, fest.ID, mentions)
+		if err != nil {
+			return nil, err
+		}
+		mentions = validMentions
 	}
 
 	comment, taskTitle, err := s.repo.AddComment(ctx, fest, taskID, userID, body, mentions)

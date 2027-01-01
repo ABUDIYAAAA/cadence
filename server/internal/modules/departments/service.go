@@ -9,10 +9,14 @@ import (
 	pkgAudit "devclubxnst.com/cadence/pkg/audit"
 )
 
+// MemberVerifier verifies that a memberID belongs to festID via the fests owner seam.
+type MemberVerifier func(ctx context.Context, festID, memberID string) (bool, error)
+
 type Service struct {
-	repo     *Repository
-	festsSvc *fests.Service
-	auditor  pkgAudit.Recorder
+	repo           *Repository
+	festsSvc       *fests.Service
+	auditor        pkgAudit.Recorder
+	memberVerifier MemberVerifier
 }
 
 func NewService(repo *Repository, festsSvc *fests.Service) *Service {
@@ -21,6 +25,11 @@ func NewService(repo *Repository, festsSvc *fests.Service) *Service {
 
 func (s *Service) WithAuditor(rec pkgAudit.Recorder) *Service {
 	s.auditor = rec
+	return s
+}
+
+func (s *Service) WithMemberVerifier(fn MemberVerifier) *Service {
+	s.memberVerifier = fn
 	return s
 }
 
@@ -156,6 +165,15 @@ func (s *Service) UpsertMember(ctx context.Context, festSlug, deptID, actorID st
 	}
 	if _, err := s.repo.GetByID(ctx, fest.ID, deptID); err != nil {
 		return err
+	}
+	if s.memberVerifier != nil {
+		ok, vErr := s.memberVerifier(ctx, fest.ID, req.MemberID)
+		if vErr != nil {
+			return vErr
+		}
+		if !ok {
+			return ErrInvalidMember
+		}
 	}
 	if err := s.repo.UpsertMember(ctx, fest.ID, deptID, req.MemberID, req.IsHead, actorID); err != nil {
 		return err

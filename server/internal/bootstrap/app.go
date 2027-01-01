@@ -748,17 +748,122 @@ func NewApplication(ctx context.Context) (*Application, error) {
 
 	// Fest departments, department heads & task/member analytics
 	deptRepo := departments.NewRepository(dbPool)
-	deptService := departments.NewService(deptRepo, festsService).WithAuditor(auditRecorder)
+	deptService := departments.NewService(deptRepo, festsService).WithAuditor(auditRecorder).WithMemberVerifier(festsRepo.IsMemberIDInFest)
 	deptHandler := departments.NewHandler(deptService)
 
 	// Fest-wide Check-Ins (HMAC tickets, chained gates, team-leader scans, self check-in codes, analytics & CSV export)
 	checkinsRepo := checkins.NewRepository(dbPool)
 	checkinsSigner := checkins.NewTicketSigner(cfg.JWTAccessSecret)
-	checkinsService := checkins.NewService(checkinsRepo, festsService, checkinsSigner).WithAuditor(auditRecorder)
+	checkinsService := checkins.NewService(checkinsRepo, festsService, checkinsSigner).WithAuditor(auditRecorder).WithMemberIDReader(
+		festsRepo.GetMemberIDByUser,
+	).WithEventTeamReaders(
+		eventsRepo.FindUserTeamRoster,
+		func(listCtx context.Context, eventID string) ([]checkins.EventTeamRoster, error) {
+			rosters, err := eventsRepo.ListEventTeamRosters(listCtx, eventID)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]checkins.EventTeamRoster, 0, len(rosters))
+			for _, tr := range rosters {
+				out = append(out, checkins.EventTeamRoster{
+					TeamID:        tr.TeamID,
+					TeamName:      tr.TeamName,
+					MemberUserIDs: tr.MemberUserIDs,
+				})
+			}
+			return out, nil
+		},
+	)
 	checkinsHandler := checkins.NewHandler(checkinsService)
 
 	// Event Judging (tracks, rounds, rubrics, judge panels, queue/ETA, scoring, locking, CSV import, exports, audit & live leaderboards)
-	judgingRepo := judging.NewRepository(dbPool)
+	judgingRepo := judging.NewRepository(dbPool).WithExternalReaders(judging.ExternalSeamReaders{
+		IsFestJudge: func(rCtx context.Context, festID, userID string) (bool, error) {
+			return festsRepo.UserHasSystemRole(rCtx, festID, userID, fests.SystemGroupJudge)
+		},
+		ListFestJudges: func(rCtx context.Context, festID string) ([]judging.FestJudgeMember, error) {
+			members, err := festsRepo.ListMembersBySystemRole(rCtx, festID, fests.SystemGroupJudge)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]judging.FestJudgeMember, 0, len(members))
+			for _, m := range members {
+				out = append(out, judging.FestJudgeMember{
+					MemberID: m.MemberID,
+					UserID:   m.UserID,
+					Name:     m.Name,
+					Email:    m.Email,
+				})
+			}
+			return out, nil
+		},
+		ListEligibleEntries: func(rCtx context.Context, ev *judging.EventInfo) ([]judging.EligibleEntry, error) {
+			snaps, err := eventsRepo.ListConfirmedEntrySnapshots(rCtx, ev.ID, ev.ParticipationMode)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]judging.EligibleEntry, 0, len(snaps))
+			for _, s := range snaps {
+				out = append(out, judging.EligibleEntry{
+					TeamID:       s.TeamID,
+					TeamName:     s.TeamName,
+					UserID:       s.UserID,
+					UserName:     s.UserName,
+					UserEmail:    s.UserEmail,
+					LeaderEmail:  s.LeaderEmail,
+					MemberEmails: s.MemberEmails,
+				})
+			}
+			return out, nil
+		},
+		ListTeamMembersMap: func(rCtx context.Context, eventID string) (map[string][]judging.TeamMemberContact, error) {
+			snaps, err := eventsRepo.ListTeamContactSnapshots(rCtx, eventID)
+			if err != nil {
+				return nil, err
+			}
+			out := make(map[string][]judging.TeamMemberContact, len(snaps))
+			for tid, list := range snaps {
+				for _, c := range list {
+					out[tid] = append(out[tid], judging.TeamMemberContact{
+						UserID:   c.UserID,
+						Name:     c.Name,
+						Email:    c.Email,
+						IsLeader: c.IsLeader,
+					})
+				}
+			}
+			return out, nil
+		},
+		ListUserTeamIDsInEvent:   eventsRepo.ListUserTeamIDs,
+		FormBelongsToFest:        cfRepo.FormBelongsToFest,
+		ListSubmittedSubjectKeys: cfRepo.ListSubmittedSubjectKeys,
+		ListFormResponses: func(rCtx context.Context, festID, formID string, onlyShortlisted bool) ([]judging.FormResponseSnapshot, error) {
+			rows, err := cfRepo.ListResponsesForMatching(rCtx, festID, formID, onlyShortlisted)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]judging.FormResponseSnapshot, 0, len(rows))
+			for _, row := range rows {
+				answers := make([]judging.FormAnswer, 0, len(row.Answers))
+				for _, a := range row.Answers {
+					answers = append(answers, judging.FormAnswer{
+						FieldID: a.FieldID,
+						Status:  a.Status,
+						Value:   a.Value,
+					})
+				}
+				out = append(out, judging.FormResponseSnapshot{
+					ID:              row.ID,
+					ExternalID:      row.ExternalID,
+					TeamID:          row.TeamID,
+					UserID:          row.UserID,
+					ShortlistStatus: row.ShortlistStatus,
+					Answers:         answers,
+				})
+			}
+			return out, nil
+		},
+	})
 	judgingService := judging.NewService(judgingRepo, festsService).WithEventOrganiserChecker(
 		func(checkCtx context.Context, festID, eventID, userID string) (bool, error) {
 			return eventsRepo.IsEventOrganiser(checkCtx, festID, eventID, userID)
@@ -838,7 +943,21 @@ func NewApplication(ctx context.Context) (*Application, error) {
 
 	// Fest Hospitality (guest records, organiser/volunteer POCs, arrival timelines & guest-linked budget items)
 	hospRepo := hospitality.NewRepository(dbPool)
-	hospService := hospitality.NewService(hospRepo, festsService).WithAuditor(auditRecorder).WithBudgetPnLMerger(
+	hospService := hospitality.NewService(hospRepo, festsService).WithAuditor(auditRecorder).WithMemberResolver(
+		func(rCtx context.Context, festID, memberID string) (*hospitality.MemberSnapshot, error) {
+			m, err := festsRepo.ResolveEligibleMember(rCtx, festID, memberID)
+			if err != nil {
+				return nil, err
+			}
+			return &hospitality.MemberSnapshot{
+				MemberID:    m.MemberID,
+				UserID:      m.UserID,
+				Name:        m.Name,
+				Email:       m.Email,
+				IsOrganiser: m.IsOrganiser,
+			}, nil
+		},
+	).WithBudgetPnLMerger(
 		func(mergeCtx context.Context, festID, entryType, title string, amount float64, reason string, proofURL *string, actorID string) (string, error) {
 			return pnlService.CreateFromHospitalityBudget(mergeCtx, festID, entryType, title, amount, reason, proofURL, actorID)
 		},

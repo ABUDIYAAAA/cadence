@@ -16,12 +16,25 @@ type BudgetPnLMergerFunc func(ctx context.Context, festID, entryType, title stri
 // ApprovalNotifier notifies fest owner & organisers when a guest budget item enters pending_approval.
 type ApprovalNotifier func(ctx context.Context, fest *fests.Fest, guestID, itemID, title string, amount float64, requestedBy string)
 
+// MemberSnapshot is the narrow member record injected from fests (avoiding raw SQL against fest_members).
+type MemberSnapshot struct {
+	MemberID    string
+	UserID      *string
+	Name        string
+	Email       string
+	IsOrganiser bool
+}
+
+// MemberResolver resolves a fest member and whether they hold an organiser/volunteer role.
+type MemberResolver func(ctx context.Context, festID, memberID string) (*MemberSnapshot, error)
+
 type Service struct {
 	repo             *Repository
 	festsSvc         *fests.Service
 	auditor          pkgAudit.Recorder
 	budgetPnLMerger  BudgetPnLMergerFunc
 	approvalNotifier ApprovalNotifier
+	memberResolver   MemberResolver
 }
 
 func NewService(repo *Repository, festsSvc *fests.Service) *Service {
@@ -29,6 +42,11 @@ func NewService(repo *Repository, festsSvc *fests.Service) *Service {
 		repo:     repo,
 		festsSvc: festsSvc,
 	}
+}
+
+func (s *Service) WithMemberResolver(fn MemberResolver) *Service {
+	s.memberResolver = fn
+	return s
 }
 
 func (s *Service) WithAuditor(rec pkgAudit.Recorder) *Service {
@@ -245,9 +263,24 @@ func (s *Service) AssignPOC(ctx context.Context, festSlug, guestID, actorID stri
 	if err != nil {
 		return nil, err
 	}
-	member, err := s.repo.ResolveEligiblePOC(ctx, fest.ID, strings.TrimSpace(req.MemberID))
-	if err != nil {
-		return nil, err
+	var member *eligibleMemberInfo
+	if s.memberResolver != nil {
+		snap, mErr := s.memberResolver(ctx, fest.ID, strings.TrimSpace(req.MemberID))
+		if mErr != nil || snap == nil || !snap.IsOrganiser {
+			return nil, ErrPOCNotEligible
+		}
+		member = &eligibleMemberInfo{
+			MemberID: snap.MemberID,
+			UserID:   snap.UserID,
+			Name:     snap.Name,
+			Email:    snap.Email,
+		}
+	} else {
+		var mErr error
+		member, mErr = s.repo.ResolveEligiblePOC(ctx, fest.ID, strings.TrimSpace(req.MemberID))
+		if mErr != nil {
+			return nil, mErr
+		}
 	}
 	email := strings.TrimSpace(req.Email)
 	if email == "" {

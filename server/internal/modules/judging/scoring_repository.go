@@ -164,56 +164,20 @@ func (r *Repository) UpdatePanelEntryQueueStatus(ctx context.Context, roundID, p
 	return nil
 }
 
-// ListTeamMembersMap loads member names & emails for all teams in an event (for volunteer+ comms).
+// ListTeamMembersMap loads member names & emails for all teams in an event via the events owner seam.
 func (r *Repository) ListTeamMembersMap(ctx context.Context, eventID string) (map[string][]TeamMemberContact, error) {
-	rows, err := r.db.Query(ctx, `
-		SELECT tm.team_id::text, tm.user_id::text, COALESCE(u.name, ''), COALESCE(u.email, ''),
-		       (t.leader_user_id = tm.user_id) AS is_leader
-		FROM event_team_members tm
-		JOIN event_teams t ON t.id = tm.team_id
-		JOIN users u ON u.id = tm.user_id
-		WHERE t.event_id = $1::uuid
-		ORDER BY (t.leader_user_id = tm.user_id) DESC, u.name ASC
-	`, eventID)
-	if err != nil {
-		return nil, fmt.Errorf("list team member contacts: %w", err)
+	if r.readers.ListTeamMembersMap != nil {
+		return r.readers.ListTeamMembersMap(ctx, eventID)
 	}
-	defer rows.Close()
-
-	out := make(map[string][]TeamMemberContact)
-	for rows.Next() {
-		var tid string
-		var c TeamMemberContact
-		if err := rows.Scan(&tid, &c.UserID, &c.Name, &c.Email, &c.IsLeader); err != nil {
-			return nil, err
-		}
-		out[tid] = append(out[tid], c)
-	}
-	return out, rows.Err()
+	return nil, errors.New("judging: ListTeamMembersMap seam reader not wired")
 }
 
-// ListUserTeamIDsInEvent returns team IDs that userID belongs to in eventID (for participant my-lineup).
+// ListUserTeamIDsInEvent returns team IDs that userID belongs to in eventID via the events owner seam.
 func (r *Repository) ListUserTeamIDsInEvent(ctx context.Context, eventID, userID string) (map[string]bool, error) {
-	rows, err := r.db.Query(ctx, `
-		SELECT tm.team_id::text
-		FROM event_team_members tm
-		JOIN event_teams t ON t.id = tm.team_id
-		WHERE t.event_id = $1::uuid AND tm.user_id = $2::uuid
-	`, eventID, userID)
-	if err != nil {
-		return nil, err
+	if r.readers.ListUserTeamIDsInEvent != nil {
+		return r.readers.ListUserTeamIDsInEvent(ctx, eventID, userID)
 	}
-	defer rows.Close()
-
-	out := make(map[string]bool)
-	for rows.Next() {
-		var tid string
-		if err := rows.Scan(&tid); err != nil {
-			return nil, err
-		}
-		out[tid] = true
-	}
-	return out, rows.Err()
+	return nil, errors.New("judging: ListUserTeamIDsInEvent seam reader not wired")
 }
 
 // --- Scorecards ---

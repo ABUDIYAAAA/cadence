@@ -183,16 +183,6 @@ func (r *Repository) Delete(ctx context.Context, festID, deptID string) error {
 }
 
 func (r *Repository) UpsertMember(ctx context.Context, festID, deptID, memberID string, isHead bool, addedBy string) error {
-	var valid bool
-	if err := r.db.QueryRow(ctx, `
-		SELECT EXISTS(SELECT 1 FROM fest_members WHERE id = $1::uuid AND fest_id = $2::uuid)
-	`, memberID, festID).Scan(&valid); err != nil {
-		return fmt.Errorf("verify department member belongs to fest: %w", err)
-	}
-	if !valid {
-		return ErrInvalidMember
-	}
-
 	_, err := r.db.Exec(ctx, `
 		INSERT INTO fest_department_members (department_id, member_id, is_head, added_by)
 		VALUES ($1::uuid, $2::uuid, $3, $4)

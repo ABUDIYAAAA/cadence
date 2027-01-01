@@ -10,11 +10,30 @@ import (
 	pkgAudit "devclubxnst.com/cadence/pkg/audit"
 )
 
+// FestMemberIDReader resolves a user's fest_members.id via the fests owner seam.
+type FestMemberIDReader func(ctx context.Context, festID, userID string) (string, error)
+
+// EventTeamRosterReader resolves a user's team and full roster via the events owner seam.
+type EventTeamRosterReader func(ctx context.Context, eventID, userID string) (teamID, teamName string, memberUserIDs []string, found bool, err error)
+
+// EventTeamsReader lists all teams and their member user IDs for an event via the events owner seam.
+type EventTeamsReader func(ctx context.Context, eventID string) ([]EventTeamRoster, error)
+
+// EventTeamRoster is the narrow team + members snapshot used by check-in gate analytics.
+type EventTeamRoster struct {
+	TeamID        string
+	TeamName      string
+	MemberUserIDs []string
+}
+
 type Service struct {
-	repo     *Repository
-	festsSvc *fests.Service
-	signer   *TicketSigner
-	auditor  pkgAudit.Recorder
+	repo            *Repository
+	festsSvc        *fests.Service
+	signer          *TicketSigner
+	auditor         pkgAudit.Recorder
+	memberIDReader  FestMemberIDReader
+	teamRosterFn    EventTeamRosterReader
+	eventTeamsFn    EventTeamsReader
 }
 
 func NewService(repo *Repository, festsSvc *fests.Service, signer *TicketSigner) *Service {
@@ -23,6 +42,24 @@ func NewService(repo *Repository, festsSvc *fests.Service, signer *TicketSigner)
 		festsSvc: festsSvc,
 		signer:   signer,
 	}
+}
+
+func (s *Service) WithMemberIDReader(fn FestMemberIDReader) *Service {
+	s.memberIDReader = fn
+	return s
+}
+
+func (s *Service) WithEventTeamReaders(findFn EventTeamRosterReader, listFn EventTeamsReader) *Service {
+	s.teamRosterFn = findFn
+	s.eventTeamsFn = listFn
+	return s
+}
+
+func (s *Service) getMemberID(ctx context.Context, festID, userID string) (string, error) {
+	if s.memberIDReader != nil {
+		return s.memberIDReader(ctx, festID, userID)
+	}
+	return s.repo.GetMemberID(ctx, festID, userID)
 }
 
 func (s *Service) WithAuditor(rec pkgAudit.Recorder) *Service {
@@ -62,7 +99,7 @@ func (s *Service) GetMyTicket(ctx context.Context, festSlug, userID string) (*Ti
 	if access == nil {
 		return nil, ErrForbidden
 	}
-	memberID, err := s.repo.GetMemberID(ctx, fest.ID, userID)
+	memberID, err := s.getMemberID(ctx, fest.ID, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -376,9 +413,24 @@ func (s *Service) ScanTicket(ctx context.Context, festSlug, gateID, scannerUserI
 		if gate.EventID == nil || *gate.EventID == "" {
 			return nil, ErrTeamEventRequired
 		}
-		teamID, teamName, memberUserIDs, err := s.repo.FindUserTeamInEvent(ctx, *gate.EventID, payload.UserID)
-		if err != nil {
-			return nil, err
+		var (
+			teamID, teamName string
+			memberUserIDs    []string
+		)
+		if s.teamRosterFn != nil {
+			var found bool
+			teamID, teamName, memberUserIDs, found, err = s.teamRosterFn(ctx, *gate.EventID, payload.UserID)
+			if err != nil {
+				return nil, err
+			}
+			if !found {
+				return nil, ErrNotInTeam
+			}
+		} else {
+			teamID, teamName, memberUserIDs, err = s.repo.FindUserTeamInEvent(ctx, *gate.EventID, payload.UserID)
+			if err != nil {
+				return nil, err
+			}
 		}
 		res := &ScanResult{
 			GateID:   gate.ID,
@@ -391,7 +443,7 @@ func (s *Service) ScanTicket(ctx context.Context, festSlug, gateID, scannerUserI
 		}
 		for _, uid := range memberUserIDs {
 			var mPtr *string
-			if mID, mErr := s.repo.GetMemberID(ctx, fest.ID, uid); mErr == nil {
+			if mID, mErr := s.getMemberID(ctx, fest.ID, uid); mErr == nil {
 				mCopy := mID
 				mPtr = &mCopy
 			}
@@ -465,7 +517,7 @@ func (s *Service) SelfCheckin(ctx context.Context, festSlug, userID, gateID, sup
 	}
 
 	var memberIDPtr *string
-	if mID, mErr := s.repo.GetMemberID(ctx, fest.ID, userID); mErr == nil {
+	if mID, mErr := s.getMemberID(ctx, fest.ID, userID); mErr == nil {
 		mCopy := mID
 		memberIDPtr = &mCopy
 	}
@@ -561,6 +613,13 @@ func (s *Service) GateAnalytics(ctx context.Context, festSlug, gateID, userID st
 	gate, err := s.repo.GetGateByID(ctx, fest.ID, gateID)
 	if err != nil {
 		return nil, err
+	}
+	if s.eventTeamsFn != nil && gate.EventID != nil && *gate.EventID != "" {
+		rosters, rErr := s.eventTeamsFn(ctx, *gate.EventID)
+		if rErr != nil {
+			return nil, rErr
+		}
+		return s.repo.GetGateAnalyticsWithRosters(ctx, gate, rosters)
 	}
 	return s.repo.GetGateAnalytics(ctx, gate)
 }

@@ -404,6 +404,56 @@ func (r *Repository) GetFestAnalytics(ctx context.Context, festID string) (*Fest
 	return out, rows.Err()
 }
 
+// GetGateAnalyticsWithRosters computes gate analytics using event team rosters supplied by the events owner seam.
+func (r *Repository) GetGateAnalyticsWithRosters(ctx context.Context, gate *Gate, rosters []EventTeamRoster) (*GateAnalytics, error) {
+	// Skip the internal event_teams SQL path by temporarily clearing EventID on a copy.
+	gateCopy := *gate
+	gateCopy.EventID = nil
+	out, err := r.GetGateAnalytics(ctx, &gateCopy)
+	if err != nil {
+		return nil, err
+	}
+	if len(rosters) == 0 {
+		return out, nil
+	}
+
+	checkedIn := make(map[string]bool)
+	rows, qErr := r.db.Query(ctx, `SELECT DISTINCT user_id::text FROM checkin_records WHERE gate_id = $1::uuid`, gate.ID)
+	if qErr == nil {
+		for rows.Next() {
+			var uid string
+			if rows.Scan(&uid) == nil && uid != "" {
+				checkedIn[uid] = true
+			}
+		}
+		rows.Close()
+	}
+
+	out.Teams = make([]TeamCheckinStatus, 0, len(rosters))
+	for _, tr := range rosters {
+		cnt := 0
+		for _, uid := range tr.MemberUserIDs {
+			if checkedIn[uid] {
+				cnt++
+			}
+		}
+		status := "pending"
+		if cnt > 0 && cnt >= len(tr.MemberUserIDs) {
+			status = "complete"
+		} else if cnt > 0 {
+			status = "partial"
+		}
+		out.Teams = append(out.Teams, TeamCheckinStatus{
+			TeamID:         tr.TeamID,
+			TeamName:       tr.TeamName,
+			TotalMembers:   len(tr.MemberUserIDs),
+			CheckedInCount: cnt,
+			Status:         status,
+		})
+	}
+	return out, nil
+}
+
 func (r *Repository) GetGateAnalytics(ctx context.Context, gate *Gate) (*GateAnalytics, error) {
 	out := &GateAnalytics{
 		GateID:           gate.ID,

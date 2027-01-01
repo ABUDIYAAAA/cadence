@@ -210,7 +210,7 @@ func isKnownTrackHeader(raw string) bool {
 }
 
 // extractAnswerString pulls a human-readable string value for a given CanvasFlow fieldId.
-func extractAnswerString(answers []formAnswer, fieldID string) string {
+func extractAnswerString(answers []FormAnswer, fieldID string) string {
 	if fieldID == "" {
 		return ""
 	}

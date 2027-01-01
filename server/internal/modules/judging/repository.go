@@ -2,7 +2,6 @@ package judging
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -13,12 +12,31 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+// ExternalSeamReaders injects authoritative read adapters owned by fests, events, and canvasflow
+// so judging never executes raw SQL against tables owned by other modules.
+type ExternalSeamReaders struct {
+	IsFestJudge              func(ctx context.Context, festID, userID string) (bool, error)
+	ListFestJudges           func(ctx context.Context, festID string) ([]FestJudgeMember, error)
+	ListEligibleEntries      func(ctx context.Context, ev *EventInfo) ([]EligibleEntry, error)
+	ListTeamMembersMap       func(ctx context.Context, eventID string) (map[string][]TeamMemberContact, error)
+	ListUserTeamIDsInEvent   func(ctx context.Context, eventID, userID string) (map[string]bool, error)
+	FormBelongsToFest        func(ctx context.Context, festID, formID string) (bool, error)
+	ListFormResponses        func(ctx context.Context, festID, formID string, onlyShortlisted bool) ([]FormResponseSnapshot, error)
+	ListSubmittedSubjectKeys func(ctx context.Context, festID, formID string) (map[string]bool, error)
+}
+
 type Repository struct {
-	db *pgxpool.Pool
+	db      *pgxpool.Pool
+	readers ExternalSeamReaders
 }
 
 func NewRepository(db *pgxpool.Pool) *Repository {
 	return &Repository{db: db}
+}
+
+func (r *Repository) WithExternalReaders(readers ExternalSeamReaders) *Repository {
+	r.readers = readers
+	return r
 }
 
 // --- Event & Judge Lookups ---
@@ -43,49 +61,17 @@ func (r *Repository) GetEventBySlug(ctx context.Context, festID, eventSlug strin
 
 // IsFestJudge reports whether userID is a fest member holding the `judge` system role.
 func (r *Repository) IsFestJudge(ctx context.Context, festID, userID string) (bool, error) {
-	var ok bool
-	err := r.db.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1
-			FROM fest_members fm
-			JOIN fest_member_groups mg ON mg.member_id = fm.id
-			JOIN fest_permission_groups g ON g.id = mg.group_id
-			WHERE fm.fest_id = $1::uuid
-			  AND fm.user_id = $2::uuid
-			  AND g.is_system = TRUE
-			  AND g.name = $3
-		)
-	`, festID, userID, fests.SystemGroupJudge).Scan(&ok)
-	return ok, err
+	if r.readers.IsFestJudge != nil {
+		return r.readers.IsFestJudge(ctx, festID, userID)
+	}
+	return false, errors.New("judging: IsFestJudge seam reader not wired")
 }
 
 func (r *Repository) ListFestJudges(ctx context.Context, festID string) ([]FestJudgeMember, error) {
-	rows, err := r.db.Query(ctx, `
-		SELECT fm.id::text, fm.user_id::text, COALESCE(NULLIF(fm.name, ''), u.name, ''), fm.email
-		FROM fest_members fm
-		JOIN fest_member_groups mg ON mg.member_id = fm.id
-		JOIN fest_permission_groups g ON g.id = mg.group_id
-		LEFT JOIN users u ON u.id = fm.user_id
-		WHERE fm.fest_id = $1::uuid
-		  AND fm.user_id IS NOT NULL
-		  AND g.is_system = TRUE
-		  AND g.name = $2
-		ORDER BY COALESCE(NULLIF(fm.name, ''), u.name, fm.email) ASC
-	`, festID, fests.SystemGroupJudge)
-	if err != nil {
-		return nil, fmt.Errorf("list fest judges: %w", err)
+	if r.readers.ListFestJudges != nil {
+		return r.readers.ListFestJudges(ctx, festID)
 	}
-	defer rows.Close()
-
-	out := make([]FestJudgeMember, 0)
-	for rows.Next() {
-		var m FestJudgeMember
-		if err := rows.Scan(&m.MemberID, &m.UserID, &m.Name, &m.Email); err != nil {
-			return nil, err
-		}
-		out = append(out, m)
-	}
-	return out, rows.Err()
+	return nil, errors.New("judging: ListFestJudges seam reader not wired")
 }
 
 func (r *Repository) ListJudgePanels(ctx context.Context, festID, userID string) ([]JudgeAssignedPanel, error) {
@@ -139,78 +125,10 @@ func (r *Repository) IsJudgeOnPanel(ctx context.Context, panelID, userID string)
 // --- Eligible Confirmed Event Entries ---
 
 func (r *Repository) ListEligibleEntries(ctx context.Context, ev *EventInfo) ([]EligibleEntry, error) {
-	if ev.ParticipationMode == "team" {
-		rows, err := r.db.Query(ctx, `
-			SELECT t.id::text, t.name,
-			       COALESCE(lu.email, '') AS leader_email,
-			       COALESCE(
-			           ARRAY_AGG(DISTINCT LOWER(u.email)) FILTER (WHERE u.email IS NOT NULL),
-			           '{}'::text[]
-			       ) AS member_emails
-			FROM event_registrations er
-			JOIN event_teams t ON t.id = er.team_id
-			LEFT JOIN users lu ON lu.id = t.leader_user_id
-			LEFT JOIN event_team_members tm ON tm.team_id = t.id
-			LEFT JOIN users u ON u.id = tm.user_id
-			WHERE er.event_id = $1::uuid
-			  AND er.status = 'confirmed'
-			  AND er.team_id IS NOT NULL
-			GROUP BY t.id, t.name, lu.email
-			ORDER BY t.created_at ASC, t.name ASC
-		`, ev.ID)
-		if err != nil {
-			return nil, fmt.Errorf("list eligible team entries: %w", err)
-		}
-		defer rows.Close()
-
-		out := make([]EligibleEntry, 0)
-		for rows.Next() {
-			var tid, tname, leaderEmail string
-			var memberEmails []string
-			if err := rows.Scan(&tid, &tname, &leaderEmail, &memberEmails); err != nil {
-				return nil, err
-			}
-			tidCopy := tid
-			out = append(out, EligibleEntry{
-				TeamID:       &tidCopy,
-				TeamName:     tname,
-				LeaderEmail:  leaderEmail,
-				MemberEmails: memberEmails,
-			})
-		}
-		return out, rows.Err()
+	if r.readers.ListEligibleEntries != nil {
+		return r.readers.ListEligibleEntries(ctx, ev)
 	}
-
-	// Solo event
-	rows, err := r.db.Query(ctx, `
-		SELECT er.user_id::text, COALESCE(u.name, ''), COALESCE(u.email, '')
-		FROM event_registrations er
-		JOIN users u ON u.id = er.user_id
-		WHERE er.event_id = $1::uuid
-		  AND er.status = 'confirmed'
-		  AND er.user_id IS NOT NULL
-		ORDER BY er.created_at ASC, u.email ASC
-	`, ev.ID)
-	if err != nil {
-		return nil, fmt.Errorf("list eligible solo entries: %w", err)
-	}
-	defer rows.Close()
-
-	out := make([]EligibleEntry, 0)
-	for rows.Next() {
-		var uid, uname, uemail string
-		if err := rows.Scan(&uid, &uname, &uemail); err != nil {
-			return nil, err
-		}
-		uidCopy := uid
-		out = append(out, EligibleEntry{
-			UserID:       &uidCopy,
-			UserName:     uname,
-			UserEmail:    uemail,
-			MemberEmails: []string{strings.ToLower(uemail)},
-		})
-	}
-	return out, rows.Err()
+	return nil, errors.New("judging: ListEligibleEntries seam reader not wired")
 }
 
 // --- Tracks ---
@@ -411,91 +329,44 @@ func (r *Repository) DeleteTrackEntry(ctx context.Context, eventID, trackID, ent
 
 // --- CanvasFlow Form Responses Lookup ---
 
-type formResponseRow struct {
+// FormResponseSnapshot is the narrow CanvasFlow response record consumed by judging.
+type FormResponseSnapshot struct {
 	ID              string
 	ExternalID      *string
 	TeamID          *string
 	UserID          *string
 	ShortlistStatus string
-	Answers         []formAnswer
+	Answers         []FormAnswer
 }
 
-type formAnswer struct {
+// FormAnswer is a single field answer returned by the CanvasFlow response seam.
+type FormAnswer struct {
 	FieldID string `json:"fieldId"`
 	Status  string `json:"status"`
 	Value   any    `json:"value"`
 }
 
 func (r *Repository) FormBelongsToFest(ctx context.Context, festID, formID string) (bool, error) {
-	var ok bool
-	err := r.db.QueryRow(ctx, `
-		SELECT EXISTS (SELECT 1 FROM canvasflow_forms WHERE fest_id = $1::uuid AND id = $2::uuid)
-	`, festID, formID).Scan(&ok)
-	return ok, err
+	if r.readers.FormBelongsToFest != nil {
+		return r.readers.FormBelongsToFest(ctx, festID, formID)
+	}
+	return false, errors.New("judging: FormBelongsToFest seam reader not wired")
 }
 
-func (r *Repository) ListFormResponses(ctx context.Context, festID, formID string, onlyShortlisted bool) ([]formResponseRow, error) {
-	q := `
-		SELECT id::text, external_id, team_id::text, user_id::text, shortlist_status, answers_json
-		FROM canvasflow_responses
-		WHERE fest_id = $1::uuid AND form_id = $2::uuid
-	`
-	if onlyShortlisted {
-		q += ` AND shortlist_status = 'shortlisted'`
+func (r *Repository) ListFormResponses(ctx context.Context, festID, formID string, onlyShortlisted bool) ([]FormResponseSnapshot, error) {
+	if r.readers.ListFormResponses != nil {
+		return r.readers.ListFormResponses(ctx, festID, formID, onlyShortlisted)
 	}
-	q += ` ORDER BY submitted_at ASC`
-
-	rows, err := r.db.Query(ctx, q, festID, formID)
-	if err != nil {
-		return nil, fmt.Errorf("list canvasflow responses for judging: %w", err)
-	}
-	defer rows.Close()
-
-	out := make([]formResponseRow, 0)
-	for rows.Next() {
-		var row formResponseRow
-		var rawAnswers []byte
-		if err := rows.Scan(&row.ID, &row.ExternalID, &row.TeamID, &row.UserID, &row.ShortlistStatus, &rawAnswers); err != nil {
-			return nil, err
-		}
-		_ = json.Unmarshal(rawAnswers, &row.Answers)
-		out = append(out, row)
-	}
-	return out, rows.Err()
+	return nil, errors.New("judging: ListFormResponses seam reader not wired")
 }
 
 // ListSubmittedSubjectKeys returns the set of subject keys ("team:<id>" / "user:<id>") that have
 // submitted a response to the given CanvasFlow form.
 func (r *Repository) ListSubmittedSubjectKeys(ctx context.Context, festID, formID string) (map[string]bool, error) {
-	rows, err := r.db.Query(ctx, `
-		SELECT external_id, team_id::text, user_id::text
-		FROM canvasflow_responses
-		WHERE fest_id = $1::uuid AND form_id = $2::uuid
-	`, festID, formID)
-	if err != nil {
-		return nil, fmt.Errorf("list submitted keys: %w", err)
+	if r.readers.ListSubmittedSubjectKeys != nil {
+		return r.readers.ListSubmittedSubjectKeys(ctx, festID, formID)
 	}
-	defer rows.Close()
-
-	out := make(map[string]bool)
-	for rows.Next() {
-		var extID, teamID, userID *string
-		if err := rows.Scan(&extID, &teamID, &userID); err != nil {
-			return nil, err
-		}
-		if teamID != nil && *teamID != "" {
-			out["team:"+*teamID] = true
-		}
-		if userID != nil && *userID != "" {
-			out["user:"+*userID] = true
-		}
-		if extID != nil && *extID != "" {
-			ext := strings.TrimSpace(*extID)
-			out["team:"+ext] = true
-			out["user:"+ext] = true
-		}
-	}
-	return out, rows.Err()
+	return nil, errors.New("judging: ListSubmittedSubjectKeys seam reader not wired")
 }
 
 // --- Rounds ---

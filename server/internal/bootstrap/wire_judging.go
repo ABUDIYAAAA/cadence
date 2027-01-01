@@ -7,6 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	auditMod "devclubxnst.com/cadence/internal/modules/audit"
 	"devclubxnst.com/cadence/internal/modules/canvasflow"
 	"devclubxnst.com/cadence/internal/modules/events"
 	"devclubxnst.com/cadence/internal/modules/fests"
@@ -115,9 +116,44 @@ func wireJudging(
 		},
 	})
 
+	auditRepo := auditMod.NewRepository(dbPool)
 	judgingService := judging.NewService(judgingRepo, festsService).WithEventOrganiserChecker(
 		eventsRepo.IsEventOrganiser,
-	).WithRealtimePublisher(wsHub).WithAuditor(auditRecorder).WithPanelsReleasedNotifier(
+	).WithRealtimePublisher(wsHub).WithAuditor(auditRecorder).WithAuditLogReader(
+		func(rCtx context.Context, festID string, limit, offset int) ([]judging.JudgingAuditLogEntry, error) {
+			entries, _, err := auditRepo.ListByFest(rCtx, festID, auditMod.FestLogFilter{
+				ActionPrefix: "judging.",
+				Limit:        limit,
+				Offset:       offset,
+			})
+			if err != nil {
+				return nil, err
+			}
+			out := make([]judging.JudgingAuditLogEntry, 0, len(entries))
+			for _, e := range entries {
+				item := judging.JudgingAuditLogEntry{
+					ID:          e.ID,
+					Action:      e.Action,
+					TargetType:  e.TargetType,
+					Description: e.Description,
+					CreatedAt:   e.CreatedAt,
+				}
+				item.ActorID = e.ActorID
+				if e.ActorEmail != nil {
+					item.ActorEmail = *e.ActorEmail
+				}
+				item.TargetID = e.TargetID
+				if len(e.Metadata) > 0 {
+					var decoded any
+					if json.Unmarshal(e.Metadata, &decoded) == nil {
+						item.Metadata = decoded
+					}
+				}
+				out = append(out, item)
+			}
+			return out, nil
+		},
+	).WithPanelsReleasedNotifier(
 		func(notifyCtx context.Context, fest *fests.Fest, ev *judging.EventInfo, round *judging.Round, recipients []judging.PanelsReleasedRecipient) {
 			items := make([]notifications.FanoutItem, 0, len(recipients))
 			for _, rec := range recipients {

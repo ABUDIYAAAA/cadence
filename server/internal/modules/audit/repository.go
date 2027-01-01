@@ -29,13 +29,14 @@ type LogEntry struct {
 
 // FestLogFilter controls pagination and filtering for fest-scoped audit logs.
 type FestLogFilter struct {
-	Action     string
-	ActorID    string
-	TargetType string
-	From       *time.Time
-	To         *time.Time
-	Limit      int
-	Offset     int
+	Action       string
+	ActionPrefix string
+	ActorID      string
+	TargetType   string
+	From         *time.Time
+	To           *time.Time
+	Limit        int
+	Offset       int
 }
 
 // Repository persists strongly-typed audit events into audit_logs idempotently.
@@ -105,6 +106,11 @@ func (r *Repository) ListByFest(ctx context.Context, festID string, filter FestL
 		args = append(args, filter.Action)
 		argIdx++
 	}
+	if filter.ActionPrefix != "" {
+		where = append(where, fmt.Sprintf("action LIKE $%d", argIdx))
+		args = append(args, filter.ActionPrefix+"%")
+		argIdx++
+	}
 	if filter.ActorID != "" {
 		where = append(where, fmt.Sprintf("actor_id = $%d", argIdx))
 		args = append(args, filter.ActorID)
@@ -137,8 +143,8 @@ func (r *Repository) ListByFest(ctx context.Context, festID string, filter FestL
 	if limit <= 0 {
 		limit = 50
 	}
-	if limit > 100 {
-		limit = 100
+	if limit > 200 {
+		limit = 200
 	}
 	offset := filter.Offset
 	if offset < 0 {

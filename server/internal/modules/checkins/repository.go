@@ -285,43 +285,6 @@ func (r *Repository) RecordSingleCheckin(ctx context.Context, festID, gateID, us
 	return &outcome, nil
 }
 
-// FindUserTeamInEvent returns the team ID, team name, and all user IDs belonging to userID's team in eventID.
-func (r *Repository) FindUserTeamInEvent(ctx context.Context, eventID, userID string) (teamID, teamName string, memberUserIDs []string, err error) {
-	err = r.db.QueryRow(ctx, `
-		SELECT t.id::text, t.name
-		FROM event_teams t
-		JOIN event_team_members tm ON tm.team_id = t.id
-		WHERE t.event_id = $1::uuid AND tm.user_id = $2::uuid
-		LIMIT 1
-	`, eventID, userID).Scan(&teamID, &teamName)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return "", "", nil, ErrNotInTeam
-		}
-		return "", "", nil, fmt.Errorf("find user team for checkin: %w", err)
-	}
-
-	rows, err := r.db.Query(ctx, `
-		SELECT DISTINCT user_id::text FROM event_team_members
-		WHERE team_id = $1::uuid AND user_id IS NOT NULL
-	`, teamID)
-	if err != nil {
-		return "", "", nil, fmt.Errorf("list team members for checkin: %w", err)
-	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var uid string
-		if err := rows.Scan(&uid); err != nil {
-			return "", "", nil, err
-		}
-		if uid != "" {
-			memberUserIDs = append(memberUserIDs, uid)
-		}
-	}
-	return teamID, teamName, memberUserIDs, rows.Err()
-}
-
 // --- Records, Analytics & Export ---
 
 func (r *Repository) ListRecords(ctx context.Context, festID, gateID, search string, limit, offset int) ([]Record, error) {

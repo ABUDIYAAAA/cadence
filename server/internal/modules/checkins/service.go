@@ -402,20 +402,16 @@ func (s *Service) ScanTicket(ctx context.Context, festSlug, gateID, scannerUserI
 			teamID, teamName string
 			memberUserIDs    []string
 		)
-		if s.teamRosterFn != nil {
-			var found bool
-			teamID, teamName, memberUserIDs, found, err = s.teamRosterFn(ctx, *gate.EventID, payload.UserID)
-			if err != nil {
-				return nil, err
-			}
-			if !found {
-				return nil, ErrNotInTeam
-			}
-		} else {
-			teamID, teamName, memberUserIDs, err = s.repo.FindUserTeamInEvent(ctx, *gate.EventID, payload.UserID)
-			if err != nil {
-				return nil, err
-			}
+		if s.teamRosterFn == nil {
+			return nil, ErrNotInTeam
+		}
+		var found bool
+		teamID, teamName, memberUserIDs, found, err = s.teamRosterFn(ctx, *gate.EventID, payload.UserID)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return nil, ErrNotInTeam
 		}
 		res := &ScanResult{
 			GateID:   gate.ID,

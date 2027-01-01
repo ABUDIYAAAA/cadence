@@ -15,6 +15,9 @@ import (
 // EventOrganiserChecker reports whether userID is an Event Organiser for the given event.
 type EventOrganiserChecker func(ctx context.Context, festID, eventID, userID string) (bool, error)
 
+// AuditLogReader is the narrow read port owned by internal/modules/audit for listing judging audit logs.
+type AuditLogReader func(ctx context.Context, festID string, limit, offset int) ([]JudgingAuditLogEntry, error)
+
 // RealtimePublisher is the narrow seam used to stream live leaderboard/lineup updates over WebSockets.
 type RealtimePublisher interface {
 	Publish(ctx context.Context, topic string, env realtime.Envelope) error
@@ -39,6 +42,7 @@ type Service struct {
 	isEventOrganiser        EventOrganiserChecker
 	publisher               RealtimePublisher
 	auditor                 pkgAudit.Recorder
+	auditReader             AuditLogReader
 	panelsReleasedNotifier  PanelsReleasedNotifier
 	leaderboardRelNotifier  LeaderboardReleasedNotifier
 	submissionFormNotifier  SubmissionFormReleasedNotifier

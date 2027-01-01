@@ -2,8 +2,6 @@ package judging
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
 	"net/http"
 	"strconv"
 
@@ -13,6 +11,12 @@ import (
 	"devclubxnst.com/cadence/pkg/utils"
 	"github.com/go-chi/chi/v5"
 )
+
+// WithAuditLogReader injects the audit-module-owned reader for listing judging.* audit logs.
+func (s *Service) WithAuditLogReader(fn AuditLogReader) *Service {
+	s.auditReader = fn
+	return s
+}
 
 // recordAudit emits a strongly-typed judging.* audit event into the unified transactional outbox.
 func (s *Service) recordAudit(
@@ -27,54 +31,15 @@ func (s *Service) recordAudit(
 	pkgAudit.Emit(ctx, s.auditor, festID, actorID, action, targetType, targetID, description, meta)
 }
 
-func (r *Repository) ListJudgingAuditLogs(ctx context.Context, festID string, limit, offset int) ([]JudgingAuditLogEntry, error) {
-	if limit <= 0 || limit > 200 {
-		limit = 50
-	}
-	if offset < 0 {
-		offset = 0
-	}
-	rows, err := r.db.Query(ctx, `
-		SELECT id::text, actor_id::text, COALESCE(actor_email, ''), action,
-		       target_type, target_id, description, metadata, created_at
-		FROM audit_logs
-		WHERE fest_id = $1::uuid
-		  AND action LIKE 'judging.%'
-		ORDER BY created_at DESC
-		LIMIT $2 OFFSET $3
-	`, festID, limit, offset)
-	if err != nil {
-		return nil, fmt.Errorf("list judging audit logs: %w", err)
-	}
-	defer rows.Close()
-
-	out := make([]JudgingAuditLogEntry, 0)
-	for rows.Next() {
-		var item JudgingAuditLogEntry
-		var rawMeta []byte
-		if err := rows.Scan(
-			&item.ID, &item.ActorID, &item.ActorEmail, &item.Action,
-			&item.TargetType, &item.TargetID, &item.Description, &rawMeta, &item.CreatedAt,
-		); err != nil {
-			return nil, err
-		}
-		if len(rawMeta) > 0 {
-			var decoded any
-			if json.Unmarshal(rawMeta, &decoded) == nil {
-				item.Metadata = decoded
-			}
-		}
-		out = append(out, item)
-	}
-	return out, rows.Err()
-}
-
 func (s *Service) ListJudgingAuditLogs(ctx context.Context, festSlug, userID string, limit, offset int) ([]JudgingAuditLogEntry, error) {
 	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestAuditRead)
 	if err != nil {
 		return nil, mapFestErr(err)
 	}
-	return s.repo.ListJudgingAuditLogs(ctx, fest.ID, limit, offset)
+	if s.auditReader == nil {
+		return []JudgingAuditLogEntry{}, nil
+	}
+	return s.auditReader(ctx, fest.ID, limit, offset)
 }
 
 func (h *Handler) HandleListJudgingAuditLogs(w http.ResponseWriter, r *http.Request) {

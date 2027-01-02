@@ -31,9 +31,11 @@ type HubConfig struct {
 
 // Hub manages all active WebSocket clients, topic subscriptions, and presence counts.
 type Hub struct {
-	cfg    HubConfig
-	broker Broker
-	logger *slog.Logger
+	cfg      HubConfig
+	broker   Broker
+	presence PresenceStore
+	nodeID   string
+	logger   *slog.Logger
 
 	mu              sync.RWMutex
 	closed          bool
@@ -71,6 +73,7 @@ func NewHub(cfg HubConfig, broker Broker) *Hub {
 	return &Hub{
 		cfg:            cfg,
 		broker:         broker,
+		nodeID:         newNodeID(),
 		logger:         logger.With(slog.String("component", "ws_hub")),
 		clients:        make(map[*Client]struct{}),
 		byUser:         make(map[string][]*Client),
@@ -94,6 +97,15 @@ type controlMessage struct {
 	UserID string `json:"user_id"`
 	Topic  string `json:"topic,omitempty"`
 	FestID string `json:"fest_id,omitempty"`
+}
+
+// WithPresenceStore attaches a cross-node PresenceStore (e.g. RedisPresenceStore)
+// so fest presence broadcasts reflect total online users across all API replicas.
+func (h *Hub) WithPresenceStore(store PresenceStore) *Hub {
+	h.mu.Lock()
+	h.presence = store
+	h.mu.Unlock()
+	return h
 }
 
 // StartBroker starts listening for cross-node Pub/Sub messages until ctx is cancelled.
@@ -526,7 +538,19 @@ func (h *Hub) schedulePresenceBroadcast(topic string) {
 			return
 		}
 		count := h.uniqueUserCountLocked(topic)
+		ps := h.presence
+		nodeID := h.nodeID
 		h.mu.Unlock()
+
+		if ps != nil {
+			pCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			if err := ps.SetNodeCount(pCtx, topic, nodeID, count); err == nil {
+				if total, tErr := ps.TotalCount(pCtx, topic); tErr == nil && total >= 0 {
+					count = total
+				}
+			}
+			cancel()
+		}
 
 		env, err := NewEnvelope(MsgPresenceUpdate, topic, PresencePayload{OnlineCount: count})
 		if err != nil {

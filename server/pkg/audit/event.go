@@ -170,6 +170,22 @@ const (
 	ActionHospitalityBudgetDeleted   Action = "hospitality.budget_deleted"
 	ActionHospitalityBudgetReviewed  Action = "hospitality.budget_reviewed"
 
+	// CanvasFlow form lifecycle audit actions
+	ActionCanvasFlowFormCreated Action = "canvasflow.form_created"
+	ActionCanvasFlowFormUpdated Action = "canvasflow.form_updated"
+	ActionCanvasFlowFormDeleted Action = "canvasflow.form_deleted"
+
+	// Task budget item workflow audit actions
+	ActionTaskBudgetCreated  Action = "tasks.budget_created"
+	ActionTaskBudgetUpdated  Action = "tasks.budget_updated"
+	ActionTaskBudgetDeleted  Action = "tasks.budget_deleted"
+	ActionTaskBudgetReviewed Action = "tasks.budget_reviewed"
+
+	// Event publish approval workflow audit actions
+	ActionFestEventPublishRequested Action = "fest.event_publish_requested"
+	ActionFestEventPublishApproved  Action = "fest.event_publish_approved"
+	ActionFestEventPublishRejected  Action = "fest.event_publish_rejected"
+
 	// System actions (no human actor)
 	ActionSystemBackupFailed    Action = "system.backup_failed"
 	ActionSystemBackupRecovered Action = "system.backup_recovered"

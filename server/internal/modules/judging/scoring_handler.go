@@ -25,6 +25,19 @@ func (h *Handler) HandleGetRubric(w http.ResponseWriter, r *http.Request) {
 	utils.JSON(w, http.StatusOK, rub)
 }
 
+func (h *Handler) HandleDeleteRubric(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.GetUserID(r.Context())
+	if !ok || userID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if err := h.service.DeleteRubric(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "eventSlug"), chi.URLParam(r, "roundId"), userID); err != nil {
+		writeError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (h *Handler) HandleUpsertRubric(w http.ResponseWriter, r *http.Request) {
 	userID, ok := auth.GetUserID(r.Context())
 	if !ok || userID == "" {

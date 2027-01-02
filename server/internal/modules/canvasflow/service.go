@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"devclubxnst.com/cadence/internal/modules/fests"
+	pkgAudit "devclubxnst.com/cadence/pkg/audit"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 )
@@ -53,7 +54,32 @@ type Service struct {
 	websiteOrigin  string
 	webhookSecrets []string
 	hooks          AutoSyncHooks
+	auditor        pkgAudit.Recorder
 	logger         *slog.Logger
+}
+
+func (s *Service) WithAuditor(auditor pkgAudit.Recorder) *Service {
+	s.auditor = auditor
+	return s
+}
+
+func (s *Service) recordAudit(ctx context.Context, festID, actorID string, action pkgAudit.Action, targetID, desc string, meta map[string]any) {
+	if s.auditor == nil {
+		return
+	}
+	if meta == nil {
+		meta = map[string]any{}
+	}
+	meta["fest_id"] = festID
+	ev, err := pkgAudit.NewEvent(action, pkgAudit.TargetType("canvasflow_form"), targetID, desc, pkgAudit.GenericModuleMetadata(meta))
+	if err != nil {
+		return
+	}
+	ev.FestID = &festID
+	if actorID != "" {
+		ev.Actor.ID = &actorID
+	}
+	_ = s.auditor.Record(ctx, ev)
 }
 
 func NewService(

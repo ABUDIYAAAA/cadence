@@ -369,6 +369,7 @@ func (s *Service) UpdateEvent(ctx context.Context, festSlug, eventSlug, userID s
 	if err := validateRegConfig(updated.RegStart, updated.RegEnd, updated.EndTime, updated.MaxCapacity, req.Preferences); err != nil {
 		return nil, err
 	}
+	var enteredPendingApproval bool
 	if req.Status != nil {
 		st := strings.ToLower(strings.TrimSpace(*req.Status))
 		if st == StatusCancelled || st == StatusCompleted {
@@ -392,6 +393,9 @@ func (s *Service) UpdateEvent(ctx context.Context, festSlug, eventSlug, userID s
 			if st != existing.Status && !(existing.Status == StatusDraft && st == StatusPendingApproval) {
 				return nil, ErrForbidden
 			}
+		}
+		if existing.Status == StatusDraft && st == StatusPendingApproval {
+			enteredPendingApproval = true
 		}
 		updated.Status = st
 	}
@@ -451,13 +455,20 @@ func (s *Service) UpdateEvent(ctx context.Context, festSlug, eventSlug, userID s
 		}
 	}
 
-	return s.repo.UpdateEvent(
+	saved, err := s.repo.UpdateEvent(
 		ctx, fest, updated, req.Preferences,
 		req.HasPOCs, req.POCMemberIDs,
 		req.HasSponsors, req.SponsorIDs,
 		req.HasAllowedEmails, allowedEmails,
 		req.HasAllowedRoles, req.AllowedRoleIDs,
 	)
+	if err != nil {
+		return nil, err
+	}
+	if enteredPendingApproval && s.approvalNotifier != nil {
+		s.approvalNotifier(ctx, fest, saved, "event_publish", saved.ID, saved.Name, userID)
+	}
+	return saved, nil
 }
 
 func (s *Service) DeleteEvent(ctx context.Context, festSlug, eventSlug, userID string) error {

@@ -380,6 +380,11 @@ func (s *Service) CreateFestAnnouncement(ctx context.Context, festSlug, userID s
 	if err != nil {
 		return nil, err
 	}
+	for _, rid := range req.TargetRoleIDs {
+		if _, err := uuid.Parse(strings.TrimSpace(rid)); err != nil {
+			return nil, ErrInvalidRoleName
+		}
+	}
 
 	now := time.Now().UTC()
 	a := Announcement{
@@ -481,8 +486,19 @@ func (s *Service) DeleteFestAnnouncement(ctx context.Context, festSlug, id, user
 	if err != nil {
 		return err
 	}
-	if !CanViewFest(fest, access) || !s.canPublishFestAnnouncements(access) {
+	if !CanViewFest(fest, access) {
 		return ErrForbidden
+	}
+	if !s.canPublishFestAnnouncements(access) {
+		// Subordinate authors may delete their own draft or rejected announcements (SYS-MED-08).
+		existing, gErr := s.repo.GetFestAnnouncementByID(ctx, fest.ID, id)
+		if gErr != nil {
+			return gErr
+		}
+		if existing.CreatedBy == nil || *existing.CreatedBy != userID ||
+			(existing.Status != AnnouncementStatusDraft && existing.Status != AnnouncementStatusRejected) {
+			return ErrForbidden
+		}
 	}
 	return s.repo.DeleteFestAnnouncement(ctx, fest.ID, id)
 }
@@ -495,21 +511,23 @@ func (s *Service) ApproveFestAnnouncement(ctx context.Context, festSlug, id, use
 	if !CanViewFest(fest, access) || !s.canPublishFestAnnouncements(access) {
 		return nil, ErrForbidden
 	}
-	existing, err := s.repo.GetFestAnnouncementByID(ctx, fest.ID, id)
+	now := time.Now().UTC()
+	tag, err := s.repo.db.Exec(ctx, `
+		UPDATE fest_announcements
+		SET status = $3, approved_by = $4::uuid, approved_at = $5, published_at = $5,
+		    rejection_reason = NULL, updated_at = CURRENT_TIMESTAMP
+		WHERE fest_id = $1::uuid AND id = $2::uuid AND status = $6
+	`, fest.ID, id, AnnouncementStatusPublished, userID, now, AnnouncementStatusPendingApproval)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("approve fest announcement: %w", err)
 	}
-	if existing.Status != AnnouncementStatusPendingApproval {
+	if tag.RowsAffected() == 0 {
+		if _, gErr := s.repo.GetFestAnnouncementByID(ctx, fest.ID, id); gErr != nil {
+			return nil, gErr
+		}
 		return nil, ErrAnnouncementNotPending
 	}
-	now := time.Now().UTC()
-	existing.Status = AnnouncementStatusPublished
-	existing.ApprovedBy = &userID
-	existing.ApprovedAt = &now
-	existing.PublishedAt = &now
-	existing.RejectionReason = nil
-
-	updated, err := s.repo.UpdateFestAnnouncement(ctx, *existing)
+	updated, err := s.repo.GetFestAnnouncementByID(ctx, fest.ID, id)
 	if err != nil {
 		return nil, err
 	}
@@ -525,19 +543,25 @@ func (s *Service) RejectFestAnnouncement(ctx context.Context, festSlug, id, user
 	if !CanViewFest(fest, access) || !s.canPublishFestAnnouncements(access) {
 		return nil, ErrForbidden
 	}
-	existing, err := s.repo.GetFestAnnouncementByID(ctx, fest.ID, id)
-	if err != nil {
-		return nil, err
+	var rejReason *string
+	if trimmed := strings.TrimSpace(reason); trimmed != "" {
+		rejReason = &trimmed
 	}
-	if existing.Status != AnnouncementStatusPendingApproval {
+	tag, err := s.repo.db.Exec(ctx, `
+		UPDATE fest_announcements
+		SET status = $3, rejection_reason = $4, updated_at = CURRENT_TIMESTAMP
+		WHERE fest_id = $1::uuid AND id = $2::uuid AND status = $5
+	`, fest.ID, id, AnnouncementStatusRejected, rejReason, AnnouncementStatusPendingApproval)
+	if err != nil {
+		return nil, fmt.Errorf("reject fest announcement: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		if _, gErr := s.repo.GetFestAnnouncementByID(ctx, fest.ID, id); gErr != nil {
+			return nil, gErr
+		}
 		return nil, ErrAnnouncementNotPending
 	}
-	existing.Status = AnnouncementStatusRejected
-	trimmed := strings.TrimSpace(reason)
-	if trimmed != "" {
-		existing.RejectionReason = &trimmed
-	}
-	return s.repo.UpdateFestAnnouncement(ctx, *existing)
+	return s.repo.GetFestAnnouncementByID(ctx, fest.ID, id)
 }
 
 func (s *Service) notifyFestAnnouncementPublished(ctx context.Context, fest *Fest, a *Announcement) {

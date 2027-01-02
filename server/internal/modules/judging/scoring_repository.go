@@ -69,14 +69,14 @@ func (r *Repository) UpsertRubric(ctx context.Context, rub Rubric) (*Rubric, err
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	// Block destructive criterion replacement (which cascades to judging_criterion_scores)
-	// whenever any scorecard already exists for this round.
-	var hasScorecards bool
+	// whenever any submitted scorecard already exists for this round.
+	var hasSubmitted bool
 	if err := tx.QueryRow(ctx, `
-		SELECT EXISTS(SELECT 1 FROM judging_scorecards WHERE round_id = $1::uuid)
-	`, rub.RoundID).Scan(&hasScorecards); err != nil {
-		return nil, fmt.Errorf("check existing scorecards: %w", err)
+		SELECT EXISTS(SELECT 1 FROM judging_scorecards WHERE round_id = $1::uuid AND status = 'submitted')
+	`, rub.RoundID).Scan(&hasSubmitted); err != nil {
+		return nil, fmt.Errorf("check submitted scorecards: %w", err)
 	}
-	if hasScorecards {
+	if hasSubmitted {
 		return nil, ErrScoresLocked
 	}
 
@@ -162,8 +162,15 @@ func (r *Repository) UpdatePanelEntryQueueStatus(ctx context.Context, roundID, p
 	tag, err := r.db.Exec(ctx, `
 		UPDATE judging_panel_entries
 		SET queue_status = $4,
-		    started_at = COALESCE($5, started_at),
-		    completed_at = COALESCE($6, completed_at),
+		    started_at = CASE
+		        WHEN $4 = 'waiting' THEN NULL
+		        WHEN $4 = 'on_call' THEN NULL
+		        ELSE COALESCE($5, started_at)
+		    END,
+		    completed_at = CASE
+		        WHEN $4 IN ('waiting', 'on_call', 'in_progress') THEN NULL
+		        ELSE COALESCE($6, completed_at)
+		    END,
 		    updated_at = CURRENT_TIMESTAMP
 		WHERE round_id = $1::uuid AND panel_id = $2::uuid AND id = $3::uuid
 	`, roundID, panelID, entryID, status, startedAt, completedAt)
@@ -227,6 +234,73 @@ func (r *Repository) GetPanelEntryByID(ctx context.Context, roundID, panelID, en
 
 // StartScorecardTimer creates a draft scorecard with started_at = NOW() if one does not exist yet
 // (or sets started_at if it was NULL) for non-enforced countdown & timing analytics.
+func (r *Repository) DeleteRubric(ctx context.Context, roundID string) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var roundLocked bool
+	if err := tx.QueryRow(ctx, `
+		SELECT scores_locked FROM event_judging_rounds
+		WHERE id = $1::uuid
+		FOR UPDATE
+	`, roundID).Scan(&roundLocked); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrRoundNotFound
+		}
+		return fmt.Errorf("lock round for rubric delete: %w", err)
+	}
+	if roundLocked {
+		return ErrScoresLocked
+	}
+	var hasSubmitted bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM judging_scorecards WHERE round_id = $1::uuid AND status = 'submitted')
+	`, roundID).Scan(&hasSubmitted); err != nil {
+		return fmt.Errorf("check submitted scorecards for rubric delete: %w", err)
+	}
+	if hasSubmitted {
+		return ErrScoresLocked
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM judging_scorecards WHERE round_id = $1::uuid AND status = 'draft'`, roundID); err != nil {
+		return fmt.Errorf("clear draft scorecards for rubric reset: %w", err)
+	}
+	tag, err := tx.Exec(ctx, `DELETE FROM judging_rubrics WHERE round_id = $1::uuid`, roundID)
+	if err != nil {
+		return fmt.Errorf("delete rubric: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrRubricNotFound
+	}
+	return tx.Commit(ctx)
+}
+
+// IsJudgeParticipantInEntry checks conflict-of-interest: whether judgeUserID is the solo
+// registrant or a member of the team assigned to panelEntryID.
+func (r *Repository) IsJudgeParticipantInEntry(ctx context.Context, panelEntryID, judgeUserID string) (bool, error) {
+	var conflict bool
+	err := r.db.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM judging_panel_entries pe
+			WHERE pe.id = $1::uuid
+			  AND (
+			      pe.user_id = $2::uuid
+			      OR (pe.team_id IS NOT NULL AND EXISTS (
+			          SELECT 1 FROM event_team_members tm
+			          WHERE tm.team_id = pe.team_id AND tm.user_id = $2::uuid
+			      ))
+			  )
+		)
+	`, panelEntryID, judgeUserID).Scan(&conflict)
+	if err != nil {
+		return false, fmt.Errorf("check judge conflict of interest: %w", err)
+	}
+	return conflict, nil
+}
+
 func (r *Repository) StartScorecardTimer(ctx context.Context, festID, eventID, roundID, panelID, panelEntryID, judgeUserID string) (*Scorecard, error) {
 	now := time.Now().UTC()
 	var scID string
@@ -522,7 +596,12 @@ func (r *Repository) ListSubmittedScorecardsForRound(ctx context.Context, roundI
 		LEFT JOIN event_teams t ON t.id = pe.team_id
 		LEFT JOIN users u ON u.id = pe.user_id
 		LEFT JOIN users ju ON ju.id = sc.judge_user_id
-		WHERE sc.round_id = $1::uuid AND sc.status = 'submitted'
+		WHERE sc.round_id = $1::uuid
+		  AND sc.status = 'submitted'
+		  AND EXISTS (
+		      SELECT 1 FROM judging_panel_judges pj
+		      WHERE pj.panel_id = sc.panel_id AND pj.user_id = sc.judge_user_id
+		  )
 	`, roundID)
 	if err != nil {
 		return nil, nil, fmt.Errorf("list submitted scorecards for round: %w", err)
@@ -553,7 +632,12 @@ func (r *Repository) ListSubmittedScorecardsForRound(ctx context.Context, roundI
 		FROM judging_criterion_scores cs
 		JOIN judging_scorecards sc ON sc.id = cs.scorecard_id
 		LEFT JOIN judging_rubric_criteria c ON c.id = cs.criterion_id
-		WHERE sc.round_id = $1::uuid AND sc.status = 'submitted'
+		WHERE sc.round_id = $1::uuid
+		  AND sc.status = 'submitted'
+		  AND EXISTS (
+		      SELECT 1 FROM judging_panel_judges pj
+		      WHERE pj.panel_id = sc.panel_id AND pj.user_id = sc.judge_user_id
+		  )
 	`, roundID)
 	if err != nil {
 		return nil, nil, err

@@ -12,6 +12,7 @@ import (
 	"devclubxnst.com/cadence/internal/modules/auth"
 	"devclubxnst.com/cadence/internal/modules/fests"
 	"devclubxnst.com/cadence/internal/modules/pnl"
+	pkgAudit "devclubxnst.com/cadence/pkg/audit"
 	"devclubxnst.com/cadence/pkg/utils"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -486,7 +487,14 @@ func (s *Service) DeleteBudgetItem(ctx context.Context, festSlug, taskID, itemID
 	if existing.Status == BudgetStatusApproved {
 		return ErrBudgetAlreadyApproved
 	}
-	return s.repo.DeleteBudgetItem(ctx, taskID, itemID)
+	if err := s.repo.DeleteBudgetItem(ctx, taskID, itemID); err != nil {
+		return err
+	}
+	s.recordBudgetAudit(ctx, fest.ID, userID, pkgAudit.ActionTaskBudgetDeleted, itemID,
+		fmt.Sprintf("Deleted budget item %s on task %s", itemID, taskID),
+		map[string]any{"task_id": taskID},
+	)
+	return nil
 }
 
 func (s *Service) ApproveBudgetItem(ctx context.Context, festSlug, taskID, itemID, reviewerID string) (*BudgetItem, error) {
@@ -494,7 +502,14 @@ func (s *Service) ApproveBudgetItem(ctx context.Context, festSlug, taskID, itemI
 	if err != nil {
 		return nil, err
 	}
-	return s.repo.ReviewBudgetItemTx(ctx, fest.ID, taskID, itemID, reviewerID, BudgetStatusApproved, "", true, s.budgetPnLMerger)
+	item, err := s.repo.ReviewBudgetItemTx(ctx, fest.ID, taskID, itemID, reviewerID, BudgetStatusApproved, "", true, s.budgetPnLMerger)
+	if err == nil {
+		s.recordBudgetAudit(ctx, fest.ID, reviewerID, pkgAudit.ActionTaskBudgetReviewed, itemID,
+			fmt.Sprintf("Approved budget item %s on task %s", itemID, taskID),
+			map[string]any{"task_id": taskID, "status": BudgetStatusApproved},
+		)
+	}
+	return item, err
 }
 
 func (s *Service) ReviewBudgetItem(ctx context.Context, festSlug, taskID, itemID, reviewerID, status, comment string) (*BudgetItem, error) {
@@ -502,7 +517,33 @@ func (s *Service) ReviewBudgetItem(ctx context.Context, festSlug, taskID, itemID
 	if err != nil {
 		return nil, err
 	}
-	return s.repo.ReviewBudgetItemTx(ctx, fest.ID, taskID, itemID, reviewerID, status, comment, false, s.budgetPnLMerger)
+	item, err := s.repo.ReviewBudgetItemTx(ctx, fest.ID, taskID, itemID, reviewerID, status, comment, false, s.budgetPnLMerger)
+	if err == nil {
+		s.recordBudgetAudit(ctx, fest.ID, reviewerID, pkgAudit.ActionTaskBudgetReviewed, itemID,
+			fmt.Sprintf("Reviewed budget item %s on task %s (status=%s)", itemID, taskID, status),
+			map[string]any{"task_id": taskID, "status": status},
+		)
+	}
+	return item, err
+}
+
+func (s *Service) recordBudgetAudit(ctx context.Context, festID, actorID string, action pkgAudit.Action, targetID, desc string, meta map[string]any) {
+	if s.repo == nil || s.repo.auditor == nil {
+		return
+	}
+	if meta == nil {
+		meta = map[string]any{}
+	}
+	meta["fest_id"] = festID
+	ev, err := pkgAudit.NewEvent(action, pkgAudit.TargetType("task_budget_item"), targetID, desc, pkgAudit.GenericModuleMetadata(meta))
+	if err != nil {
+		return
+	}
+	ev.FestID = &festID
+	if actorID != "" {
+		ev.Actor.ID = &actorID
+	}
+	_ = s.repo.auditor.Record(ctx, ev)
 }
 
 // --- Handlers ---

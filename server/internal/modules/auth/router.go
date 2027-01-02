@@ -22,6 +22,7 @@ func RegisterRoutes(r chi.Router, h *Handler, authMiddleware func(http.Handler) 
 			r.Get("/sessions", h.HandleListSessions)
 			r.Delete("/sessions", h.HandleRevokeSessions)
 			r.Delete("/sessions/{id}", h.HandleRevokeSession)
+			r.Get("/audit-logs", h.HandleListMyAuditLogs)
 		})
 	})
 }

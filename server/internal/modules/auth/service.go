@@ -431,6 +431,10 @@ func (s *Service) UpdatePreferences(ctx context.Context, userID string, req Upda
 	return prefs, nil
 }
 
+func (s *Service) ListMyAuditLogs(ctx context.Context, userID string, limit, offset int) ([]UserAuditLog, int64, error) {
+	return s.repo.ListMyAuditLogs(ctx, userID, limit, offset)
+}
+
 func (s *Service) generateAccessToken(user *User, deviceID string) (string, error) {
 	tv := user.TokenVersion
 	if tv < 1 {

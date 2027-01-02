@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -274,6 +275,37 @@ func (h *Handler) HandleMe(w http.ResponseWriter, r *http.Request) {
 	}
 
 	utils.JSON(w, http.StatusOK, toUserResponse(user))
+}
+
+// HandleListMyAuditLogs returns paginated auth.* audit log entries for the signed-in user.
+func (h *Handler) HandleListMyAuditLogs(w http.ResponseWriter, r *http.Request) {
+	userID, ok := GetUserID(r.Context())
+	if !ok || userID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	limit, offset := 20, 0
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 && v <= 100 {
+			limit = v
+		}
+	}
+	if raw := strings.TrimSpace(r.URL.Query().Get("offset")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v >= 0 {
+			offset = v
+		}
+	}
+	logs, total, err := h.service.ListMyAuditLogs(r.Context(), userID, limit, offset)
+	if err != nil {
+		utils.ErrorJSON(w, http.StatusInternalServerError, "failed to load audit logs")
+		return
+	}
+	utils.JSON(w, http.StatusOK, map[string]any{
+		"logs":   logs,
+		"total":  total,
+		"limit":  limit,
+		"offset": offset,
+	})
 }
 
 // HandleUpdatePreferences partially updates the authenticated user's synced preferences.

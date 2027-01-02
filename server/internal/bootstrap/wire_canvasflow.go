@@ -11,6 +11,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"devclubxnst.com/cadence/internal/config"
+	"devclubxnst.com/cadence/internal/modules/audit"
 	"devclubxnst.com/cadence/internal/modules/canvasflow"
 	"devclubxnst.com/cadence/internal/modules/events"
 	"devclubxnst.com/cadence/internal/modules/fests"
@@ -190,6 +191,9 @@ func NewCanvasFlowService(
 			return eventsRepo.SyncEventRegEnd(hookCtx, festID, eventID, regEnd)
 		},
 	})
+	if outboxWriter != nil {
+		cfService.WithAuditor(audit.NewOutboxRecorder(outboxWriter))
+	}
 	return cfRepo, cfService
 }
 

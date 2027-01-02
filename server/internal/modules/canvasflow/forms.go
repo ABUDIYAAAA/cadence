@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 
 	"devclubxnst.com/cadence/internal/modules/fests"
+	pkgAudit "devclubxnst.com/cadence/pkg/audit"
 )
 
 func (s *Service) ListRemoteForms(ctx context.Context, festSlug, userID, connectionID string) ([]RemoteFormSummary, error) {
@@ -305,6 +306,10 @@ func (s *Service) CreateOrAttachForm(ctx context.Context, festSlug, userID strin
 		_ = s.hooks.SyncEventRegEnd(ctx, fest.ID, *saved.EventID, saved.Deadline)
 	}
 	s.decorateForm(fest.Slug, saved)
+	s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionCanvasFlowFormCreated, saved.ID,
+		fmt.Sprintf("Created/attached CanvasFlow form %q (purpose=%s)", saved.Title, saved.Purpose),
+		map[string]any{"title": saved.Title, "purpose": saved.Purpose, "access_mode": saved.AccessMode, "auto_sync_action": saved.AutoSyncAction},
+	)
 	return saved, nil
 }
 
@@ -383,6 +388,10 @@ func (s *Service) UpdateForm(ctx context.Context, festSlug, formID, userID strin
 		_ = s.hooks.SyncEventRegEnd(ctx, fest.ID, *updated.EventID, updated.Deadline)
 	}
 	s.decorateForm(fest.Slug, updated)
+	s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionCanvasFlowFormUpdated, updated.ID,
+		fmt.Sprintf("Updated CanvasFlow form %q (active=%v)", updated.Title, updated.IsActive),
+		map[string]any{"title": updated.Title, "purpose": updated.Purpose, "is_active": updated.IsActive, "auto_sync_action": updated.AutoSyncAction},
+	)
 	return updated, nil
 }
 
@@ -391,7 +400,14 @@ func (s *Service) DeleteForm(ctx context.Context, festSlug, formID, userID strin
 	if err != nil {
 		return err
 	}
-	return s.repo.DeleteForm(ctx, fest.ID, formID)
+	if err := s.repo.DeleteForm(ctx, fest.ID, formID); err != nil {
+		return err
+	}
+	s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionCanvasFlowFormDeleted, formID,
+		fmt.Sprintf("Deleted CanvasFlow form %s", formID),
+		map[string]any{"form_id": formID},
+	)
+	return nil
 }
 
 func (s *Service) SyncFormSchema(ctx context.Context, festSlug, formID, userID string) (*Form, error) {

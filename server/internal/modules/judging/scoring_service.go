@@ -531,6 +531,11 @@ func (s *Service) ReorderPanelQueue(ctx context.Context, festSlug, eventSlug, ro
 		fmt.Sprintf("Reordered %d queue entries in panel %s", len(req.EntryIDs), panelID),
 		pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, RoundID: roundID, PanelID: panelID, Details: map[string]any{"entry_ids": req.EntryIDs}},
 	)
+	s.publishEventUpdate(ctx, ev.ID, "judging.queue_updated", map[string]any{
+		"round_id":  roundID,
+		"panel_id":  panelID,
+		"entry_ids": req.EntryIDs,
+	})
 	return nil
 }
 
@@ -603,6 +608,24 @@ func (s *Service) ListPanelScorecards(ctx context.Context, festSlug, eventSlug, 
 	}, nil
 }
 
+func (s *Service) DeleteRubric(ctx context.Context, festSlug, eventSlug, roundID, userID string) error {
+	fest, ev, err := s.authorizeEventJudgingManage(ctx, festSlug, eventSlug, userID)
+	if err != nil {
+		return err
+	}
+	if _, err := s.repo.GetRoundByID(ctx, ev.ID, roundID); err != nil {
+		return err
+	}
+	if err := s.repo.DeleteRubric(ctx, roundID); err != nil {
+		return err
+	}
+	s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionJudgingRubricUpserted, pkgAudit.TargetJudgingRound, roundID,
+		fmt.Sprintf("Cleared/reset rubric for round %s", roundID),
+		pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, RoundID: roundID, Details: map[string]any{"cleared": true}},
+	)
+	return nil
+}
+
 func (s *Service) StartScoringEntry(ctx context.Context, festSlug, eventSlug, roundID, panelID, entryID, judgeUserID string) (*Scorecard, error) {
 	fest, ev, _, err := s.authorizePanelRead(ctx, festSlug, eventSlug, roundID, panelID, judgeUserID)
 	if err != nil {
@@ -631,6 +654,11 @@ func (s *Service) StartScoringEntry(ctx context.Context, festSlug, eventSlug, ro
 	}
 	if panelEntry.ScoresLocked {
 		return nil, ErrScoresLocked
+	}
+	if coi, coiErr := s.repo.IsJudgeParticipantInEntry(ctx, entryID, judgeUserID); coiErr != nil {
+		return nil, coiErr
+	} else if coi {
+		return nil, ErrForbidden
 	}
 	sc, err := s.repo.StartScorecardTimer(ctx, fest.ID, ev.ID, roundID, panelID, entryID, judgeUserID)
 	if err == nil {
@@ -671,6 +699,11 @@ func (s *Service) SubmitScorecard(ctx context.Context, festSlug, eventSlug, roun
 	if panelEntry.ScoresLocked {
 		return nil, ErrScoresLocked
 	}
+	if coi, coiErr := s.repo.IsJudgeParticipantInEntry(ctx, entryID, judgeUserID); coiErr != nil {
+		return nil, coiErr
+	} else if coi {
+		return nil, ErrForbidden
+	}
 	rubric, err := s.repo.GetRubricByRound(ctx, roundID)
 	if err != nil {
 		return nil, err
@@ -682,6 +715,9 @@ func (s *Service) SubmitScorecard(ctx context.Context, festSlug, eventSlug, roun
 	}
 	if status != ScorecardStatusDraft && status != ScorecardStatusSubmitted {
 		return nil, ErrInvalidImportData
+	}
+	if status == ScorecardStatusSubmitted && round.SubmissionDeadline != nil && time.Now().UTC().After(*round.SubmissionDeadline) {
+		return nil, ErrRoundNotActive
 	}
 
 	total, computed, err := ComputeScorecardTotal(rubric, req.Scores)

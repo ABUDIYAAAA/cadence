@@ -279,7 +279,7 @@ func NewApplication(ctx context.Context) (*Application, error) {
 		MaxConns:        cfg.WSMaxConns,
 		MaxConnsPerUser: cfg.WSMaxConnsPerUser,
 		Logger:          appLogger,
-	}, wsBroker)
+	}, wsBroker).WithPresenceStore(realtime.NewRedisPresenceStore(redisClient))
 	wsHub.StartBroker(ctx)
 
 	chatRepo := chat.NewRepository(dbPool, redisClient).

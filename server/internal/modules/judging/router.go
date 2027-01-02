@@ -57,6 +57,7 @@ func RegisterRoutes(r chi.Router, h *Handler, authMiddleware func(http.Handler) 
 				// Rubrics
 				r.Get("/rubric", h.HandleGetRubric)
 				r.Put("/rubric", h.HandleUpsertRubric)
+				r.Delete("/rubric", h.HandleDeleteRubric)
 				r.Post("/rubric/copy-from", h.HandleCopyRubric)
 
 				// Round transfers / advancement

@@ -409,7 +409,10 @@ func DecodeMetadata(event Event) (Metadata, error) {
 		ActionHospitalityGuestCreated, ActionHospitalityGuestUpdated, ActionHospitalityGuestDeleted,
 		ActionHospitalityPOCAssigned, ActionHospitalityPOCUpdated, ActionHospitalityPOCRemoved,
 		ActionHospitalityTimelineCreated, ActionHospitalityTimelineUpdated, ActionHospitalityTimelineDeleted,
-		ActionHospitalityBudgetCreated, ActionHospitalityBudgetUpdated, ActionHospitalityBudgetDeleted, ActionHospitalityBudgetReviewed:
+		ActionHospitalityBudgetCreated, ActionHospitalityBudgetUpdated, ActionHospitalityBudgetDeleted, ActionHospitalityBudgetReviewed,
+		ActionCanvasFlowFormCreated, ActionCanvasFlowFormUpdated, ActionCanvasFlowFormDeleted,
+		ActionTaskBudgetCreated, ActionTaskBudgetUpdated, ActionTaskBudgetDeleted, ActionTaskBudgetReviewed,
+		ActionFestEventPublishRequested, ActionFestEventPublishApproved, ActionFestEventPublishRejected:
 		var m GenericModuleMetadata
 		if err := json.Unmarshal(event.Metadata, &m); err != nil {
 			return nil, fmt.Errorf("decode module metadata: %w", err)

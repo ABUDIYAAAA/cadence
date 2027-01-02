@@ -105,6 +105,62 @@ func (r *Repository) GetUserByID(ctx context.Context, id string) (*User, error) 
 	return &u, nil
 }
 
+// UserAuditLog represents a non-fest auth.* audit entry owned by the authenticated user.
+type UserAuditLog struct {
+	ID          string         `json:"id"`
+	Action      string         `json:"action"`
+	TargetType  string         `json:"target_type"`
+	TargetID    *string        `json:"target_id,omitempty"`
+	Description string         `json:"description"`
+	DeviceID    *string        `json:"device_id,omitempty"`
+	IPAddress   *string        `json:"ip_address,omitempty"`
+	UserAgent   *string        `json:"user_agent,omitempty"`
+	Metadata    map[string]any `json:"metadata,omitempty"`
+	CreatedAt   time.Time      `json:"created_at"`
+}
+
+// ListMyAuditLogs returns paginated auth.* audit log entries for userID.
+func (r *Repository) ListMyAuditLogs(ctx context.Context, userID string, limit, offset int) ([]UserAuditLog, int64, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	var total int64
+	if err := r.db.QueryRow(ctx, `
+		SELECT COUNT(*) FROM audit_logs
+		WHERE actor_id = $1::uuid AND action LIKE 'auth.%'
+	`, userID).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("count user audit logs: %w", err)
+	}
+	rows, err := r.db.Query(ctx, `
+		SELECT id::text, action, target_type, target_id, description,
+		       device_id, ip_address::text, user_agent, created_at
+		FROM audit_logs
+		WHERE actor_id = $1::uuid AND action LIKE 'auth.%'
+		ORDER BY created_at DESC
+		LIMIT $2 OFFSET $3
+	`, userID, limit, offset)
+	if err != nil {
+		return nil, 0, fmt.Errorf("list user audit logs: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]UserAuditLog, 0)
+	for rows.Next() {
+		var l UserAuditLog
+		if err := rows.Scan(
+			&l.ID, &l.Action, &l.TargetType, &l.TargetID, &l.Description,
+			&l.DeviceID, &l.IPAddress, &l.UserAgent, &l.CreatedAt,
+		); err != nil {
+			return nil, 0, fmt.Errorf("scan user audit log: %w", err)
+		}
+		out = append(out, l)
+	}
+	return out, total, rows.Err()
+}
+
 // IncrementTokenVersion atomically increments users.token_version and returns the new value.
 func (r *Repository) IncrementTokenVersion(ctx context.Context, userID string) (int, error) {
 	var newVersion int

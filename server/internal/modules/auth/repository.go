@@ -187,6 +187,23 @@ func (r *Repository) IncrementTokenVersion(ctx context.Context, userID string) (
 	return newVersion, nil
 }
 
+// GetTokenVersion fetches the persisted users.token_version for read-through cache hydration on Redis miss.
+func (r *Repository) GetTokenVersion(ctx context.Context, userID string) (int, error) {
+	var version int
+	err := r.db.QueryRow(ctx, `
+		SELECT token_version
+		FROM users
+		WHERE id = $1::uuid
+	`, userID).Scan(&version)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, ErrUserNotFound
+		}
+		return 0, fmt.Errorf("get token version: %w", err)
+	}
+	return version, nil
+}
+
 // UpsertUserPreferences partially updates a user's synced preferences and returns the persisted values.
 // If setWorkspace is false, current_workspace is preserved unchanged.
 func (r *Repository) UpsertUserPreferences(
@@ -338,25 +355,32 @@ func revokeFamilyTx(ctx context.Context, tx pgx.Tx, familyID string) error {
 }
 
 // RevokeRefreshTokenByHash revokes the entire refresh token family matching tokenHash (used on logout)
-// and returns (userID, familyID) so callers can always disconnect active WebSockets even if the JWT expired.
+// and returns (userID, familyID, deviceID) so callers can revoke and disconnect only that device.
 func (r *Repository) RevokeRefreshTokenByHash(ctx context.Context, tokenHash string) (userID, familyID string, err error) {
+	userID, familyID, _, err = r.RevokeRefreshTokenByHashWithDevice(ctx, tokenHash)
+	return userID, familyID, err
+}
+
+// RevokeRefreshTokenByHashWithDevice revokes the refresh token family matching tokenHash
+// and returns (userID, familyID, deviceID).
+func (r *Repository) RevokeRefreshTokenByHashWithDevice(ctx context.Context, tokenHash string) (userID, familyID, deviceID string, err error) {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
-		return "", "", fmt.Errorf("begin revoke refresh token family tx: %w", err)
+		return "", "", "", fmt.Errorf("begin revoke refresh token family tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	err = tx.QueryRow(ctx, `
-		SELECT user_id::text, family_id::text
+		SELECT user_id::text, family_id::text, device_id
 		FROM refresh_tokens
 		WHERE token_hash = $1
 		LIMIT 1
-	`, tokenHash).Scan(&userID, &familyID)
+	`, tokenHash).Scan(&userID, &familyID, &deviceID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return "", "", nil
+			return "", "", "", nil
 		}
-		return "", "", fmt.Errorf("lookup refresh token by hash: %w", err)
+		return "", "", "", fmt.Errorf("lookup refresh token by hash: %w", err)
 	}
 
 	if _, err := tx.Exec(ctx, `
@@ -364,12 +388,12 @@ func (r *Repository) RevokeRefreshTokenByHash(ctx context.Context, tokenHash str
 		SET is_revoked = TRUE, revoked_at = CURRENT_TIMESTAMP
 		WHERE user_id = $1::uuid AND family_id = $2::uuid AND is_revoked = FALSE
 	`, userID, familyID); err != nil {
-		return "", "", fmt.Errorf("revoke refresh token family: %w", err)
+		return "", "", "", fmt.Errorf("revoke refresh token family: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return "", "", fmt.Errorf("commit revoke refresh token family tx: %w", err)
+		return "", "", "", fmt.Errorf("commit revoke refresh token family tx: %w", err)
 	}
-	return userID, familyID, nil
+	return userID, familyID, deviceID, nil
 }
 
 // LookupRefreshTokenFamily returns the family_id of the active refresh token matching tokenHash and deviceID.
@@ -474,6 +498,16 @@ func (r *Repository) RevokeSessionByFamily(ctx context.Context, userID, familyID
 
 // RevokeOtherSessionsByFamily revokes every active session for userID except keepFamilyID.
 func (r *Repository) RevokeOtherSessionsByFamily(ctx context.Context, userID, keepFamilyID string) (int64, error) {
+	devs, err := r.RevokeOtherSessionsByFamilyReturningDevices(ctx, userID, keepFamilyID)
+	if err != nil {
+		return 0, err
+	}
+	return int64(len(devs)), nil
+}
+
+// RevokeOtherSessionsByFamilyReturningDevices revokes every active session for userID except keepFamilyID
+// and returns the device IDs that were revoked so callers can invalidate them per-device.
+func (r *Repository) RevokeOtherSessionsByFamilyReturningDevices(ctx context.Context, userID, keepFamilyID string) ([]string, error) {
 	const q = `
 		UPDATE refresh_tokens
 		SET is_revoked = TRUE, revoked_at = CURRENT_TIMESTAMP
@@ -481,16 +515,36 @@ func (r *Repository) RevokeOtherSessionsByFamily(ctx context.Context, userID, ke
 		  AND family_id <> $2::uuid
 		  AND is_revoked = FALSE
 		  AND expires_at > CURRENT_TIMESTAMP
+		RETURNING device_id
 	`
-	tag, err := r.db.Exec(ctx, q, userID, keepFamilyID)
+	rows, err := r.db.Query(ctx, q, userID, keepFamilyID)
 	if err != nil {
-		return 0, fmt.Errorf("revoke other sessions by family: %w", err)
+		return nil, fmt.Errorf("revoke other sessions by family: %w", err)
 	}
-	return tag.RowsAffected(), nil
+	defer rows.Close()
+	devs := make([]string, 0)
+	for rows.Next() {
+		var d string
+		if err := rows.Scan(&d); err != nil {
+			return nil, fmt.Errorf("scan revoked device id: %w", err)
+		}
+		devs = append(devs, d)
+	}
+	return devs, rows.Err()
 }
 
 // RevokeOtherSessions revokes every active session for userID except the one bound to keepDeviceID.
 func (r *Repository) RevokeOtherSessions(ctx context.Context, userID, keepDeviceID string) (int64, error) {
+	devs, err := r.RevokeOtherSessionsReturningDevices(ctx, userID, keepDeviceID)
+	if err != nil {
+		return 0, err
+	}
+	return int64(len(devs)), nil
+}
+
+// RevokeOtherSessionsReturningDevices revokes every active session for userID except keepDeviceID
+// and returns the revoked device IDs.
+func (r *Repository) RevokeOtherSessionsReturningDevices(ctx context.Context, userID, keepDeviceID string) ([]string, error) {
 	const q = `
 		UPDATE refresh_tokens
 		SET is_revoked = TRUE, revoked_at = CURRENT_TIMESTAMP
@@ -498,12 +552,22 @@ func (r *Repository) RevokeOtherSessions(ctx context.Context, userID, keepDevice
 		  AND device_id <> $2
 		  AND is_revoked = FALSE
 		  AND expires_at > CURRENT_TIMESTAMP
+		RETURNING device_id
 	`
-	tag, err := r.db.Exec(ctx, q, userID, keepDeviceID)
+	rows, err := r.db.Query(ctx, q, userID, keepDeviceID)
 	if err != nil {
-		return 0, fmt.Errorf("revoke other sessions: %w", err)
+		return nil, fmt.Errorf("revoke other sessions: %w", err)
 	}
-	return tag.RowsAffected(), nil
+	defer rows.Close()
+	devs := make([]string, 0)
+	for rows.Next() {
+		var d string
+		if err := rows.Scan(&d); err != nil {
+			return nil, fmt.Errorf("scan revoked device id: %w", err)
+		}
+		devs = append(devs, d)
+	}
+	return devs, rows.Err()
 }
 
 // RevokeAllSessions revokes every active session for userID.

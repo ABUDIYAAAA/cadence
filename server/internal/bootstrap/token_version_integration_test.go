@@ -43,13 +43,22 @@ func TestSYSHIGH18_TokenVersionRevocationAndFailClosed(t *testing.T) {
 	}
 	cookieMgr := utils.NewCookieManager("test-cookie-secret-32-bytes-long", "", false, "lax")
 	deviceMW := ratelimit.DeviceIDMiddleware(cookieMgr)
-	tvStore := auth.NewTokenVersionStore(rdb)
 	authRepo := auth.NewRepository(pool)
+	tvStore := auth.NewTokenVersionStore(rdb).WithDBLookup(authRepo.GetTokenVersion)
 	authSvc := auth.NewService(authRepo, nil, cfg).WithTokenVersionStore(tvStore)
 
+	var disconnectedDevices []string
+	var disconnectedUsers []string
+	authSvc.WithUserDeviceDisconnectHook(func(_ context.Context, _, devID string) {
+		disconnectedDevices = append(disconnectedDevices, devID)
+	}).WithUserDisconnectHook(func(_ context.Context, uid string) {
+		disconnectedUsers = append(disconnectedUsers, uid)
+	})
+
 	const (
-		userID   = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
-		deviceID = "dev-h18-1"
+		userID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+		devA   = "dev-h18-a"
+		devB   = "dev-h18-b"
 	)
 	user, err := authRepo.UpsertUser(ctx, userID, "tv-h18@example.com", "TV User")
 	if err != nil {
@@ -59,22 +68,30 @@ func TestSYSHIGH18_TokenVersionRevocationAndFailClosed(t *testing.T) {
 		t.Fatalf("expected initial token_version=1, got %d", user.TokenVersion)
 	}
 
-	rawRefresh := "refresh-h18-token"
-	if _, err := authRepo.CreateRefreshToken(ctx, userID, deviceID, utils.HashToken(rawRefresh), nil, nil, time.Now().Add(time.Hour)); err != nil {
-		t.Fatalf("create refresh token: %v", err)
+	rawRefreshA := "refresh-h18-token-a"
+	rawRefreshB := "refresh-h18-token-b"
+	if _, err := authRepo.CreateRefreshToken(ctx, userID, devA, utils.HashToken(rawRefreshA), nil, nil, time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("create refresh token A: %v", err)
+	}
+	if _, err := authRepo.CreateRefreshToken(ctx, userID, devB, utils.HashToken(rawRefreshB), nil, nil, time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("create refresh token B: %v", err)
 	}
 
-	tokV1, err := utils.GenerateAccessTokenWithDevice(userID, user.Email, "", deviceID, 1, cfg.JWTAccessSecret, cfg.JWTAccessExpiry)
+	tokAv1, err := utils.GenerateAccessTokenWithDevice(userID, user.Email, "", devA, 1, cfg.JWTAccessSecret, cfg.JWTAccessExpiry)
 	if err != nil {
-		t.Fatalf("generate v1 token: %v", err)
+		t.Fatalf("generate devA v1 token: %v", err)
+	}
+	tokBv1, err := utils.GenerateAccessTokenWithDevice(userID, user.Email, "", devB, 1, cfg.JWTAccessSecret, cfg.JWTAccessExpiry)
+	if err != nil {
+		t.Fatalf("generate devB v1 token: %v", err)
 	}
 
 	mw := auth.AuthMiddlewareWithStore(cfg, cookieMgr, tvStore)
-	call := func(handler http.Handler, tok string) int {
+	call := func(handler http.Handler, devID, tok string) int {
 		req := httptest.NewRequest(http.MethodGet, "/api/v3/protected", nil)
 		req.Header.Set("Authorization", "Bearer "+tok)
 		seed := httptest.NewRecorder()
-		cookieMgr.SetSignedCookie(seed, ratelimit.DeviceIDCookieName, deviceID, time.Hour)
+		cookieMgr.SetSignedCookie(seed, ratelimit.DeviceIDCookieName, devID, time.Hour)
 		for _, c := range seed.Result().Cookies() {
 			req.AddCookie(c)
 		}
@@ -86,44 +103,77 @@ func TestSYSHIGH18_TokenVersionRevocationAndFailClosed(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 
-	// 1. Fresh v1 token is accepted.
-	if code := call(okHandler, tokV1); code != http.StatusOK {
-		t.Fatalf("expected 200 for valid v1 token, got %d", code)
+	// 1. Fresh v1 tokens on both devices are accepted.
+	if code := call(okHandler, devA, tokAv1); code != http.StatusOK {
+		t.Fatalf("expected 200 for valid devA v1 token, got %d", code)
+	}
+	if code := call(okHandler, devB, tokBv1); code != http.StatusOK {
+		t.Fatalf("expected 200 for valid devB v1 token, got %d", code)
 	}
 
-	// 2. Logout increments DB token_version -> 2 and updates Redis.
-	if err := authSvc.Logout(ctx, rawRefresh); err != nil {
-		t.Fatalf("logout failed: %v", err)
+	// 2. V2-CRIT-02: Logout on devA revokes ONLY devA; token_version stays 1 and devB stays 200.
+	if err := authSvc.Logout(ctx, rawRefreshA); err != nil {
+		t.Fatalf("logout devA failed: %v", err)
 	}
-	after, err := authRepo.GetUserByID(ctx, userID)
+	afterLogout, err := authRepo.GetUserByID(ctx, userID)
 	if err != nil {
 		t.Fatalf("get user after logout: %v", err)
 	}
-	if after.TokenVersion != 2 {
-		t.Fatalf("expected token_version=2 after logout, got %d", after.TokenVersion)
+	if afterLogout.TokenVersion != 1 {
+		t.Fatalf("expected global token_version to remain 1 on single-device logout, got %d", afterLogout.TokenVersion)
+	}
+	if code := call(okHandler, devA, tokAv1); code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for logged-out devA token, got %d", code)
+	}
+	if code := call(okHandler, devB, tokBv1); code != http.StatusOK {
+		t.Fatalf("expected devB to remain 200 after devA logout, got %d", code)
+	}
+	if len(disconnectedDevices) != 1 || disconnectedDevices[0] != devA {
+		t.Fatalf("expected only devA WS disconnect, got %+v", disconnectedDevices)
 	}
 
-	// 3. Old v1 token is immediately rejected with 401.
-	if code := call(okHandler, tokV1); code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 for revoked v1 token, got %d", code)
+	// 3. RevokeAllSessions bumps global token_version -> 2 and disconnects user globally.
+	if _, err := authSvc.RevokeAllSessions(ctx, userID); err != nil {
+		t.Fatalf("revoke all sessions failed: %v", err)
 	}
-
-	// 4. Newly issued v2 token succeeds.
-	tokV2, err := utils.GenerateAccessTokenWithDevice(userID, user.Email, "", deviceID, 2, cfg.JWTAccessSecret, cfg.JWTAccessExpiry)
+	afterAll, err := authRepo.GetUserByID(ctx, userID)
 	if err != nil {
-		t.Fatalf("generate v2 token: %v", err)
+		t.Fatalf("get user after revoke all: %v", err)
 	}
-	if code := call(okHandler, tokV2); code != http.StatusOK {
-		t.Fatalf("expected 200 for valid v2 token, got %d", code)
+	if afterAll.TokenVersion != 2 {
+		t.Fatalf("expected token_version=2 after RevokeAllSessions, got %d", afterAll.TokenVersion)
+	}
+	if code := call(okHandler, devB, tokBv1); code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for revoked devB v1 token, got %d", code)
+	}
+	if len(disconnectedUsers) != 1 || disconnectedUsers[0] != userID {
+		t.Fatalf("expected global WS disconnect for userID, got %+v", disconnectedUsers)
 	}
 
-	// 5. Redis error fails closed with 503 (no DB fallback).
+	// 4. V2-HIGH-03: Flush Redis -> redis.Nil falls back to Postgres and still rejects v1!
+	if err := rdb.FlushDB(ctx).Err(); err != nil {
+		t.Fatalf("flush redis: %v", err)
+	}
+	if code := call(okHandler, devB, tokBv1); code != http.StatusUnauthorized {
+		t.Fatalf("V2-HIGH-03: expected 401 after Redis flush via Postgres fallback, got %d", code)
+	}
+
+	// 5. Newly issued v2 token succeeds after cache re-hydration.
+	tokBv2, err := utils.GenerateAccessTokenWithDevice(userID, user.Email, "", devB, 2, cfg.JWTAccessSecret, cfg.JWTAccessExpiry)
+	if err != nil {
+		t.Fatalf("generate devB v2 token: %v", err)
+	}
+	if code := call(okHandler, devB, tokBv2); code != http.StatusOK {
+		t.Fatalf("expected 200 for valid devB v2 token, got %d", code)
+	}
+
+	// 6. Redis transport error fails closed with 503.
 	downRDB := redis.NewClient(redisOpts)
 	_ = downRDB.Close()
-	downHandler := auth.AuthMiddlewareWithStore(cfg, cookieMgr, auth.NewTokenVersionStore(downRDB))(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	downHandler := auth.AuthMiddlewareWithStore(cfg, cookieMgr, auth.NewTokenVersionStore(downRDB).WithDBLookup(authRepo.GetTokenVersion))(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
-	if code := call(downHandler, tokV2); code != http.StatusServiceUnavailable {
+	if code := call(downHandler, devB, tokBv2); code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 when Redis is unavailable (fail closed), got %d", code)
 	}
 }

@@ -3,6 +3,7 @@ package pnl
 import (
 	"net/http"
 
+	"devclubxnst.com/cadence/pkg/utils"
 	"github.com/go-chi/chi/v5"
 )
 
@@ -15,9 +16,12 @@ func RegisterRoutes(r chi.Router, h *Handler, authMiddleware func(http.Handler) 
 		r.Get("/pending-budget-items", h.HandleListPendingBudgetItems)
 		r.Get("/", h.HandleList)
 		r.Post("/", h.HandleCreate)
-		r.Get("/{entryId}", h.HandleGet)
-		r.Patch("/{entryId}", h.HandleUpdate)
-		r.Delete("/{entryId}", h.HandleDelete)
-		r.Post("/{entryId}/reverse-budget", h.HandleReverseBudgetApproval)
+		r.Route("/{entryId}", func(r chi.Router) {
+			r.Use(utils.RequireUUIDParams("entryId"))
+			r.Get("/", h.HandleGet)
+			r.Patch("/", h.HandleUpdate)
+			r.Delete("/", h.HandleDelete)
+			r.Post("/reverse-budget", h.HandleReverseBudgetApproval)
+		})
 	})
 }

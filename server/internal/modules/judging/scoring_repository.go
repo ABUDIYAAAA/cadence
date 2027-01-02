@@ -382,12 +382,16 @@ func (r *Repository) upsertScorecardTx(
 	}
 
 	var entryLocked bool
+	var entryQueueStatus string
 	if err := tx.QueryRow(ctx, `
-		SELECT scores_locked FROM judging_panel_entries
+		SELECT scores_locked, queue_status FROM judging_panel_entries
 		WHERE id = $1::uuid
 		FOR UPDATE
-	`, panelEntryID).Scan(&entryLocked); err != nil {
+	`, panelEntryID).Scan(&entryLocked, &entryQueueStatus); err != nil {
 		return nil, fmt.Errorf("lock panel entry for scorecard upsert: %w", err)
+	}
+	if entryQueueStatus == QueueStatusDisqualified {
+		return nil, ErrInvalidQueueStatus
 	}
 	if entryLocked && !overrideLocked {
 		return nil, ErrScoresLocked
@@ -614,6 +618,7 @@ func (r *Repository) ListSubmittedScorecardsForRound(ctx context.Context, roundI
 		LEFT JOIN users ju ON ju.id = sc.judge_user_id
 		WHERE sc.round_id = $1::uuid
 		  AND sc.status = 'submitted'
+		  AND pe.queue_status <> 'disqualified'
 		  AND EXISTS (
 		      SELECT 1 FROM judging_panel_judges pj
 		      WHERE pj.panel_id = sc.panel_id AND pj.user_id = sc.judge_user_id
@@ -647,9 +652,11 @@ func (r *Repository) ListSubmittedScorecardsForRound(ctx context.Context, roundI
 		SELECT cs.scorecard_id::text, cs.criterion_id::text, COALESCE(c.name, ''), cs.effective_value::float8
 		FROM judging_criterion_scores cs
 		JOIN judging_scorecards sc ON sc.id = cs.scorecard_id
+		JOIN judging_panel_entries pe ON pe.id = sc.panel_entry_id
 		LEFT JOIN judging_rubric_criteria c ON c.id = cs.criterion_id
 		WHERE sc.round_id = $1::uuid
 		  AND sc.status = 'submitted'
+		  AND pe.queue_status <> 'disqualified'
 		  AND EXISTS (
 		      SELECT 1 FROM judging_panel_judges pj
 		      WHERE pj.panel_id = sc.panel_id AND pj.user_id = sc.judge_user_id

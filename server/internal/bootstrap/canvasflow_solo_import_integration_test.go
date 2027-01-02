@@ -109,7 +109,7 @@ func TestSYSCRIT03_CanvasFlowSoloImportAndExistingMemberResolution(t *testing.T)
 	t.Run("wire_canvasflow resolves existing member UID on ErrMemberAlreadyExists and propagates ErrForbidden", func(t *testing.T) {
 		// Verify ensureFestMemberAndResolveUID resolves existingUserID when already a member.
 		cfg := &config.Config{Env: "test"}
-		_, cfSvc := bootstrap.NewCanvasFlowService(cfg, pool, nil, nil, festsRepo, festsSvc, eventsRepo, nil)
+		_, cfSvc := bootstrap.NewCanvasFlowService(cfg, pool, nil, nil, festsRepo, festsSvc, eventsRepo, nil, nil)
 		if cfSvc == nil {
 			t.Fatal("expected non-nil canvasflow service")
 		}

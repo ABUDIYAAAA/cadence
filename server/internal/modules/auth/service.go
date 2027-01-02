@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"devclubxnst.com/cadence/internal/config"
+	"devclubxnst.com/cadence/internal/ratelimit"
 	pkgAudit "devclubxnst.com/cadence/pkg/audit"
 	"devclubxnst.com/cadence/pkg/utils"
 )
@@ -32,9 +33,10 @@ type Service struct {
 	cfg         *config.Config
 	auditor     pkgAudit.Recorder
 	logger             *slog.Logger
-	onAuthHooks        []authHook
-	onUserDisconnected func(ctx context.Context, userID string)
-	tokenVersions      *TokenVersionStore
+	onAuthHooks              []authHook
+	onUserDisconnected       func(ctx context.Context, userID string)
+	onUserDeviceDisconnected func(ctx context.Context, userID, deviceID string)
+	tokenVersions            *TokenVersionStore
 }
 
 // WithTokenVersionStore wires the Redis-backed token version store used to immediately
@@ -60,10 +62,31 @@ func (s *Service) bumpTokenVersion(ctx context.Context, userID string) {
 	}
 }
 
-// WithUserDisconnectHook registers a callback invoked on logout / revoke-all-sessions to close live WS connections.
+// WithUserDisconnectHook registers a callback invoked on global revoke-all-sessions to close all live WS connections for a user.
 func (s *Service) WithUserDisconnectHook(fn func(ctx context.Context, userID string)) *Service {
 	s.onUserDisconnected = fn
 	return s
+}
+
+// WithUserDeviceDisconnectHook registers a callback invoked on single-device logout/session revoke
+// to close only that device's live WS connections.
+func (s *Service) WithUserDeviceDisconnectHook(fn func(ctx context.Context, userID, deviceID string)) *Service {
+	s.onUserDeviceDisconnected = fn
+	return s
+}
+
+func (s *Service) revokeDevice(ctx context.Context, userID, deviceID string) {
+	if userID == "" || deviceID == "" {
+		return
+	}
+	if s.tokenVersions != nil {
+		if err := s.tokenVersions.RevokeDevice(ctx, userID, deviceID, s.cfg.JWTAccessExpiry); err != nil {
+			s.logger.Warn("failed to mark device revoked in Redis", slog.String("user_id", userID), slog.String("device_id", deviceID), slog.Any("error", err))
+		}
+	}
+	if s.onUserDeviceDisconnected != nil {
+		s.onUserDeviceDisconnected(ctx, userID, deviceID)
+	}
 }
 
 func NewService(repo *Repository, kael *KaelClient, cfg *config.Config) *Service {
@@ -173,6 +196,16 @@ func (s *Service) HandleCallback(ctx context.Context, code, codeVerifier, expect
 	if _, err := s.repo.CreateRefreshToken(ctx, user.ID, deviceID, utils.HashToken(rawRefresh), userAgent, ipAddress, expiresAt); err != nil {
 		return nil, nil, err
 	}
+	if s.tokenVersions != nil {
+		if err := s.tokenVersions.ClearDeviceRevocation(ctx, user.ID, deviceID); err != nil {
+			s.logger.Warn("failed to clear device revocation on login", slog.String("user_id", user.ID), slog.String("device_id", deviceID), slog.Any("error", err))
+		}
+		tv := user.TokenVersion
+		if tv < 1 {
+			tv = 1
+		}
+		_ = s.tokenVersions.Set(ctx, user.ID, tv)
+	}
 
 	if s.auditor != nil {
 		ev, err := pkgAudit.NewEvent(
@@ -246,24 +279,33 @@ func (s *Service) Refresh(ctx context.Context, rawRefreshToken, deviceID string)
 	}, nil
 }
 
-// Logout revokes the entire local refresh token family and disconnects active WebSockets
-// even when the caller's JWT access token has already expired.
+// Logout revokes only the caller's local refresh token family and disconnects active WebSockets
+// for that device even when the caller's JWT access token has already expired (V2-CRIT-02).
 func (s *Service) Logout(ctx context.Context, rawRefreshToken string) error {
 	var (
 		userID   string
 		familyID string
+		deviceID string
 	)
 	if rawRefreshToken != "" {
-		uid, famID, err := s.repo.RevokeRefreshTokenByHash(ctx, utils.HashToken(rawRefreshToken))
+		uid, famID, devID, err := s.repo.RevokeRefreshTokenByHashWithDevice(ctx, utils.HashToken(rawRefreshToken))
 		if err != nil {
 			return err
 		}
 		userID = uid
 		familyID = famID
+		deviceID = devID
 	}
 	if userID == "" {
 		if uid, ok := GetUserID(ctx); ok && uid != "" {
 			userID = uid
+		}
+	}
+	if deviceID == "" {
+		if claims, ok := GetUserClaims(ctx); ok && claims != nil && claims.DeviceID != "" {
+			deviceID = claims.DeviceID
+		} else if d := ratelimit.GetDeviceID(ctx); d != "" && d != "anonymous" {
+			deviceID = d
 		}
 	}
 	auditCtx := ctx
@@ -278,10 +320,9 @@ func (s *Service) Logout(ctx context.Context, rawRefreshToken string) error {
 		familyID,
 		"User logged out",
 	))
-	if s.onUserDisconnected != nil && userID != "" {
-		s.onUserDisconnected(ctx, userID)
+	if userID != "" && deviceID != "" {
+		s.revokeDevice(ctx, userID, deviceID)
 	}
-	s.bumpTokenVersion(ctx, userID)
 	return nil
 }
 
@@ -307,10 +348,7 @@ func (s *Service) RevokeSession(ctx context.Context, userID, sessionID string) (
 			s.recordAudit(ctx, ev)
 		}
 	}
-	if s.onUserDisconnected != nil && userID != "" {
-		s.onUserDisconnected(ctx, userID)
-	}
-	s.bumpTokenVersion(ctx, userID)
+	s.revokeDevice(ctx, userID, devID)
 	return devID, nil
 }
 
@@ -319,10 +357,11 @@ func (s *Service) RevokeSession(ctx context.Context, userID, sessionID string) (
 func (s *Service) RevokeOtherSessionsByFamily(ctx context.Context, userID, rawRefreshToken, deviceID string) (int64, error) {
 	if rawRefreshToken != "" && deviceID != "" {
 		if famID, err := s.repo.LookupRefreshTokenFamily(ctx, utils.HashToken(rawRefreshToken), deviceID); err == nil && famID != "" {
-			n, err := s.repo.RevokeOtherSessionsByFamily(ctx, userID, famID)
+			revokedDevs, err := s.repo.RevokeOtherSessionsByFamilyReturningDevices(ctx, userID, famID)
 			if err != nil {
 				return 0, err
 			}
+			n := int64(len(revokedDevs))
 			if s.auditor != nil {
 				if ev, evErr := pkgAudit.NewEvent(
 					pkgAudit.ActionAuthSessionsRevoked,
@@ -334,7 +373,11 @@ func (s *Service) RevokeOtherSessionsByFamily(ctx context.Context, userID, rawRe
 					s.recordAudit(ctx, ev)
 				}
 			}
-			s.bumpTokenVersion(ctx, userID)
+			for _, d := range revokedDevs {
+				if d != deviceID {
+					s.revokeDevice(ctx, userID, d)
+				}
+			}
 			return n, nil
 		}
 	}
@@ -343,10 +386,11 @@ func (s *Service) RevokeOtherSessionsByFamily(ctx context.Context, userID, rawRe
 
 // RevokeOtherSessions revokes all active sessions for userID except keepDeviceID.
 func (s *Service) RevokeOtherSessions(ctx context.Context, userID, keepDeviceID string) (int64, error) {
-	n, err := s.repo.RevokeOtherSessions(ctx, userID, keepDeviceID)
+	revokedDevs, err := s.repo.RevokeOtherSessionsReturningDevices(ctx, userID, keepDeviceID)
 	if err != nil {
 		return 0, err
 	}
+	n := int64(len(revokedDevs))
 	if s.auditor != nil {
 		if ev, evErr := pkgAudit.NewEvent(
 			pkgAudit.ActionAuthSessionsRevoked,
@@ -358,10 +402,9 @@ func (s *Service) RevokeOtherSessions(ctx context.Context, userID, keepDeviceID 
 			s.recordAudit(ctx, ev)
 		}
 	}
-	if s.onUserDisconnected != nil {
-		s.onUserDisconnected(ctx, userID)
+	for _, d := range revokedDevs {
+		s.revokeDevice(ctx, userID, d)
 	}
-	s.bumpTokenVersion(ctx, userID)
 	return n, nil
 }
 

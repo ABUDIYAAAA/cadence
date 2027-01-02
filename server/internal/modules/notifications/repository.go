@@ -27,6 +27,20 @@ func (r *Repository) Create(
 	title, body string,
 	metadata json.RawMessage,
 ) (*Notification, error) {
+	n, _, err := r.CreateWithStatus(ctx, userID, festID, notifType, title, body, metadata)
+	return n, err
+}
+
+// CreateWithStatus inserts a notification and reports created=false when an existing row
+// matched (user_id, idempotency_key) via ON CONFLICT DO NOTHING (V2-CRIT-09).
+func (r *Repository) CreateWithStatus(
+	ctx context.Context,
+	userID string,
+	festID *string,
+	notifType NotificationType,
+	title, body string,
+	metadata json.RawMessage,
+) (*Notification, bool, error) {
 	if len(metadata) == 0 {
 		metadata = json.RawMessage(`{}`)
 	}
@@ -49,13 +63,13 @@ func (r *Repository) Create(
 		`, userID, []byte(metadata)).Scan(
 			&n.ID, &n.UserID, &n.FestID, &n.Type, &n.Title, &n.Body, &n.Metadata, &n.ReadAt, &n.CreatedAt,
 		); qErr == nil {
-			return &n, nil
+			return &n, false, nil
 		}
 	}
 	if err != nil {
-		return nil, fmt.Errorf("insert notification: %w", err)
+		return nil, false, fmt.Errorf("insert notification: %w", err)
 	}
-	return &n, nil
+	return &n, true, nil
 }
 
 func (r *Repository) ListByUser(ctx context.Context, userID string, unreadOnly bool, limit, offset int) ([]Notification, int, error) {

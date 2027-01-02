@@ -357,6 +357,10 @@ func (s *Service) ImportScoresCSV(ctx context.Context, festSlug, eventSlug, roun
 			res.Errors = append(res.Errors, UnmatchedImportRow{Row: row.RowNumber, Value: row.EntryKey, Reason: "entry is not assigned to any panel in this round"})
 			continue
 		}
+		if pe.QueueStatus == QueueStatusDisqualified {
+			res.Errors = append(res.Errors, UnmatchedImportRow{Row: row.RowNumber, Value: row.EntryKey, Reason: "entry is disqualified"})
+			continue
+		}
 		if pe.ScoresLocked && !opts.OverrideLocked {
 			res.Errors = append(res.Errors, UnmatchedImportRow{Row: row.RowNumber, Value: row.EntryKey, Reason: "entry scores are locked"})
 			continue

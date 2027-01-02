@@ -74,7 +74,7 @@ var (
 	ErrRubricNotFound       = errors.New("rubric not configured for this round")
 	ErrInvalidRubric        = errors.New("rubric must have at least one valid criterion with max_score > 0")
 	ErrInvalidScoringMode   = errors.New("scoring_mode must be simple or weighted")
-	ErrInvalidQueueStatus   = errors.New("queue_status must be waiting, on_call, in_progress, completed, or skipped")
+	ErrInvalidQueueStatus   = errors.New("queue_status must be waiting, on_call, in_progress, completed, skipped, or disqualified (and disqualified entries cannot be scored)")
 	ErrInvalidScoreValue    = errors.New("criterion score is out of allowed bounds")
 	ErrMissingRequiredScore = errors.New("criterion score is required when empty values are not allowed")
 	ErrRoundNotActive       = errors.New("scores can only be submitted while the round is active")

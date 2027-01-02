@@ -16,7 +16,7 @@ func TestNewCanvasFlowService_WorkerCompatibleWithoutRedis(t *testing.T) {
 
 	t.Run("disabled", func(t *testing.T) {
 		cfg := &config.Config{FrontendURL: "http://localhost:3000"}
-		repo, svc := NewCanvasFlowService(cfg, nil, nil, nil, festsRepo, festsSvc, eventsRepo, slog.Default())
+		repo, svc := NewCanvasFlowService(cfg, nil, nil, nil, festsRepo, festsSvc, eventsRepo, nil, slog.Default())
 		if repo == nil || svc == nil {
 			t.Fatal("expected non-nil repository and service")
 		}
@@ -33,7 +33,7 @@ func TestNewCanvasFlowService_WorkerCompatibleWithoutRedis(t *testing.T) {
 			CanvasFlowRedirectURI:  "http://localhost:8080/api/v3/canvasflow/callback",
 			CookieSecret:           "test-cookie-secret-that-is-long-enough",
 		}
-		repo, svc := NewCanvasFlowService(cfg, nil, nil, nil, festsRepo, festsSvc, eventsRepo, slog.Default())
+		repo, svc := NewCanvasFlowService(cfg, nil, nil, nil, festsRepo, festsSvc, eventsRepo, nil, slog.Default())
 		if repo == nil || svc == nil {
 			t.Fatal("expected non-nil repository and service")
 		}

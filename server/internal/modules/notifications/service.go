@@ -69,12 +69,12 @@ func (s *Service) Send(
 		}
 	}
 
-	n, err := s.repo.Create(ctx, userID, festID, notifType, title, body, rawMeta)
+	n, created, err := s.repo.CreateWithStatus(ctx, userID, festID, notifType, title, body, rawMeta)
 	if err != nil {
 		return nil, err
 	}
 
-	if s.publisher != nil {
+	if created && s.publisher != nil {
 		env, envErr := realtime.NewEnvelope(
 			realtime.MsgEvent,
 			realtime.UserTopic(userID),
@@ -198,7 +198,13 @@ func (s *Service) SendChatMention(
 	if meta.Snippet != "" {
 		body += ": " + meta.Snippet
 	}
-	return s.Send(ctx, userID, fID, TypeChatMention, title, body, meta)
+	var payload any = meta
+	if meta.MessageID != "" {
+		if raw, err := json.Marshal(meta); err == nil {
+			payload = stampIdempotencyKey(raw, fmt.Sprintf("chat_mention:%s:%s", meta.MessageID, userID))
+		}
+	}
+	return s.Send(ctx, userID, fID, TypeChatMention, title, body, payload)
 }
 
 func (s *Service) List(ctx context.Context, userID string, unreadOnly bool, limit, offset int) (*NotificationsListResponse, error) {
@@ -260,34 +266,54 @@ func (s *Service) RunDeadlineRemindersOnce(ctx context.Context) error {
 	return nil
 }
 
-// StartDeadlineReminderWorker polls periodically for tasks due within 24 hours.
-func (s *Service) StartDeadlineReminderWorker(ctx context.Context, interval time.Duration) {
+// DeadlineReminderWorker is a first-class worker.Worker that periodically sends task deadline reminders.
+type DeadlineReminderWorker struct {
+	svc      *Service
+	interval time.Duration
+}
+
+// NewDeadlineReminderWorker returns a worker.Worker managed by worker.Registry and worker.Run's WaitGroup.
+func (s *Service) NewDeadlineReminderWorker(interval time.Duration) *DeadlineReminderWorker {
 	if interval <= 0 {
 		interval = 15 * time.Minute
 	}
-	go func() {
-		// Short initial delay so startup stays snappy and DB can settle.
+	return &DeadlineReminderWorker{svc: s, interval: interval}
+}
+
+func (w *DeadlineReminderWorker) Name() string {
+	return "deadline_reminders"
+}
+
+func (w *DeadlineReminderWorker) Run(ctx context.Context) error {
+	// Short initial delay so startup stays snappy and DB can settle.
+	select {
+	case <-ctx.Done():
+		return nil
+	case <-time.After(15 * time.Second):
+	}
+
+	if err := w.svc.RunDeadlineRemindersOnce(ctx); err != nil && ctx.Err() == nil {
+		w.svc.logger.Debug("deadline reminder tick skipped", slog.Any("error", err))
+	}
+
+	ticker := time.NewTicker(w.interval)
+	defer ticker.Stop()
+	for {
 		select {
 		case <-ctx.Done():
-			return
-		case <-time.After(15 * time.Second):
-		}
-
-		if err := s.RunDeadlineRemindersOnce(ctx); err != nil && ctx.Err() == nil {
-			s.logger.Debug("deadline reminder tick skipped", slog.Any("error", err))
-		}
-
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				if err := s.RunDeadlineRemindersOnce(ctx); err != nil && ctx.Err() == nil {
-					s.logger.Warn("deadline reminder tick failed", slog.Any("error", err))
-				}
+			return nil
+		case <-ticker.C:
+			if err := w.svc.RunDeadlineRemindersOnce(ctx); err != nil && ctx.Err() == nil {
+				w.svc.logger.Warn("deadline reminder tick failed", slog.Any("error", err))
 			}
 		}
+	}
+}
+
+// StartDeadlineReminderWorker polls periodically for tasks due within 24 hours.
+func (s *Service) StartDeadlineReminderWorker(ctx context.Context, interval time.Duration) {
+	w := s.NewDeadlineReminderWorker(interval)
+	go func() {
+		_ = w.Run(ctx)
 	}()
 }

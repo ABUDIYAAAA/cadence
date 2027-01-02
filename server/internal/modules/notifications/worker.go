@@ -2,6 +2,8 @@ package notifications
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -268,10 +270,37 @@ func (s *Service) deliverSingle(
 	return err
 }
 
+// stampIdempotencyKey injects metadata.idempotency_key if not already set so RabbitMQ retries
+// are deduplicated by PostgreSQL's partial unique index on (user_id, idempotency_key) (V2-CRIT-09).
+func stampIdempotencyKey(raw json.RawMessage, key string) json.RawMessage {
+	if key == "" {
+		return raw
+	}
+	obj := make(map[string]any)
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			return raw
+		}
+	}
+	if existing, ok := obj["idempotency_key"].(string); ok && strings.TrimSpace(existing) != "" {
+		return raw
+	}
+	obj["idempotency_key"] = key
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
 // DeliverFanoutJob processes a single decoded FanoutJob inside the worker process.
-// It logs individual recipient errors so one bad row cannot block the rest of the batch,
-// and returns an error only if every attempted delivery fails (enabling broker retry).
 func (s *Service) DeliverFanoutJob(ctx context.Context, job FanoutJob) error {
+	return s.DeliverFanoutJobWithKey(ctx, job, "")
+}
+
+// DeliverFanoutJobWithKey processes a FanoutJob with a deterministic jobKey so partial-batch
+// retries never create duplicate notifications for already-delivered recipients (V2-CRIT-09).
+func (s *Service) DeliverFanoutJobWithKey(ctx context.Context, job FanoutJob, jobKey string) error {
 	var (
 		attempted int
 		failed    int
@@ -297,14 +326,22 @@ func (s *Service) DeliverFanoutJob(ctx context.Context, job FanoutJob) error {
 				continue
 			}
 			attempted++
-			if err := s.deliverSingle(ctx, it.UserID, job.FestID, job.Type, it.Title, it.Body, it.Meta); err != nil {
+			meta := it.Meta
+			if jobKey != "" {
+				meta = stampIdempotencyKey(meta, fmt.Sprintf("fanout:%s:%s", jobKey, it.UserID))
+			}
+			if err := s.deliverSingle(ctx, it.UserID, job.FestID, job.Type, it.Title, it.Body, meta); err != nil {
 				handleErr(it.UserID, err)
 			}
 		}
 	} else {
 		for _, uid := range dedupeUserIDs(job.UserIDs) {
 			attempted++
-			if err := s.deliverSingle(ctx, uid, job.FestID, job.Type, job.Title, job.Body, job.Meta); err != nil {
+			meta := job.Meta
+			if jobKey != "" {
+				meta = stampIdempotencyKey(meta, fmt.Sprintf("fanout:%s:%s", jobKey, uid))
+			}
+			if err := s.deliverSingle(ctx, uid, job.FestID, job.Type, job.Title, job.Body, meta); err != nil {
 				handleErr(uid, err)
 			}
 		}
@@ -333,7 +370,17 @@ func NewWorker(broker amqpqueue.Broker, svc *Service, concurrency int, logger *s
 		if len(job.UserIDs) == 0 && len(job.Items) == 0 {
 			return nil
 		}
-		return svc.DeliverFanoutJob(ctx, job)
+		jobKey := ""
+		if rawID, ok := msg.Headers["x-event-id"]; ok {
+			if sID, ok := rawID.(string); ok {
+				jobKey = strings.TrimSpace(sID)
+			}
+		}
+		if jobKey == "" {
+			sum := sha256.Sum256(msg.Body)
+			jobKey = hex.EncodeToString(sum[:16])
+		}
+		return svc.DeliverFanoutJobWithKey(ctx, job, jobKey)
 	}
 	return worker.NewQueueWorker(WorkerName, broker, handler, concurrency, logger)
 }

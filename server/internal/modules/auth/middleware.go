@@ -50,7 +50,7 @@ func AuthMiddlewareWithStore(cfg *config.Config, cookieManager *utils.CookieMana
 			}
 
 			if tvStore != nil {
-				ok, tvErr := tvStore.Check(r.Context(), claims.UserID, claims.TokenVersion)
+				ok, tvErr := tvStore.CheckToken(r.Context(), claims.UserID, claims.DeviceID, claims.TokenVersion)
 				if tvErr != nil {
 					utils.ErrorJSON(w, http.StatusServiceUnavailable, "unable to verify token revocation status")
 					return

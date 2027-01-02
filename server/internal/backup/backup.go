@@ -18,6 +18,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"devclubxnst.com/cadence/internal/config"
+	"devclubxnst.com/cadence/internal/worker"
 	"devclubxnst.com/cadence/pkg/audit"
 	"devclubxnst.com/cadence/pkg/metrics"
 )
@@ -111,24 +112,45 @@ func New(cfg *config.Config, logger *slog.Logger, auditor audit.Recorder) (*Serv
 
 // Start runs a backup immediately, then on every interval until ctx is cancelled.
 func (s *Service) Start(ctx context.Context) {
-	metrics.BackupEnabled.Set(1)
+	w := s.AsWorker()
 	go func() {
-		defer metrics.BackupEnabled.Set(0)
-
-		s.runLogged(ctx)
-		ticker := time.NewTicker(s.interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				s.runLogged(ctx)
-			}
-		}
+		_ = w.Run(ctx)
 	}()
+}
+
+// AsWorker adapts the backup scheduler into a first-class worker.Worker so cmd/worker
+// can manage its selection (--worker=backup) and graceful shutdown via WaitGroup (V2-HIGH-15).
+func (s *Service) AsWorker() worker.Worker {
+	return &backupWorker{svc: s}
+}
+
+type backupWorker struct {
+	svc *Service
+}
+
+func (w *backupWorker) Name() string {
+	return "backup"
+}
+
+func (w *backupWorker) Run(ctx context.Context) error {
+	s := w.svc
+	metrics.BackupEnabled.Set(1)
+	defer metrics.BackupEnabled.Set(0)
+
 	s.logger.Info("database backups enabled",
 		slog.String("bucket", s.bucket), slog.Duration("interval", s.interval))
+
+	s.runLogged(ctx)
+	ticker := time.NewTicker(s.interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			s.runLogged(ctx)
+		}
+	}
 }
 
 func (s *Service) runLogged(ctx context.Context) {

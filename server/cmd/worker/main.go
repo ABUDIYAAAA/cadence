@@ -64,7 +64,13 @@ func main() {
 	}
 	defer dbPool.Close()
 
-	auditBroker, err := amqpqueue.NewAMQPBroker(amqpqueue.Config{
+	sharedAMQP, err := amqpqueue.DialAMQPConnection(cfg.RabbitMQURL)
+	if err != nil {
+		log.Fatalf("Failed to connect shared AMQP connection: %v", err)
+	}
+	defer func() { _ = sharedAMQP.Close() }()
+
+	auditBroker, err := amqpqueue.NewAMQPBrokerWithConnection(sharedAMQP, amqpqueue.Config{
 		URL:            cfg.RabbitMQURL,
 		QueueName:      audit.QueueName,
 		DLQName:        audit.DLQName,
@@ -80,7 +86,7 @@ func main() {
 	defer func() { _ = auditBroker.Close() }()
 
 	var mediaUpdaters map[string]media.ImageUpdater
-	mediaBroker, err := amqpqueue.NewAMQPBroker(amqpqueue.Config{
+	mediaBroker, err := amqpqueue.NewAMQPBrokerWithConnection(sharedAMQP, amqpqueue.Config{
 		URL:            cfg.RabbitMQURL,
 		QueueName:      media.QueueName,
 		DLQName:        media.DLQName,
@@ -124,7 +130,7 @@ func main() {
 	}
 	defer func() { _ = mediaBroker.Close() }()
 
-	chatNotifBroker, err := amqpqueue.NewAMQPBroker(amqpqueue.Config{
+	chatNotifBroker, err := amqpqueue.NewAMQPBrokerWithConnection(sharedAMQP, amqpqueue.Config{
 		URL:            cfg.RabbitMQURL,
 		QueueName:      chat.NotificationQueueName,
 		DLQName:        chat.NotificationDLQName,
@@ -139,7 +145,7 @@ func main() {
 	}
 	defer func() { _ = chatNotifBroker.Close() }()
 
-	notifFanoutBroker, err := amqpqueue.NewAMQPBroker(amqpqueue.Config{
+	notifFanoutBroker, err := amqpqueue.NewAMQPBrokerWithConnection(sharedAMQP, amqpqueue.Config{
 		URL:            cfg.RabbitMQURL,
 		QueueName:      notifications.FanoutQueueName,
 		DLQName:        notifications.FanoutDLQName,
@@ -163,7 +169,7 @@ func main() {
 
 	var cfSyncBroker amqpqueue.Broker
 	if cfg.CanvasFlowEnabled() {
-		cfSyncBroker, err = amqpqueue.NewAMQPBroker(amqpqueue.Config{
+		cfSyncBroker, err = amqpqueue.NewAMQPBrokerWithConnection(sharedAMQP, amqpqueue.Config{
 			URL:            cfg.RabbitMQURL,
 			QueueName:      canvasflow.SyncQueueName,
 			DLQName:        canvasflow.SyncDLQName,
@@ -257,6 +263,10 @@ func main() {
 	}
 	reg.Register(autoArchiveWorker)
 
+	notifService := notifications.NewService(notifications.NewRepository(dbPool), notifPublisher, appLogger).
+		WithOutbox(outboxWriter).
+		WithMemberChecker(festsRepo.IsMemberUser)
+
 	if cfg.CanvasFlowEnabled() && cfSyncBroker != nil {
 		_, cfSvc := bootstrap.NewCanvasFlowService(
 			cfg,
@@ -266,6 +276,7 @@ func main() {
 			festsRepo,
 			festsService,
 			eventsRepo,
+			notifService,
 			appLogger,
 		)
 		if cfSvc.IsConfigured() {
@@ -280,12 +291,11 @@ func main() {
 		}
 	}
 
-	notifService := notifications.NewService(notifications.NewRepository(dbPool), notifPublisher, appLogger).WithMemberChecker(festsRepo.IsMemberUser)
-	notifService.StartDeadlineReminderWorker(ctx, 15*time.Minute)
+	reg.Register(notifService.NewDeadlineReminderWorker(15 * time.Minute))
 	if backupService, bErr := backup.New(cfg, appLogger, auditRecorder); bErr != nil {
 		appLogger.Warn("database backup disabled", slog.Any("error", bErr))
 	} else if backupService != nil {
-		backupService.WithRedisLock(redisClient).Start(ctx)
+		reg.Register(backupService.WithRedisLock(redisClient).AsWorker())
 	}
 	reg.Register(notifications.NewWorker(notifFanoutBroker, notifService, concurrency, appLogger))
 	reg.Register(chat.NewWorker(

@@ -20,7 +20,8 @@ import (
 )
 
 // NewCanvasFlowService constructs the canonical canvasflow repository & service with all
-// AutoSyncHooks wired through fests and events so API and worker processes behave identically.
+// AutoSyncHooks and notification hooks wired through fests, events, and notifications so
+// API and worker processes behave identically (V2-HIGH-05).
 func NewCanvasFlowService(
 	cfg *config.Config,
 	dbPool *pgxpool.Pool,
@@ -29,6 +30,7 @@ func NewCanvasFlowService(
 	festsRepo *fests.Repository,
 	festsService *fests.Service,
 	eventsRepo *events.Repository,
+	notifService *notifications.Service,
 	appLogger *slog.Logger,
 ) (*canvasflow.Repository, *canvasflow.Service) {
 	cfRepo := canvasflow.NewRepository(dbPool, outboxWriter)
@@ -195,7 +197,94 @@ func NewCanvasFlowService(
 	if outboxWriter != nil {
 		cfService.WithAuditor(audit.NewOutboxRecorder(outboxWriter))
 	}
+	if notifService != nil {
+		wireCanvasFlowNotificationHooks(cfService, dbPool, festsRepo, notifService, appLogger)
+	}
 	return cfRepo, cfService
+}
+
+func wireCanvasFlowNotificationHooks(
+	cfService *canvasflow.Service,
+	dbPool *pgxpool.Pool,
+	festsRepo *fests.Repository,
+	notifService *notifications.Service,
+	appLogger *slog.Logger,
+) {
+	if appLogger == nil {
+		appLogger = slog.Default()
+	}
+	cfService.WithNotificationHooks(
+		func(notifyCtx context.Context, connectionID string) {
+			if dbPool == nil {
+				return
+			}
+			var festID, festSlug, festName, ownerUserID string
+			err := dbPool.QueryRow(notifyCtx, `
+				SELECT c.fest_id::text, f.slug, f.name, COALESCE(c.owner_user_id::text, f.owner_id::text, '')
+				FROM canvasflow_connections c
+				JOIN fests f ON f.id = c.fest_id
+				WHERE c.id = $1::uuid AND c.fest_id IS NOT NULL
+			`, connectionID).Scan(&festID, &festSlug, &festName, &ownerUserID)
+			if err != nil {
+				appLogger.Warn("failed to load canvasflow connection for needs_reconnect notification",
+					slog.String("connection_id", connectionID),
+					slog.Any("error", err),
+				)
+				return
+			}
+			if ownerUserID == "" {
+				return
+			}
+			meta := notifications.CanvasFlowAlertMetadata{
+				Kind:         "needs_reconnect",
+				FestSlug:     festSlug,
+				FestName:     festName,
+				ConnectionID: connectionID,
+			}
+			title, body := notifications.FormatCanvasFlowAlert(meta)
+			if err := notifService.EnqueueFanout(notifyCtx, festID, notifications.TypeCanvasFlowAlert, []string{ownerUserID}, title, body, meta); err != nil {
+				appLogger.Warn("failed to enqueue canvasflow needs_reconnect notification", slog.String("connection_id", connectionID), slog.Any("error", err))
+			}
+		},
+		func(notifyCtx context.Context, festID string, eventID *string, formID, formTitle, actorID string, respondentUserID *string, status, detail string) {
+			slug, _ := festsRepo.GetSlugByID(notifyCtx, festID)
+			evID := ""
+			if eventID != nil {
+				evID = *eventID
+			}
+			if status == canvasflow.SyncStatusFailed {
+				if actorID == "" {
+					return
+				}
+				meta := notifications.CanvasFlowAlertMetadata{
+					Kind:      "sync_failed",
+					FestSlug:  slug,
+					FormID:    formID,
+					FormTitle: formTitle,
+					EventID:   evID,
+					Message:   detail,
+				}
+				title, body := notifications.FormatCanvasFlowAlert(meta)
+				if err := notifService.EnqueueFanout(notifyCtx, festID, notifications.TypeCanvasFlowAlert, []string{actorID}, title, body, meta); err != nil {
+					appLogger.Warn("failed to enqueue canvasflow sync_failed notification", slog.String("form_id", formID), slog.Any("error", err))
+				}
+				return
+			}
+			if status == canvasflow.SyncStatusSynced && respondentUserID != nil && *respondentUserID != "" {
+				meta := notifications.CanvasFlowAlertMetadata{
+					Kind:      "auto_registered",
+					FestSlug:  slug,
+					FormID:    formID,
+					FormTitle: formTitle,
+					EventID:   evID,
+				}
+				title, body := notifications.FormatCanvasFlowAlert(meta)
+				if err := notifService.EnqueueFanout(notifyCtx, festID, notifications.TypeCanvasFlowAlert, []string{*respondentUserID}, title, body, meta); err != nil {
+					appLogger.Warn("failed to enqueue canvasflow auto_registered notification", slog.String("form_id", formID), slog.Any("error", err))
+				}
+			}
+		},
+	)
 }
 
 func wireCanvasFlow(
@@ -209,70 +298,6 @@ func wireCanvasFlow(
 	notifService *notifications.Service,
 	appLogger *slog.Logger,
 ) (*canvasflow.Repository, *canvasflow.Handler) {
-	cfRepo, cfService := NewCanvasFlowService(cfg, dbPool, outboxWriter, redisClient, festsRepo, festsService, eventsRepo, appLogger)
-	if notifService != nil {
-		cfService.WithNotificationHooks(
-			func(notifyCtx context.Context, connectionID string) {
-				var festID, festSlug, festName, ownerUserID string
-				err := dbPool.QueryRow(notifyCtx, `
-					SELECT c.fest_id::text, f.slug, f.name, COALESCE(c.connected_by::text, f.owner_id::text, '')
-					FROM canvasflow_connections c
-					JOIN fests f ON f.id = c.fest_id
-					WHERE c.id = $1::uuid AND c.fest_id IS NOT NULL
-				`, connectionID).Scan(&festID, &festSlug, &festName, &ownerUserID)
-				if err != nil || ownerUserID == "" {
-					return
-				}
-				meta := notifications.CanvasFlowAlertMetadata{
-					Kind:         "needs_reconnect",
-					FestSlug:     festSlug,
-					FestName:     festName,
-					ConnectionID: connectionID,
-				}
-				title, body := notifications.FormatCanvasFlowAlert(meta)
-				if err := notifService.EnqueueFanout(notifyCtx, festID, notifications.TypeCanvasFlowAlert, []string{ownerUserID}, title, body, meta); err != nil {
-					appLogger.Warn("failed to enqueue canvasflow needs_reconnect notification", slog.String("connection_id", connectionID), slog.Any("error", err))
-				}
-			},
-			func(notifyCtx context.Context, festID string, eventID *string, formID, formTitle, actorID string, respondentUserID *string, status, detail string) {
-				slug, _ := festsRepo.GetSlugByID(notifyCtx, festID)
-				evID := ""
-				if eventID != nil {
-					evID = *eventID
-				}
-				if status == canvasflow.SyncStatusFailed {
-					if actorID == "" {
-						return
-					}
-					meta := notifications.CanvasFlowAlertMetadata{
-						Kind:      "sync_failed",
-						FestSlug:  slug,
-						FormID:    formID,
-						FormTitle: formTitle,
-						EventID:   evID,
-						Message:   detail,
-					}
-					title, body := notifications.FormatCanvasFlowAlert(meta)
-					if err := notifService.EnqueueFanout(notifyCtx, festID, notifications.TypeCanvasFlowAlert, []string{actorID}, title, body, meta); err != nil {
-						appLogger.Warn("failed to enqueue canvasflow sync_failed notification", slog.String("form_id", formID), slog.Any("error", err))
-					}
-					return
-				}
-				if status == canvasflow.SyncStatusSynced && respondentUserID != nil && *respondentUserID != "" {
-					meta := notifications.CanvasFlowAlertMetadata{
-						Kind:      "auto_registered",
-						FestSlug:  slug,
-						FormID:    formID,
-						FormTitle: formTitle,
-						EventID:   evID,
-					}
-					title, body := notifications.FormatCanvasFlowAlert(meta)
-					if err := notifService.EnqueueFanout(notifyCtx, festID, notifications.TypeCanvasFlowAlert, []string{*respondentUserID}, title, body, meta); err != nil {
-						appLogger.Warn("failed to enqueue canvasflow auto_registered notification", slog.String("form_id", formID), slog.Any("error", err))
-					}
-				}
-			},
-		)
-	}
+	cfRepo, cfService := NewCanvasFlowService(cfg, dbPool, outboxWriter, redisClient, festsRepo, festsService, eventsRepo, notifService, appLogger)
 	return cfRepo, canvasflow.NewHandler(cfService, cfg.FrontendURL)
 }

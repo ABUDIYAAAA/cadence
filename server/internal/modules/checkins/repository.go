@@ -105,7 +105,7 @@ func (r *Repository) ListAvailableSelfCheckinGates(ctx context.Context, festID, 
 		       cr.checked_in_at
 		FROM checkin_gates g
 		LEFT JOIN checkin_gates p ON p.id = g.requires_gate_id
-		LEFT JOIN checkin_records cr ON cr.gate_id = g.id AND cr.user_id = $2::uuid
+		LEFT JOIN checkin_records cr ON cr.gate_id = g.id AND cr.user_id = $2::uuid AND cr.reversed_at IS NULL
 		WHERE g.fest_id = $1::uuid
 		  AND g.allow_self_checkin = TRUE
 		  AND g.is_active = TRUE
@@ -377,7 +377,7 @@ func recordSingleCheckinTx(ctx context.Context, tx pgx.Tx, festID, gateID, userI
 	err := tx.QueryRow(ctx, `
 		INSERT INTO checkin_records (fest_id, gate_id, user_id, member_id, team_id, method, scanned_by)
 		VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7)
-		ON CONFLICT (gate_id, user_id) DO NOTHING
+		ON CONFLICT (gate_id, user_id) WHERE reversed_at IS NULL DO NOTHING
 		RETURNING checked_in_at
 	`, festID, gateID, userID, memberID, teamID, method, scannedBy).Scan(&checkedAt)
 	if err == nil {
@@ -387,7 +387,7 @@ func recordSingleCheckinTx(ctx context.Context, tx pgx.Tx, festID, gateID, userI
 		if err := tx.QueryRow(ctx, `
 			SELECT checked_in_at
 			FROM checkin_records
-			WHERE gate_id = $1::uuid AND user_id = $2::uuid
+			WHERE gate_id = $1::uuid AND user_id = $2::uuid AND reversed_at IS NULL
 		`, gateID, userID).Scan(&checkedAt); err != nil {
 			return nil, fmt.Errorf("load existing checkin: %w", err)
 		}
@@ -432,7 +432,7 @@ func (r *Repository) ListRecords(ctx context.Context, festID, gateID, search str
 		JOIN users u ON u.id = cr.user_id
 		LEFT JOIN event_teams t ON t.id = cr.team_id
 		LEFT JOIN users sc ON sc.id = cr.scanned_by
-		WHERE cr.fest_id = $1::uuid AND cr.gate_id = $2::uuid
+		WHERE cr.fest_id = $1::uuid AND cr.gate_id = $2::uuid AND cr.reversed_at IS NULL
 		  AND ($3 = '' OR LOWER(u.name) LIKE '%' || LOWER($3) || '%' OR LOWER(u.email) LIKE '%' || LOWER($3) || '%' OR LOWER(COALESCE(t.name, '')) LIKE '%' || LOWER($3) || '%')
 		ORDER BY cr.checked_in_at DESC
 		LIMIT $4 OFFSET $5
@@ -506,7 +506,7 @@ func (r *Repository) OpenRecordsExport(ctx context.Context, festID, gateID strin
 		JOIN users u ON u.id = cr.user_id
 		LEFT JOIN event_teams t ON t.id = cr.team_id
 		LEFT JOIN users sc ON sc.id = cr.scanned_by
-		WHERE cr.fest_id = $1::uuid AND cr.gate_id = $2::uuid
+		WHERE cr.fest_id = $1::uuid AND cr.gate_id = $2::uuid AND cr.reversed_at IS NULL
 		ORDER BY cr.checked_in_at DESC
 	`
 	rows, err := r.db.Query(ctx, q, festID, gateID)
@@ -552,7 +552,7 @@ func (r *Repository) GetFestAnalytics(ctx context.Context, festID string) (*Fest
 		       COUNT(cr.id)::int,
 		       COUNT(DISTINCT cr.team_id)::int
 		FROM checkin_gates g
-		LEFT JOIN checkin_records cr ON cr.gate_id = g.id
+		LEFT JOIN checkin_records cr ON cr.gate_id = g.id AND cr.reversed_at IS NULL
 		WHERE g.fest_id = $1::uuid
 		GROUP BY g.id
 		ORDER BY g.created_at ASC
@@ -651,7 +651,7 @@ func (r *Repository) GetGateAnalytics(ctx context.Context, gate *Gate) (*GateAna
 	hourRows, err := r.db.Query(ctx, `
 		SELECT date_trunc('hour', checked_in_at) AS bucket, COUNT(*)::int
 		FROM checkin_records
-		WHERE gate_id = $1::uuid
+		WHERE gate_id = $1::uuid AND reversed_at IS NULL
 		GROUP BY bucket
 		ORDER BY bucket ASC
 	`, gate.ID)

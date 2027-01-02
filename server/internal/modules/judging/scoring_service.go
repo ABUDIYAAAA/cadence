@@ -660,6 +660,9 @@ func (s *Service) StartScoringEntry(ctx context.Context, festSlug, eventSlug, ro
 	if err != nil {
 		return nil, err
 	}
+	if panelEntry.QueueStatus == QueueStatusDisqualified {
+		return nil, ErrInvalidQueueStatus
+	}
 	if panelEntry.ScoresLocked {
 		return nil, ErrScoresLocked
 	}
@@ -703,6 +706,9 @@ func (s *Service) SubmitScorecard(ctx context.Context, festSlug, eventSlug, roun
 	panelEntry, err := s.repo.GetPanelEntryByID(ctx, roundID, panelID, entryID)
 	if err != nil {
 		return nil, err
+	}
+	if panelEntry.QueueStatus == QueueStatusDisqualified {
+		return nil, ErrInvalidQueueStatus
 	}
 	if panelEntry.ScoresLocked {
 		return nil, ErrScoresLocked

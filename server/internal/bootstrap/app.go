@@ -258,8 +258,8 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	})
 
 	// v3 Auth module (Kael for identity, Cadence-owned JWT + refresh tokens, minimal users: id, email, name)
-	tokenVersionStore := auth.NewTokenVersionStore(redisClient)
 	authRepo := auth.NewRepository(dbPool)
+	tokenVersionStore := auth.NewTokenVersionStore(redisClient).WithDBLookup(authRepo.GetTokenVersion)
 	authService := auth.NewService(authRepo, kaelClient, cfg).
 		WithLogger(appLogger).
 		WithAuditor(auditRecorder).
@@ -370,7 +370,8 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	chatHandler := chat.NewHandler(chatService)
 
 	// Wire active WebSocket revocation hooks (AUD-015) and chat permission cache invalidation across auth, fests, and events.
-	authService.WithUserDisconnectHook(wsHub.DisconnectUser)
+	authService.WithUserDisconnectHook(wsHub.DisconnectUser).
+		WithUserDeviceDisconnectHook(wsHub.DisconnectUserDevice)
 	festsService.WithMemberRemovedHook(func(revokeCtx context.Context, festID, userID string) {
 		chatRepo.InvalidateAllUserPermCache(revokeCtx, userID)
 		wsHub.RevokeUserFest(revokeCtx, userID, festID)

@@ -293,3 +293,31 @@ func TestHubRevokeUserFest_IsolatesOtherFests(t *testing.T) {
 		t.Fatalf("expected user-b to receive 1 original + 1 unsubscribed frame (2 total), got %d", len(cB.send))
 	}
 }
+
+type fakePresenceStore struct {
+	removed []string
+}
+
+func (f *fakePresenceStore) SetNodeCount(context.Context, string, string, int) error { return nil }
+func (f *fakePresenceStore) TotalCount(context.Context, string) (int, error)         { return 0, nil }
+func (f *fakePresenceStore) RemoveNode(_ context.Context, topic, _ string) error {
+	f.removed = append(f.removed, topic)
+	return nil
+}
+
+func TestHubShutdown_RemovesNodePresence(t *testing.T) {
+	ps := &fakePresenceStore{}
+	hub := NewHub(HubConfig{MaxConns: 10, MaxConnsPerUser: 3}, nil).WithPresenceStore(ps)
+	c := &Client{hub: hub, userID: "user-1", send: make(chan []byte, 4), closed: make(chan struct{}), topics: make(map[string]struct{})}
+	if err := hub.Register(c); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = hub.Subscribe(c, "fest:f1")
+	_, _ = hub.Subscribe(c, "chat:ch1")
+
+	hub.Shutdown(context.Background())
+
+	if len(ps.removed) != 1 || ps.removed[0] != "fest:f1" {
+		t.Fatalf("expected RemoveNode called for fest:f1 only, got %+v", ps.removed)
+	}
+}

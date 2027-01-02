@@ -65,7 +65,7 @@ func (r *Repository) CreateTask(
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
 		RETURNING id, fest_id, title, description, status, priority, deadline,
 		          linked_type, linked_id, department_id::text, budget_type, budget_amount, actual_amount,
-		          completed_at, completed_by, created_by, created_at, updated_at
+		          completed_at, completed_by, COALESCE(created_by::text, ''), created_at, updated_at
 	`,
 		fest.ID, t.Title, t.Description, t.Status, t.Priority, t.Deadline,
 		t.LinkedType, t.LinkedID, t.DepartmentID, t.BudgetType, t.BudgetAmount, t.ActualAmount,
@@ -134,7 +134,7 @@ func (r *Repository) GetTaskByID(ctx context.Context, festID, taskID string) (*T
 	err = tx.QueryRow(ctx, `
 		SELECT id, fest_id, title, description, status, priority, deadline,
 		       linked_type, linked_id, department_id::text, budget_type, budget_amount, actual_amount,
-		       completed_at, completed_by, created_by, created_at, updated_at
+		       completed_at, completed_by, COALESCE(created_by::text, ''), created_at, updated_at
 		FROM fest_tasks
 		WHERE id = $1 AND fest_id = $2
 	`, taskID, festID).Scan(
@@ -217,7 +217,7 @@ func (r *Repository) ListTasks(ctx context.Context, festID string, f ListFilter)
 	q := fmt.Sprintf(`
 		SELECT t.id, t.fest_id, t.title, t.description, t.status, t.priority, t.deadline,
 		       t.linked_type, t.linked_id, t.department_id::text, t.budget_type, t.budget_amount, t.actual_amount,
-		       t.completed_at, t.completed_by, t.created_by, t.created_at, t.updated_at
+		       t.completed_at, t.completed_by, COALESCE(t.created_by::text, ''), t.created_at, t.updated_at
 		FROM fest_tasks t
 		WHERE %s
 		ORDER BY (t.status = 'done') ASC, t.deadline ASC NULLS LAST, t.created_at DESC
@@ -321,7 +321,7 @@ func (r *Repository) UpdateTask(
 		WHERE id = $1 AND fest_id = $2
 		RETURNING id, fest_id, title, description, status, priority, deadline,
 		          linked_type, linked_id, department_id::text, budget_type, budget_amount, actual_amount,
-		          completed_at, completed_by, created_by, created_at, updated_at
+		          completed_at, completed_by, COALESCE(created_by::text, ''), created_at, updated_at
 	`,
 		t.ID, fest.ID, t.Title, t.Description, t.Status, t.Priority, t.Deadline,
 		t.LinkedType, t.LinkedID, t.DepartmentID, t.BudgetType, t.BudgetAmount, t.ActualAmount,
@@ -407,7 +407,7 @@ func (r *Repository) ToggleTask(ctx context.Context, fest *fests.Fest, taskID, a
 		WHERE id = $1 AND fest_id = $2
 		RETURNING id, fest_id, title, description, status, priority, deadline,
 		          linked_type, linked_id, department_id::text, budget_type, budget_amount, actual_amount,
-		          completed_at, completed_by, created_by, created_at, updated_at
+		          completed_at, completed_by, COALESCE(created_by::text, ''), created_at, updated_at
 	`, taskID, fest.ID, newStatus, completedAt, completedBy).Scan(
 		&out.ID, &out.FestID, &out.Title, &out.Description, &out.Status, &out.Priority, &out.Deadline,
 		&out.LinkedType, &out.LinkedID, &out.DepartmentID, &out.BudgetType, &out.BudgetAmount, &out.ActualAmount,
@@ -706,7 +706,7 @@ func (r *Repository) UpdateTaskFinance(ctx context.Context, festID, taskID strin
 		WHERE id = $1 AND fest_id = $2
 		RETURNING id, fest_id, title, description, status, priority, deadline,
 		          linked_type, linked_id, department_id::text, budget_type, budget_amount, actual_amount,
-		          completed_at, completed_by, created_by, created_at, updated_at
+		          completed_at, completed_by, COALESCE(created_by::text, ''), created_at, updated_at
 	`, taskID, festID, actualAmount).Scan(
 		&out.ID, &out.FestID, &out.Title, &out.Description, &out.Status, &out.Priority, &out.Deadline,
 		&out.LinkedType, &out.LinkedID, &out.DepartmentID, &out.BudgetType, &out.BudgetAmount, &out.ActualAmount,

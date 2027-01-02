@@ -92,13 +92,15 @@ const (
 	controlActionRevokeFest   = "revoke_fest"
 	controlActionRevokeAll    = "revoke_topic_all"
 	controlActionDisconn      = "disconnect_user"
+	controlActionDisconnDev   = "disconnect_user_device"
 )
 
 type controlMessage struct {
-	Action string `json:"action"`
-	UserID string `json:"user_id"`
-	Topic  string `json:"topic,omitempty"`
-	FestID string `json:"fest_id,omitempty"`
+	Action   string `json:"action"`
+	UserID   string `json:"user_id"`
+	DeviceID string `json:"device_id,omitempty"`
+	Topic    string `json:"topic,omitempty"`
+	FestID   string `json:"fest_id,omitempty"`
 }
 
 // WithPresenceStore attaches a cross-node PresenceStore (e.g. RedisPresenceStore)
@@ -110,7 +112,8 @@ func (h *Hub) WithPresenceStore(store PresenceStore) *Hub {
 	return h
 }
 
-// StartBroker starts listening for cross-node Pub/Sub messages until ctx is cancelled.
+// StartBroker starts listening for cross-node Pub/Sub messages and refreshes per-node
+// presence heartbeats every 30s until ctx is cancelled (V2-HIGH-16).
 func (h *Hub) StartBroker(ctx context.Context) {
 	go h.broker.Run(ctx, func(topic string, payload []byte) {
 		if topic == controlTopic {
@@ -119,6 +122,46 @@ func (h *Hub) StartBroker(ctx context.Context) {
 		}
 		h.publishLocal(topic, payload)
 	})
+	go h.runPresenceHeartbeat(ctx)
+}
+
+func (h *Hub) runPresenceHeartbeat(ctx context.Context) {
+	ticker := time.NewTicker(presenceHeartbeatInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			h.refreshPresenceOnce(ctx)
+		}
+	}
+}
+
+func (h *Hub) refreshPresenceOnce(ctx context.Context) {
+	h.mu.RLock()
+	if h.closed || h.presence == nil {
+		h.mu.RUnlock()
+		return
+	}
+	ps := h.presence
+	nodeID := h.nodeID
+	counts := make(map[string]int)
+	for topic, members := range h.topics {
+		if strings.HasPrefix(topic, "fest:") && len(members) > 0 {
+			counts[topic] = h.uniqueUserCountLocked(topic)
+		}
+	}
+	h.mu.RUnlock()
+
+	for topic, count := range counts {
+		if count <= 0 {
+			continue
+		}
+		pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		_ = ps.SetNodeCount(pCtx, topic, nodeID, count)
+		cancel()
+	}
 }
 
 func (h *Hub) handleControlMessage(payload []byte) {
@@ -137,6 +180,8 @@ func (h *Hub) handleControlMessage(payload []byte) {
 		h.revokeTopicAllLocal(msg.Topic)
 	case controlActionDisconn:
 		h.disconnectUserLocal(msg.UserID)
+	case controlActionDisconnDev:
+		h.disconnectUserDeviceLocal(msg.UserID, msg.DeviceID)
 	}
 }
 
@@ -450,6 +495,54 @@ func (h *Hub) Unregister(c *Client) {
 	}
 }
 
+// DisconnectUserDevice immediately closes active WebSocket connections belonging to (userID, deviceID)
+// locally and broadcasts the disconnect to peer nodes via the broker (single-device logout/session revoke).
+func (h *Hub) DisconnectUserDevice(ctx context.Context, userID, deviceID string) {
+	if userID == "" || deviceID == "" {
+		return
+	}
+	h.disconnectUserDeviceLocal(userID, deviceID)
+	if h.broker != nil {
+		if raw, err := json.Marshal(controlMessage{
+			Action:   controlActionDisconnDev,
+			UserID:   userID,
+			DeviceID: deviceID,
+		}); err == nil {
+			_ = h.broker.Publish(ctx, controlTopic, raw)
+		}
+	}
+}
+
+func (h *Hub) disconnectUserDeviceLocal(userID, deviceID string) {
+	var targets []*Client
+	var affectedFestTopics []string
+
+	h.mu.Lock()
+	if userConns := h.byUser[userID]; len(userConns) > 0 {
+		for _, c := range userConns {
+			if c.deviceID == deviceID {
+				targets = append(targets, c)
+			}
+		}
+		for _, c := range targets {
+			affectedFestTopics = append(affectedFestTopics, h.removeClientLocked(c)...)
+		}
+	}
+	active := len(h.clients)
+	h.mu.Unlock()
+
+	if len(targets) == 0 {
+		return
+	}
+	metrics.WSActiveConnections.Set(float64(active))
+	for _, c := range targets {
+		c.closeSlowOrEvicted(websocket.ClosePolicyViolation, "session revoked")
+	}
+	for _, topic := range affectedFestTopics {
+		h.schedulePresenceBroadcast(topic)
+	}
+}
+
 func (h *Hub) removeClientLocked(c *Client) []string {
 	delete(h.clients, c)
 
@@ -670,8 +763,9 @@ func (h *Hub) ActiveConnections() int {
 	return len(h.clients)
 }
 
-// Shutdown cleanly closes all active WebSocket connections with CloseGoingAway.
-func (h *Hub) Shutdown(_ context.Context) {
+// Shutdown cleanly closes all active WebSocket connections with CloseGoingAway
+// and removes this node's presence entries from the PresenceStore (V2-HIGH-16).
+func (h *Hub) Shutdown(ctx context.Context) {
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
@@ -682,6 +776,14 @@ func (h *Hub) Shutdown(_ context.Context) {
 		t.Stop()
 		delete(h.presenceTimers, k)
 	}
+	ps := h.presence
+	nodeID := h.nodeID
+	festTopics := make([]string, 0)
+	for topic := range h.topics {
+		if strings.HasPrefix(topic, "fest:") {
+			festTopics = append(festTopics, topic)
+		}
+	}
 	clients := make([]*Client, 0, len(h.clients))
 	for c := range h.clients {
 		clients = append(clients, c)
@@ -690,6 +792,18 @@ func (h *Hub) Shutdown(_ context.Context) {
 	h.byUser = make(map[string][]*Client)
 	h.topics = make(map[string]map[*Client]struct{})
 	h.mu.Unlock()
+
+	if ps != nil && len(festTopics) > 0 {
+		rmCtx := ctx
+		if rmCtx == nil {
+			rmCtx = context.Background()
+		}
+		rmCtx, cancel := context.WithTimeout(rmCtx, 3*time.Second)
+		defer cancel()
+		for _, topic := range festTopics {
+			_ = ps.RemoveNode(rmCtx, topic, nodeID)
+		}
+	}
 
 	metrics.WSActiveConnections.Set(0)
 	for _, c := range clients {

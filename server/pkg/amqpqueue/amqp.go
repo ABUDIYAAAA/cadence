@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"sync"
 	"time"
 
@@ -12,15 +13,92 @@ import (
 	amqp "github.com/rabbitmq/amqp091-go"
 )
 
+const defaultDialTimeout = 5 * time.Second
+
+func dialAMQP(url string) (*amqp.Connection, error) {
+	dialer := &net.Dialer{Timeout: defaultDialTimeout}
+	return amqp.DialConfig(url, amqp.Config{
+		Dial: dialer.Dial,
+	})
+}
+
+// AMQPConnection manages a single shared, auto-reconnecting TCP connection to RabbitMQ
+// so multiple per-queue AMQPBrokers multiplex lightweight channels over 1 connection (V2-HIGH-15).
+type AMQPConnection struct {
+	url    string
+	mu     sync.RWMutex
+	conn   *amqp.Connection
+	closed bool
+}
+
+// DialAMQPConnection opens a shared RabbitMQ connection with a 5s dial timeout.
+func DialAMQPConnection(url string) (*AMQPConnection, error) {
+	if url == "" {
+		return nil, errors.New("amqpqueue: RabbitMQ URL is required")
+	}
+	conn, err := dialAMQP(url)
+	if err != nil {
+		return nil, fmt.Errorf("connect rabbitmq: %w", err)
+	}
+	return &AMQPConnection{url: url, conn: conn}, nil
+}
+
+// EnsureConnection returns the open shared AMQP connection, re-dialing if closed.
+func (c *AMQPConnection) EnsureConnection() (*amqp.Connection, error) {
+	c.mu.RLock()
+	if c.closed {
+		c.mu.RUnlock()
+		return nil, ErrBrokerClosed
+	}
+	if c.conn != nil && !c.conn.IsClosed() {
+		conn := c.conn
+		c.mu.RUnlock()
+		return conn, nil
+	}
+	c.mu.RUnlock()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil, ErrBrokerClosed
+	}
+	if c.conn != nil && !c.conn.IsClosed() {
+		return c.conn, nil
+	}
+	conn, err := dialAMQP(c.url)
+	if err != nil {
+		return nil, fmt.Errorf("reconnect rabbitmq: %w", err)
+	}
+	c.conn = conn
+	return conn, nil
+}
+
+// Close closes the underlying shared AMQP connection.
+func (c *AMQPConnection) Close() error {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	c.closed = true
+	conn := c.conn
+	c.conn = nil
+	c.mu.Unlock()
+	if conn != nil && !conn.IsClosed() {
+		return conn.Close()
+	}
+	return nil
+}
+
 // AMQPBroker is a resilient RabbitMQ publisher and reconnecting consumer pool.
 // It owns connection/channel recovery for both publishers and consumers,
 // publisher confirms, bounded retries, and optional DLQ routing.
 type AMQPBroker struct {
 	cfg Config
 
-	connMu sync.RWMutex
-	conn   *amqp.Connection
-	closed bool
+	sharedConn *AMQPConnection
+	connMu     sync.RWMutex
+	conn       *amqp.Connection
+	closed     bool
 
 	pubMu sync.Mutex
 	pubCh *amqp.Channel
@@ -39,7 +117,7 @@ func NewAMQPBroker(cfg Config) (*AMQPBroker, error) {
 		return nil, errors.New("amqpqueue: queue name is required")
 	}
 
-	conn, err := amqp.Dial(cfg.URL)
+	conn, err := dialAMQP(cfg.URL)
 	if err != nil {
 		return nil, fmt.Errorf("connect rabbitmq (%s): %w", cfg.QueueName, err)
 	}
@@ -54,6 +132,31 @@ func NewAMQPBroker(cfg Config) (*AMQPBroker, error) {
 		cfg:   cfg,
 		conn:  conn,
 		pubCh: pubCh,
+	}, nil
+}
+
+// NewAMQPBrokerWithConnection attaches a per-queue broker channel onto an existing shared AMQPConnection.
+// Closing this broker only closes its own publish channel; callers own closing the shared connection.
+func NewAMQPBrokerWithConnection(shared *AMQPConnection, cfg Config) (*AMQPBroker, error) {
+	if shared == nil {
+		return nil, errors.New("amqpqueue: shared connection is required")
+	}
+	cfg = cfg.withDefaults()
+	if cfg.QueueName == "" {
+		return nil, errors.New("amqpqueue: queue name is required")
+	}
+	conn, err := shared.EnsureConnection()
+	if err != nil {
+		return nil, fmt.Errorf("acquire shared rabbitmq conn (%s): %w", cfg.QueueName, err)
+	}
+	pubCh, err := openPublishChannel(conn, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &AMQPBroker{
+		cfg:        cfg,
+		sharedConn: shared,
+		pubCh:      pubCh,
 	}, nil
 }
 
@@ -89,6 +192,16 @@ func declareTopology(ch *amqp.Channel, cfg Config) error {
 // Serialized under connMu so concurrent publishers and reconnecting consumers
 // share a single healthy connection instead of dialing redundantly.
 func (b *AMQPBroker) ensureConnection() (*amqp.Connection, error) {
+	if b.sharedConn != nil {
+		b.connMu.RLock()
+		closed := b.closed
+		b.connMu.RUnlock()
+		if closed {
+			return nil, ErrBrokerClosed
+		}
+		return b.sharedConn.EnsureConnection()
+	}
+
 	b.connMu.RLock()
 	if b.closed {
 		b.connMu.RUnlock()
@@ -114,7 +227,7 @@ func (b *AMQPBroker) ensureConnection() (*amqp.Connection, error) {
 		return nil, errors.New("rabbitmq connection closed")
 	}
 
-	conn, err := amqp.Dial(b.cfg.URL)
+	conn, err := dialAMQP(b.cfg.URL)
 	if err != nil {
 		return nil, fmt.Errorf("reconnect rabbitmq (%s): %w", b.cfg.QueueName, err)
 	}
@@ -357,6 +470,16 @@ func (b *AMQPBroker) handleDelivery(ctx context.Context, ch *amqp.Channel, deliv
 		return
 	}
 
+	// On graceful shutdown, requeue in-flight deliveries without burning retry attempts (V2-HIGH-15).
+	if ctx.Err() != nil {
+		b.cfg.Logger.Info("Requeueing in-flight delivery due to shutdown context cancellation",
+			slog.String("queue", b.cfg.QueueName),
+			slog.Int("attempt", attempt),
+		)
+		_ = delivery.Nack(false, true)
+		return
+	}
+
 	permanent := IsPermanent(err)
 	if permanent || attempt >= b.cfg.MaxRetries {
 		if b.cfg.DLQName != "" {
@@ -448,6 +571,14 @@ func (b *AMQPBroker) invokeTerminalFailure(msg Delivery, err error, permanent bo
 	if b.cfg.OnTerminalFailure == nil {
 		return
 	}
+	defer func() {
+		if r := recover(); r != nil {
+			b.cfg.Logger.Error("panic in OnTerminalFailure callback",
+				slog.String("queue", b.cfg.QueueName),
+				slog.Any("panic", r),
+			)
+		}
+	}()
 	cbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	b.cfg.OnTerminalFailure(cbCtx, msg, err, permanent)
@@ -519,11 +650,23 @@ func (b *AMQPBroker) IsHealthy() bool {
 		return false
 	}
 	b.connMu.RLock()
-	defer b.connMu.RUnlock()
-	return !b.closed && b.conn != nil && !b.conn.IsClosed()
+	closed := b.closed
+	conn := b.conn
+	b.connMu.RUnlock()
+	if closed {
+		return false
+	}
+	if b.sharedConn != nil {
+		b.sharedConn.mu.RLock()
+		sClosed := b.sharedConn.closed
+		sConn := b.sharedConn.conn
+		b.sharedConn.mu.RUnlock()
+		return !sClosed && sConn != nil && !sConn.IsClosed()
+	}
+	return conn != nil && !conn.IsClosed()
 }
 
-// Close closes the publish channel and underlying AMQP connection.
+// Close closes the publish channel and (when unshared) the underlying AMQP connection.
 func (b *AMQPBroker) Close() error {
 	if b == nil {
 		return nil
@@ -538,6 +681,7 @@ func (b *AMQPBroker) Close() error {
 	b.closed = true
 	conn := b.conn
 	b.conn = nil
+	shared := b.sharedConn
 	b.connMu.Unlock()
 
 	var errs []error
@@ -546,7 +690,7 @@ func (b *AMQPBroker) Close() error {
 			errs = append(errs, err)
 		}
 	}
-	if conn != nil && !conn.IsClosed() {
+	if shared == nil && conn != nil && !conn.IsClosed() {
 		if err := conn.Close(); err != nil {
 			errs = append(errs, err)
 		}

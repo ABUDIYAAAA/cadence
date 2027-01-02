@@ -114,7 +114,7 @@ func (r *Repository) ListTasksForCalendar(
 
 	schedQ := fmt.Sprintf(`
 		SELECT t.id, t.fest_id, t.title, t.description, t.status, t.priority, t.deadline,
-		       t.linked_type, t.linked_id, t.completed_at, t.completed_by, t.created_by, t.created_at, t.updated_at
+		       t.linked_type, t.linked_id, t.completed_at, t.completed_by, COALESCE(t.created_by::text, ''), t.created_at, t.updated_at
 		FROM fest_tasks t
 		WHERE %s
 		ORDER BY t.deadline ASC, t.created_at ASC
@@ -157,7 +157,7 @@ func (r *Repository) ListTasksForCalendar(
 	if f.IncludeUnscheduled && unscheduledCount > 0 {
 		unschedQ := fmt.Sprintf(`
 			SELECT t.id, t.fest_id, t.title, t.description, t.status, t.priority, t.deadline,
-			       t.linked_type, t.linked_id, t.completed_at, t.completed_by, t.created_by, t.created_at, t.updated_at
+			       t.linked_type, t.linked_id, t.completed_at, t.completed_by, COALESCE(t.created_by::text, ''), t.created_at, t.updated_at
 			FROM fest_tasks t
 			WHERE %s
 			ORDER BY (t.status = 'done') ASC, t.created_at DESC

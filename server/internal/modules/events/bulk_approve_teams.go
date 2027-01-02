@@ -110,6 +110,9 @@ func (r *Repository) approveSingleTeamByIdentifier(
 	if err != nil {
 		return BulkApproveTeamResult{Identifier: label, Status: "error", Error: err.Error()}
 	}
+	if liveEv.Status != StatusPublished {
+		return BulkApproveTeamResult{Identifier: label, Status: "skipped", Error: "event must be published to approve teams"}
+	}
 
 	var (
 		regID     string

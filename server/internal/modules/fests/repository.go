@@ -496,6 +496,16 @@ func (r *Repository) TransitionFestStatus(ctx context.Context, festID, fromStatu
 		return nil, mapPgError(err, "transition fest status")
 	}
 
+	if toStatus == StatusArchived {
+		if _, err := tx.Exec(ctx, `
+			UPDATE chat_channels
+			SET is_archived = TRUE, updated_at = CURRENT_TIMESTAMP
+			WHERE fest_id = $1::uuid AND is_archived = FALSE
+		`, f.ID); err != nil {
+			return nil, fmt.Errorf("archive fest chat channels: %w", err)
+		}
+	}
+
 	_ = tx.QueryRow(ctx, `
 		SELECT fest_id, show_in_draft_to_non_organisers, show_in_archived_to_non_organisers, updated_at
 		FROM fest_preferences

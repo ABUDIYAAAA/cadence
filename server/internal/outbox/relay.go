@@ -309,13 +309,14 @@ func (r *Relay) backoffFor(attempt int) time.Duration {
 	return delay
 }
 
-// PrunePublished deletes outbox rows published or permanently failed earlier than now - retention.
+// PrunePublished deletes outbox rows published earlier than now - retention.
+// Terminal failed rows (failed_at IS NOT NULL) are retained for 30 days by worker.RetentionGCWorker
+// so operators have time to inspect and replay them.
 func (r *Relay) PrunePublished(ctx context.Context, retention time.Duration) (int64, error) {
 	cutoff := time.Now().UTC().Add(-retention)
 	const q = `
 		DELETE FROM outbox_events
-		WHERE (published_at IS NOT NULL AND published_at < $1)
-		   OR (failed_at IS NOT NULL AND failed_at < $1)
+		WHERE published_at IS NOT NULL AND published_at < $1
 	`
 	tag, err := r.db.Exec(ctx, q, cutoff)
 	if err != nil {

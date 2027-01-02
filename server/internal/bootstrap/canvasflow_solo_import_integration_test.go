@@ -76,8 +76,8 @@ func TestSYSCRIT03_CanvasFlowSoloImportAndExistingMemberResolution(t *testing.T)
 	}
 
 	if err := pool.QueryRow(ctx, `
-		INSERT INTO events (fest_id, slug, name, status, visibility, participation_mode, max_capacity, start_time, end_time, created_by)
-		VALUES ($1::uuid, 'solo-sc03', 'Solo SC03', 'published', 'public', 'solo', 1, $2, $3, $4::uuid)
+		INSERT INTO events (fest_id, slug, name, status, visibility, participation_mode, max_capacity, waitlist_enabled, start_time, end_time, created_by)
+		VALUES ($1::uuid, 'solo-sc03', 'Solo SC03', 'published', 'public', 'solo', 1, TRUE, $2, $3, $4::uuid)
 		RETURNING id::text
 	`, festID, now, future, ownerID).Scan(&eventID); err != nil {
 		t.Fatal(err)

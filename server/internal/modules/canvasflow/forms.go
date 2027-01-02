@@ -456,6 +456,13 @@ func (s *Service) CreateFillLink(ctx context.Context, festSlug, formID, userID, 
 	if !form.IsActive {
 		return nil, ErrFormInactive
 	}
+	if fest.Status == fests.StatusArchived && form.Purpose != PurposeFeedback {
+		return nil, &APIError{
+			Status:  423,
+			Code:    "fest_archived",
+			Message: "this fest is archived; only post-event feedback forms accept submissions",
+		}
+	}
 	if form.Purpose == PurposeFeedback && fest.Status != fests.StatusArchived {
 		return nil, &APIError{
 			Status:  409,

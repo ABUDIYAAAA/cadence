@@ -424,11 +424,22 @@ func (r *Repository) ListPendingBudgetItems(ctx context.Context, festID, sourceT
 	return out, rows.Err()
 }
 
+// RevertedBudgetNotice holds metadata for notifying a budget item's requester on reversal.
+type RevertedBudgetNotice struct {
+	Kind      string
+	EntityID  string
+	ParentID  string
+	Title     string
+	Amount    float64
+	CreatedBy string
+}
+
 // ReverseBudgetResult describes the budget item(s) reverted by ReverseBudgetApprovalTx.
 type ReverseBudgetResult struct {
-	EntryID               string   `json:"entry_id"`
-	RevertedTaskItems     []string `json:"reverted_task_items"`
-	RevertedHospitalItems []string `json:"reverted_hospitality_items"`
+	EntryID               string                 `json:"entry_id"`
+	RevertedTaskItems     []string               `json:"reverted_task_items"`
+	RevertedHospitalItems []string               `json:"reverted_hospitality_items"`
+	Notices               []RevertedBudgetNotice `json:"-"`
 }
 
 // ReverseBudgetApprovalTx atomically unlocks any task/hospitality budget items linked to entryID
@@ -441,16 +452,19 @@ func (r *Repository) ReverseBudgetApprovalTx(ctx context.Context, festID, entryI
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var exists string
+	var reimbStatus string
 	if err := tx.QueryRow(ctx, `
-		SELECT id::text FROM fest_pnl_entries
+		SELECT reimbursement_status FROM fest_pnl_entries
 		WHERE fest_id = $1::uuid AND id = $2::uuid
 		FOR UPDATE
-	`, festID, entryID).Scan(&exists); err != nil {
+	`, festID, entryID).Scan(&reimbStatus); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrEntryNotFound
 		}
 		return nil, fmt.Errorf("lock pnl entry for reversal: %w", err)
+	}
+	if reimbStatus == ReimbursementReimbursed {
+		return nil, ErrInvalidReimbursement
 	}
 
 	note := strings.TrimSpace(reason)
@@ -473,18 +487,29 @@ func (r *Repository) ReverseBudgetApprovalTx(ctx context.Context, festID, entryI
 		    reviewed_at = CURRENT_TIMESTAMP,
 		    updated_at = CURRENT_TIMESTAMP
 		WHERE pnl_entry_id = $1::uuid AND fest_id = $4::uuid
-		RETURNING id::text
+		RETURNING id::text, task_id::text, title, amount::float8, COALESCE(created_by::text, '')
 	`, entryID, note, actorID, festID)
 	if err != nil {
 		return nil, fmt.Errorf("revert task budget items: %w", err)
 	}
 	for tRows.Next() {
-		var id string
-		if err := tRows.Scan(&id); err != nil {
+		var id, parentID, title, createdBy string
+		var amount float64
+		if err := tRows.Scan(&id, &parentID, &title, &amount, &createdBy); err != nil {
 			tRows.Close()
 			return nil, err
 		}
 		res.RevertedTaskItems = append(res.RevertedTaskItems, id)
+		if createdBy != "" {
+			res.Notices = append(res.Notices, RevertedBudgetNotice{
+				Kind:      "budget_item",
+				EntityID:  id,
+				ParentID:  parentID,
+				Title:     title,
+				Amount:    amount,
+				CreatedBy: createdBy,
+			})
+		}
 	}
 	tRows.Close()
 	if err := tRows.Err(); err != nil {
@@ -500,22 +525,37 @@ func (r *Repository) ReverseBudgetApprovalTx(ctx context.Context, festID, entryI
 		    reviewed_at = CURRENT_TIMESTAMP,
 		    updated_at = CURRENT_TIMESTAMP
 		WHERE pnl_entry_id = $1::uuid AND fest_id = $4::uuid
-		RETURNING id::text
+		RETURNING id::text, guest_id::text, title, amount::float8, COALESCE(created_by::text, '')
 	`, entryID, note, actorID, festID)
 	if err != nil {
 		return nil, fmt.Errorf("revert hospitality budget items: %w", err)
 	}
 	for hRows.Next() {
-		var id string
-		if err := hRows.Scan(&id); err != nil {
+		var id, parentID, title, createdBy string
+		var amount float64
+		if err := hRows.Scan(&id, &parentID, &title, &amount, &createdBy); err != nil {
 			hRows.Close()
 			return nil, err
 		}
 		res.RevertedHospitalItems = append(res.RevertedHospitalItems, id)
+		if createdBy != "" {
+			res.Notices = append(res.Notices, RevertedBudgetNotice{
+				Kind:      "hospitality_budget_item",
+				EntityID:  id,
+				ParentID:  parentID,
+				Title:     title,
+				Amount:    amount,
+				CreatedBy: createdBy,
+			})
+		}
 	}
 	hRows.Close()
 	if err := hRows.Err(); err != nil {
 		return nil, err
+	}
+
+	if len(res.RevertedTaskItems) == 0 && len(res.RevertedHospitalItems) == 0 {
+		return nil, fmt.Errorf("pnl entry %s is not linked to any budget item", entryID)
 	}
 
 	if _, err := tx.Exec(ctx, `DELETE FROM fest_pnl_entries WHERE fest_id = $1::uuid AND id = $2::uuid`, festID, entryID); err != nil {

@@ -619,10 +619,10 @@ func (r *Repository) ListSubmittedScorecardsForRound(ctx context.Context, roundI
 		WHERE sc.round_id = $1::uuid
 		  AND sc.status = 'submitted'
 		  AND pe.queue_status <> 'disqualified'
-		  AND EXISTS (
+		  AND (sc.source = 'csv_upload' OR EXISTS (
 		      SELECT 1 FROM judging_panel_judges pj
 		      WHERE pj.panel_id = sc.panel_id AND pj.user_id = sc.judge_user_id
-		  )
+		  ))
 	`, roundID)
 	if err != nil {
 		return nil, nil, fmt.Errorf("list submitted scorecards for round: %w", err)
@@ -657,10 +657,10 @@ func (r *Repository) ListSubmittedScorecardsForRound(ctx context.Context, roundI
 		WHERE sc.round_id = $1::uuid
 		  AND sc.status = 'submitted'
 		  AND pe.queue_status <> 'disqualified'
-		  AND EXISTS (
+		  AND (sc.source = 'csv_upload' OR EXISTS (
 		      SELECT 1 FROM judging_panel_judges pj
 		      WHERE pj.panel_id = sc.panel_id AND pj.user_id = sc.judge_user_id
-		  )
+		  ))
 	`, roundID)
 	if err != nil {
 		return nil, nil, err

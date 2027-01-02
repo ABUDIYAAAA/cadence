@@ -246,9 +246,10 @@ func (r *Repository) CancelEventTx(ctx context.Context, festID, festSlug, eventS
 		}
 	}
 
-	if r.outboxWriter != nil && len(cancelledRegs) > 0 {
+	if r.outboxWriter != nil {
 		// Enqueue cancellation notifications atomically inside the same DB transaction so a crash
-		// between commit and enqueue can never lose notifications.
+		// between commit and enqueue can never lose notifications (including hospitality POCs even when
+		// len(cancelledRegs) == 0, V2-HIGH-12).
 		seenUID := make(map[string]struct{}, len(cancelledRegs))
 		uids := make([]string, 0, len(cancelledRegs))
 		for _, reg := range cancelledRegs {

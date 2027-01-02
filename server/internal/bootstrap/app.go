@@ -168,6 +168,9 @@ func NewApplication(ctx context.Context) (*Application, error) {
 		RedirectURI:  cfg.GetKaelRedirectURI(),
 	}, nil).WithLogger(appLogger)
 
+	authRepo := auth.NewRepository(dbPool)
+	tokenVersionStore := auth.NewTokenVersionStore(redisClient).WithDBLookup(authRepo.GetTokenVersion)
+
 	verifyAccessToken := func(ctx context.Context, token string) (string, error) {
 		deviceID := ratelimit.GetDeviceID(ctx)
 		if !ratelimit.IsDeviceIDVerified(ctx) || deviceID == "" || deviceID == "anonymous" {
@@ -178,6 +181,10 @@ func NewApplication(ctx context.Context) (*Application, error) {
 			return "", err
 		}
 		if claims.DeviceID == "" || subtle.ConstantTimeCompare([]byte(claims.DeviceID), []byte(deviceID)) != 1 {
+			return "", utils.ErrInvalidToken
+		}
+		ok, tvErr := tokenVersionStore.CheckToken(ctx, claims.UserID, claims.DeviceID, claims.TokenVersion)
+		if tvErr != nil || !ok {
 			return "", utils.ErrInvalidToken
 		}
 		return claims.UserID, nil
@@ -258,8 +265,6 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	})
 
 	// v3 Auth module (Kael for identity, Cadence-owned JWT + refresh tokens, minimal users: id, email, name)
-	authRepo := auth.NewRepository(dbPool)
-	tokenVersionStore := auth.NewTokenVersionStore(redisClient).WithDBLookup(authRepo.GetTokenVersion)
 	authService := auth.NewService(authRepo, kaelClient, cfg).
 		WithLogger(appLogger).
 		WithAuditor(auditRecorder).
@@ -268,7 +273,7 @@ func NewApplication(ctx context.Context) (*Application, error) {
 		AddOnUserAuthenticated("claim_event_allowlist", eventsService.ClaimPendingAllowlist)
 	authHandler := auth.NewHandler(authService, cookieManager, cfg)
 	authMiddleware := auth.AuthMiddlewareWithStore(cfg, cookieManager, tokenVersionStore)
-	optionalAuthMiddleware := auth.OptionalAuthMiddleware(cfg, cookieManager)
+	optionalAuthMiddleware := auth.OptionalAuthMiddlewareWithStore(cfg, cookieManager, tokenVersionStore)
 
 	// Scheduled PostgreSQL backups and task deadline reminders run in cmd/worker (SYS-MED-02)
 	// so multi-replica cmd/api instances never run overlapping pg_dump jobs or duplicate reminder loops.
@@ -353,7 +358,29 @@ func NewApplication(ctx context.Context) (*Application, error) {
 
 	// Profit & Loss sheet module (strictly scoped via fest.pnl.* permissions, owner-only by default)
 	pnlRepo := pnl.NewRepository(dbPool)
-	pnlService := pnl.NewService(pnlRepo, festsService).WithAuditor(auditRecorder)
+	pnlService := pnl.NewService(pnlRepo, festsService).WithAuditor(auditRecorder).WithBudgetReversedNotifier(
+		func(notifyCtx context.Context, fest *fests.Fest, notice pnl.RevertedBudgetNotice, reason, actorID string) {
+			meta := notifications.BudgetItemReviewedMetadata{
+				Kind:       notice.Kind,
+				EntityID:   notice.EntityID,
+				ParentID:   notice.ParentID,
+				Title:      notice.Title,
+				FestSlug:   fest.Slug,
+				FestName:   fest.Name,
+				Amount:     notice.Amount,
+				Status:     "needs_revision",
+				Comment:    reason,
+				ReviewedBy: actorID,
+			}
+			title, body := notifications.FormatBudgetItemReviewed(meta)
+			if err := notifService.EnqueueFanout(notifyCtx, fest.ID, notifications.TypeBudgetItemReviewed, []string{notice.CreatedBy}, title, body, meta); err != nil {
+				appLogger.Warn("failed to enqueue budget reversal notification",
+					slog.String("budget_item_id", notice.EntityID),
+					slog.Any("error", err),
+				)
+			}
+		},
+	)
 	pnlHandler := pnl.NewHandler(pnlService)
 
 	notifyApprovers := wireNotificationsAndFinance(festsService, eventsService, tasksService, pnlService, notifService, appLogger)

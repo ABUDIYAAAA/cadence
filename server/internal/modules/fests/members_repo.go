@@ -348,9 +348,22 @@ func (r *Repository) UpdateMemberGroups(ctx context.Context, fest *Fest, memberI
 	if _, err := tx.Exec(ctx, `DELETE FROM fest_member_groups WHERE member_id = $1`, m.ID); err != nil {
 		return nil, fmt.Errorf("clear member groups: %w", err)
 	}
+	hasOrg := false
 	for _, g := range groups {
+		if g.IsOrganiser {
+			hasOrg = true
+		}
 		if _, err := tx.Exec(ctx, `INSERT INTO fest_member_groups (member_id, group_id) VALUES ($1, $2)`, m.ID, g.ID); err != nil {
 			return nil, fmt.Errorf("insert member group: %w", err)
+		}
+	}
+	if !hasOrg {
+		if _, err := tx.Exec(ctx, `
+			UPDATE fest_department_members
+			SET is_head = FALSE
+			WHERE member_id = $1::uuid AND is_head = TRUE
+		`, m.ID); err != nil {
+			return nil, fmt.Errorf("clear department head on role demotion: %w", err)
 		}
 	}
 
@@ -827,6 +840,13 @@ func (r *Repository) RemoveMember(ctx context.Context, fest *Fest, memberID stri
 			WHERE fv.form_id = f.id AND f.fest_id = $1::uuid AND fv.user_id = $2::uuid
 		`, fest.ID, *targetUserID); err != nil {
 			return nil, fmt.Errorf("purge removed member form viewer grants: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM checkin_gate_staff gs
+			USING checkin_gates g
+			WHERE gs.gate_id = g.id AND g.fest_id = $1::uuid AND gs.user_id = $2::uuid
+		`, fest.ID, *targetUserID); err != nil {
+			return nil, fmt.Errorf("purge removed member checkin gate staff: %w", err)
 		}
 	}
 

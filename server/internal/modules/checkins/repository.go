@@ -942,6 +942,12 @@ func (r *Repository) ReverseRecord(ctx context.Context, festID, recordID, actorI
 				  AND (
 				      cr.user_id = $2::uuid
 				      OR ($3::uuid IS NOT NULL AND cr.team_id = $3::uuid)
+				      OR cr.user_id IN (
+				          SELECT tm2.user_id
+				          FROM event_team_members tm1
+				          JOIN event_team_members tm2 ON tm2.team_id = tm1.team_id
+				          WHERE tm1.event_id = $1::uuid AND tm1.user_id = $2::uuid
+				      )
 				  )
 			)
 		`, *eventID, userID, teamID).Scan(&hasOther); err != nil {

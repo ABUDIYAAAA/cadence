@@ -423,8 +423,10 @@ func (s *Service) UpdateEvent(ctx context.Context, festSlug, eventSlug, userID s
 		} else if st != StatusDraft && st != StatusPendingApproval && st != StatusPublished && st != StatusArchived {
 			return nil, ErrInvalidStatus
 		}
-		if (existing.Status == StatusCancelled || existing.Status == StatusCompleted) && st != existing.Status && st != StatusArchived {
-			// Cancelled and completed events cannot be reopened; they may only transition to archived.
+		if (existing.Status == StatusCancelled || existing.Status == StatusCompleted ||
+			existing.CancelledAt != nil || existing.CompletedAt != nil) &&
+			st != existing.Status && st != StatusArchived {
+			// Cancelled and completed events cannot be reopened (even via archived); they may only transition to archived (V2-HIGH-07).
 			return nil, ErrInvalidEventTransition
 		}
 		if !hasFestEventsUpdate {

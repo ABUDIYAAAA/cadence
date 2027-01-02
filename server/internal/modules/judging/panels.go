@@ -105,6 +105,13 @@ func (s *Service) DeletePanel(ctx context.Context, festSlug, eventSlug, roundID,
 	if round.ScoresLocked {
 		return ErrScoresLocked
 	}
+	lockedOrScored, err := s.repo.PanelHasLockedEntriesOrScorecards(ctx, panelID)
+	if err != nil {
+		return err
+	}
+	if lockedOrScored {
+		return ErrScoresLocked
+	}
 	if err := s.repo.DeletePanel(ctx, roundID, panelID); err != nil {
 		return err
 	}
@@ -200,11 +207,22 @@ func (s *Service) RemovePanelJudge(ctx context.Context, festSlug, eventSlug, rou
 	if err != nil {
 		return err
 	}
-	if _, err := s.repo.GetRoundByID(ctx, ev.ID, roundID); err != nil {
+	round, err := s.repo.GetRoundByID(ctx, ev.ID, roundID)
+	if err != nil {
 		return err
+	}
+	if round.ScoresLocked {
+		return ErrScoresLocked
 	}
 	if _, err := s.repo.GetPanelByID(ctx, roundID, panelID); err != nil {
 		return err
+	}
+	hasLocked, err := s.repo.JudgeHasLockedScoresOnPanel(ctx, panelID, judgeUserID)
+	if err != nil {
+		return err
+	}
+	if hasLocked {
+		return ErrScoresLocked
 	}
 	if err := s.repo.RemovePanelJudge(ctx, panelID, judgeUserID); err != nil {
 		return err

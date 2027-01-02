@@ -218,8 +218,9 @@ func TestHubRevokeUserTopicsByPrefix_AndRevokeTopicAll(t *testing.T) {
 	hub.publishLocal("event:ev-1", []byte(`{"m":3}`))
 	hub.publishLocal("user:user-a", []byte(`{"m":4}`))
 
-	if len(cA.send) != 2 {
-		t.Fatalf("expected user-a to receive only event:ev-1 and user:user-a (2 msgs), got %d", len(cA.send))
+	// user-a receives 2 unsubscribed frames (chat:ch-1, chat:ch-2) + 2 live messages (event:ev-1, user:user-a) = 4 total.
+	if len(cA.send) != 4 {
+		t.Fatalf("expected user-a to receive 2 unsubscribed + 2 live messages (4 total), got %d", len(cA.send))
 	}
 	if len(cB.send) != 1 {
 		t.Fatalf("expected user-b to still receive chat:ch-1 (1 msg), got %d", len(cB.send))
@@ -228,8 +229,9 @@ func TestHubRevokeUserTopicsByPrefix_AndRevokeTopicAll(t *testing.T) {
 	// Revoke chat:ch-1 for ALL subscribers (e.g. ReplaceRules / UpdateChannel tightening).
 	hub.RevokeTopicAll(ctx, "chat:ch-1")
 	hub.publishLocal("chat:ch-1", []byte(`{"m":5}`))
-	if len(cB.send) != 1 {
-		t.Fatalf("expected user-b NOT to receive message after RevokeTopicAll, got %d", len(cB.send))
+	// user-b receives 1 original message + 1 unsubscribed frame = 2 total (no {"m":5}).
+	if len(cB.send) != 2 {
+		t.Fatalf("expected user-b to receive 1 original + 1 unsubscribed frame (2 total), got %d", len(cB.send))
 	}
 }
 

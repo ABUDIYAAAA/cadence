@@ -1,6 +1,8 @@
 package backup
 
 import (
+	"context"
+	"log/slog"
 	"testing"
 
 	"devclubxnst.com/cadence/internal/config"
@@ -27,5 +29,17 @@ func TestNewEnabledDerivesEndpoint(t *testing.T) {
 	}
 	if got := cfg.BackupEndpoint(); got != "abc.r2.cloudflarestorage.com" {
 		t.Fatalf("endpoint = %q", got)
+	}
+}
+
+func TestAcquireDistributedLock_FailsClosedInProduction(t *testing.T) {
+	prodSvc := &Service{isProduction: true, logger: slog.Default()}
+	if release, ok := prodSvc.acquireDistributedLock(context.Background()); ok || release != nil {
+		t.Fatal("expected production backup lock to fail closed when redis is nil")
+	}
+
+	devSvc := &Service{isProduction: false, logger: slog.Default()}
+	if release, ok := devSvc.acquireDistributedLock(context.Background()); !ok || release == nil {
+		t.Fatal("expected non-production backup lock to allow single-instance dev without redis")
 	}
 }

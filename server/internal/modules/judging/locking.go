@@ -529,3 +529,38 @@ func (h *Handler) HandleSetFestLock(w http.ResponseWriter, r *http.Request) {
 	}
 	utils.JSON(w, http.StatusOK, res)
 }
+
+// PanelHasLockedEntriesOrScorecards reports whether panelID has any locked entry or any existing scorecard (V2-HIGH-02).
+func (r *Repository) PanelHasLockedEntriesOrScorecards(ctx context.Context, panelID string) (bool, error) {
+	var exists bool
+	if err := r.db.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM judging_panel_entries
+			WHERE panel_id = $1::uuid AND scores_locked = TRUE
+		) OR EXISTS (
+			SELECT 1 FROM judging_scorecards
+			WHERE panel_id = $1::uuid
+		)
+	`, panelID).Scan(&exists); err != nil {
+		return false, fmt.Errorf("check panel locked entries/scorecards: %w", err)
+	}
+	return exists, nil
+}
+
+// JudgeHasLockedScoresOnPanel reports whether judgeUserID has any scorecard on a locked entry in panelID (V2-HIGH-02).
+func (r *Repository) JudgeHasLockedScoresOnPanel(ctx context.Context, panelID, judgeUserID string) (bool, error) {
+	var exists bool
+	if err := r.db.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM judging_scorecards sc
+			JOIN judging_panel_entries pe ON pe.id = sc.panel_entry_id
+			WHERE sc.panel_id = $1::uuid
+			  AND sc.judge_user_id = $2::uuid
+			  AND pe.scores_locked = TRUE
+		)
+	`, panelID, judgeUserID).Scan(&exists); err != nil {
+		return false, fmt.Errorf("check judge locked scores on panel: %w", err)
+	}
+	return exists, nil
+}

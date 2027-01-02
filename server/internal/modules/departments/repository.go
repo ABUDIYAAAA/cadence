@@ -301,7 +301,7 @@ func (r *Repository) GetAnalytics(ctx context.Context, festID string) ([]Departm
 		       COUNT(*) FILTER (WHERE status = 'todo')::int,
 		       COUNT(*) FILTER (WHERE status = 'in_progress')::int,
 		       COUNT(*) FILTER (WHERE status = 'done')::int,
-		       COUNT(*) FILTER (WHERE status <> 'done' AND deadline IS NOT NULL AND deadline < CURRENT_TIMESTAMP)::int
+		       COUNT(*) FILTER (WHERE status NOT IN ('done', 'cancelled') AND deadline IS NOT NULL AND deadline < CURRENT_TIMESTAMP)::int
 		FROM fest_tasks
 		WHERE fest_id = $1::uuid AND department_id IS NOT NULL
 		GROUP BY department_id

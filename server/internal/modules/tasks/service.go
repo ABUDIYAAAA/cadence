@@ -552,8 +552,12 @@ func (s *Service) UpdateTaskFinance(ctx context.Context, festSlug, taskID, userI
 	if err != nil {
 		return nil, err
 	}
+	// Gate direct P&L writes behind canSyncTaskFinance(access) so assignees without P&L
+	// permission cannot bypass task_budget_items approval / separation of duties (V2-CRIT-10).
 	if s.taskFinanceSync != nil {
-		s.taskFinanceSync(ctx, fest, updated, userID, safeProofURL, strings.TrimSpace(req.Note))
+		if _, callerAccess, aErr := s.festsSvc.GetFestWithAccess(ctx, festSlug, userID); aErr == nil && canSyncTaskFinance(callerAccess) {
+			s.taskFinanceSync(ctx, fest, updated, userID, safeProofURL, strings.TrimSpace(req.Note))
+		}
 	}
 	return updated, nil
 }

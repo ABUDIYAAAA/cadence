@@ -258,9 +258,12 @@ func (s *Service) RunDeadlineRemindersOnce(ctx context.Context) error {
 		})
 		if sendErr != nil {
 			s.logger.Warn("failed to send deadline reminder; releasing claim for retry", slog.String("task_id", item.TaskID), slog.Any("error", sendErr))
-			if relErr := s.repo.ReleaseTaskDeadlineReminderClaim(ctx, item.TaskID, item.UserID); relErr != nil {
+			// Use a fresh timeout context so shutdown cancellation never permanently drops a reminder.
+			relCtx, relCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if relErr := s.repo.ReleaseTaskDeadlineReminderClaim(relCtx, item.TaskID, item.UserID); relErr != nil {
 				s.logger.Warn("failed to release deadline reminder claim", slog.String("task_id", item.TaskID), slog.Any("error", relErr))
 			}
+			relCancel()
 		}
 	}
 	return nil

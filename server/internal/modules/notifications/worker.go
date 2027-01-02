@@ -235,6 +235,23 @@ func (s *Service) EnqueueFanoutItems(
 	return firstErr
 }
 
+// isFestInternalNotification reports whether notifType is strictly scoped to fest_members
+// (as opposed to event participants, external judges, or CanvasFlow respondents).
+func isFestInternalNotification(t NotificationType) bool {
+	switch t {
+	case TypeFestAnnouncement,
+		TypeTaskAssigned,
+		TypeTaskDeadlineReminder,
+		TypeTaskCommentMention,
+		TypeChatMention,
+		TypeApprovalRequested,
+		TypeBudgetItemReviewed:
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Service) deliverSingle(
 	ctx context.Context,
 	userID, festID string,
@@ -245,12 +262,10 @@ func (s *Service) deliverSingle(
 	if userID == "" {
 		return nil
 	}
-	// Delivery-time authz floor: skip removed fest members so queued notifications
-	// never leak after revocation. Cancellation/unassignment notices are exempt so
-	// removed users still see why their access changed.
-	if s.memberChecker != nil && festID != "" &&
-		notifType != TypeEventRegistrationStatus &&
-		notifType != TypeTaskUnassigned {
+	// Delivery-time authz floor: skip removed fest members for fest-internal notifications so queued
+	// messages never leak after revocation. Cancellation/unassignment notices and event/judging/CanvasFlow
+	// types (which legitimately reach external participants & non-member judges) are exempt (V2-CRIT-08).
+	if s.memberChecker != nil && festID != "" && isFestInternalNotification(notifType) {
 		isMember, err := s.memberChecker(ctx, festID, userID)
 		if err != nil {
 			return fmt.Errorf("verify recipient fest membership: %w", err)

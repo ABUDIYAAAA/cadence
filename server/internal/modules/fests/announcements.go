@@ -59,6 +59,7 @@ type Announcement struct {
 	RequestedAt     *time.Time               `json:"requested_at,omitempty"`
 	ApprovedBy      *string                  `json:"approved_by,omitempty"`
 	ApprovedAt      *time.Time               `json:"approved_at,omitempty"`
+	PublishAt       *time.Time               `json:"publish_at,omitempty"`
 	PublishedAt     *time.Time               `json:"published_at,omitempty"`
 	RejectionReason *string                  `json:"rejection_reason,omitempty"`
 	NotifiedAt      *time.Time               `json:"notified_at,omitempty"`
@@ -73,6 +74,7 @@ type CreateAnnouncementRequest struct {
 	Attachments   []AnnouncementAttachment `json:"attachments,omitempty"`
 	TargetRoleIDs []string                 `json:"target_role_ids,omitempty"` // empty = entire fest
 	Publish       bool                     `json:"publish,omitempty"`
+	PublishAt     *time.Time               `json:"publish_at,omitempty"`
 }
 
 type UpdateAnnouncementRequest struct {
@@ -82,6 +84,7 @@ type UpdateAnnouncementRequest struct {
 	Attachments   *[]AnnouncementAttachment `json:"attachments,omitempty"`
 	TargetRoleIDs *[]string                 `json:"target_role_ids,omitempty"`
 	Publish       bool                      `json:"publish,omitempty"`
+	PublishAt     *time.Time                `json:"publish_at,omitempty"`
 }
 
 type RejectAnnouncementRequest struct {
@@ -94,7 +97,7 @@ func (r *Repository) ListFestAnnouncements(ctx context.Context, festID string, p
 	q := `
 		SELECT id::text, fest_id::text, title, body, category, attachments_json, target_role_ids::text[],
 		       status, created_by::text, requested_at, approved_by::text, approved_at,
-		       published_at, rejection_reason, notified_at, created_at, updated_at
+		       published_at, publish_at, rejection_reason, notified_at, created_at, updated_at
 		FROM fest_announcements
 		WHERE fest_id = $1::uuid
 	`
@@ -115,7 +118,7 @@ func (r *Repository) ListPendingFestAnnouncements(ctx context.Context, festID st
 	rows, err := r.db.Query(ctx, `
 		SELECT id::text, fest_id::text, title, body, category, attachments_json, target_role_ids::text[],
 		       status, created_by::text, requested_at, approved_by::text, approved_at,
-		       published_at, rejection_reason, notified_at, created_at, updated_at
+		       published_at, publish_at, rejection_reason, notified_at, created_at, updated_at
 		FROM fest_announcements
 		WHERE fest_id = $1::uuid AND status = 'pending_approval'
 		ORDER BY requested_at ASC NULLS LAST, created_at ASC
@@ -133,13 +136,13 @@ func (r *Repository) GetFestAnnouncementByID(ctx context.Context, festID, id str
 	err := r.db.QueryRow(ctx, `
 		SELECT id::text, fest_id::text, title, body, category, attachments_json, target_role_ids::text[],
 		       status, created_by::text, requested_at, approved_by::text, approved_at,
-		       published_at, rejection_reason, notified_at, created_at, updated_at
+		       published_at, publish_at, rejection_reason, notified_at, created_at, updated_at
 		FROM fest_announcements
 		WHERE fest_id = $1::uuid AND id = $2::uuid
 	`, festID, id).Scan(
 		&a.ID, &a.FestID, &a.Title, &a.Body, &a.Category, &rawAtt, &a.TargetRoleIDs,
 		&a.Status, &a.CreatedBy, &a.RequestedAt, &a.ApprovedBy, &a.ApprovedAt,
-		&a.PublishedAt, &a.RejectionReason, &a.NotifiedAt, &a.CreatedAt, &a.UpdatedAt,
+		&a.PublishedAt, &a.PublishAt, &a.RejectionReason, &a.NotifiedAt, &a.CreatedAt, &a.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -170,12 +173,12 @@ func (r *Repository) CreateFestAnnouncement(ctx context.Context, a Announcement)
 	err = r.db.QueryRow(ctx, `
 		INSERT INTO fest_announcements (
 			fest_id, title, body, category, attachments_json, target_role_ids,
-			status, created_by, requested_at, approved_by, approved_at, published_at
+			status, created_by, requested_at, approved_by, approved_at, published_at, publish_at
 		)
-		VALUES ($1::uuid, $2, $3, $4, $5, $6::uuid[], $7, $8, $9, $10, $11, $12)
+		VALUES ($1::uuid, $2, $3, $4, $5, $6::uuid[], $7, $8, $9, $10, $11, $12, $13)
 		RETURNING id::text
 	`, a.FestID, a.Title, a.Body, a.Category, attRaw, roles,
-		a.Status, a.CreatedBy, a.RequestedAt, a.ApprovedBy, a.ApprovedAt, a.PublishedAt,
+		a.Status, a.CreatedBy, a.RequestedAt, a.ApprovedBy, a.ApprovedAt, a.PublishedAt, a.PublishAt,
 	).Scan(&id)
 	if err != nil {
 		return nil, fmt.Errorf("create fest announcement: %w", err)
@@ -196,10 +199,10 @@ func (r *Repository) UpdateFestAnnouncement(ctx context.Context, a Announcement)
 		UPDATE fest_announcements
 		SET title = $3, body = $4, category = $5, attachments_json = $6, target_role_ids = $7::uuid[],
 		    status = $8, requested_at = $9, approved_by = $10, approved_at = $11,
-		    published_at = $12, rejection_reason = $13, updated_at = CURRENT_TIMESTAMP
+		    published_at = $12, publish_at = $13, rejection_reason = $14, updated_at = CURRENT_TIMESTAMP
 		WHERE fest_id = $1::uuid AND id = $2::uuid
 	`, a.FestID, a.ID, a.Title, a.Body, a.Category, attRaw, roles,
-		a.Status, a.RequestedAt, a.ApprovedBy, a.ApprovedAt, a.PublishedAt, a.RejectionReason,
+		a.Status, a.RequestedAt, a.ApprovedBy, a.ApprovedAt, a.PublishedAt, a.PublishAt, a.RejectionReason,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("update fest announcement: %w", err)
@@ -233,7 +236,7 @@ func scanFestAnnouncements(rows pgx.Rows) ([]Announcement, error) {
 		if err := rows.Scan(
 			&a.ID, &a.FestID, &a.Title, &a.Body, &a.Category, &rawAtt, &a.TargetRoleIDs,
 			&a.Status, &a.CreatedBy, &a.RequestedAt, &a.ApprovedBy, &a.ApprovedAt,
-			&a.PublishedAt, &a.RejectionReason, &a.NotifiedAt, &a.CreatedAt, &a.UpdatedAt,
+			&a.PublishedAt, &a.PublishAt, &a.RejectionReason, &a.NotifiedAt, &a.CreatedAt, &a.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan fest announcement: %w", err)
 		}
@@ -395,9 +398,15 @@ func (s *Service) CreateFestAnnouncement(ctx context.Context, festSlug, userID s
 		Attachments:   attachments,
 		TargetRoleIDs: req.TargetRoleIDs,
 		Status:        AnnouncementStatusDraft,
+		PublishAt:     req.PublishAt,
 		CreatedBy:     &userID,
 	}
-	if req.Publish {
+	if req.PublishAt != nil && req.PublishAt.After(now) {
+		if !s.canPublishFestAnnouncements(access) {
+			a.Status = AnnouncementStatusPendingApproval
+			a.RequestedAt = &now
+		}
+	} else if req.Publish {
 		if s.canPublishFestAnnouncements(access) {
 			a.Status = AnnouncementStatusPublished
 			a.ApprovedBy = &userID

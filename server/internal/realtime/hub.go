@@ -185,6 +185,18 @@ func (h *Hub) handleControlMessage(payload []byte) {
 	}
 }
 
+func (h *Hub) publishControl(ctx context.Context, action string, raw []byte) {
+	if h.broker == nil {
+		return
+	}
+	if err := h.broker.Publish(ctx, controlTopic, raw); err != nil {
+		h.logger.Warn("failed to publish realtime control message",
+			slog.String("action", action),
+			slog.Any("error", err),
+		)
+	}
+}
+
 // RevokeUserTopic immediately unsubscribes all of userID's active connections from topic
 // locally and broadcasts the revocation to peer nodes via the broker.
 func (h *Hub) RevokeUserTopic(ctx context.Context, userID, topic string) {
@@ -194,7 +206,7 @@ func (h *Hub) RevokeUserTopic(ctx context.Context, userID, topic string) {
 	h.revokeUserTopicLocal(userID, topic)
 	if h.broker != nil {
 		if raw, err := json.Marshal(controlMessage{Action: controlActionRevoke, UserID: userID, Topic: topic}); err == nil {
-			_ = h.broker.Publish(ctx, controlTopic, raw)
+			h.publishControl(ctx, controlActionRevoke, raw)
 		}
 	}
 }
@@ -267,7 +279,13 @@ func (h *Hub) RevokeUserFest(ctx context.Context, userID, festID string) {
 		return
 	}
 	h.revokeUserFestLocal(userID, festID)
-	_ = PublishRevokeUserFest(ctx, h.broker, userID, festID)
+	if err := PublishRevokeUserFest(ctx, h.broker, userID, festID); err != nil {
+		h.logger.Warn("failed to publish realtime fest revocation",
+			slog.String("user_id", userID),
+			slog.String("fest_id", festID),
+			slog.Any("error", err),
+		)
+	}
 }
 
 func (h *Hub) revokeUserFestLocal(userID, festID string) {
@@ -331,14 +349,20 @@ func (h *Hub) RevokeUserTopicsByPrefix(ctx context.Context, userID, prefix strin
 	h.revokeUserTopicsByPrefixLocal(userID, prefix)
 	if h.broker != nil {
 		if raw, err := json.Marshal(controlMessage{Action: controlActionRevokePrefix, UserID: userID, Topic: prefix}); err == nil {
-			_ = h.broker.Publish(ctx, controlTopic, raw)
+			h.publishControl(ctx, controlActionRevokePrefix, raw)
 		}
 	}
 }
 
 func (h *Hub) revokeUserTopicsByPrefixLocal(userID, prefix string) {
 	var affectedFestTopics []string
+	type revokedItem struct {
+		c     *Client
+		topic string
+	}
+	var revoked []revokedItem
 	h.mu.Lock()
+	h.userRevokeSeq[userID]++
 	if userConns := h.byUser[userID]; len(userConns) > 0 {
 		for _, c := range userConns {
 			for topic := range c.topics {
@@ -346,10 +370,12 @@ func (h *Hub) revokeUserTopicsByPrefixLocal(userID, prefix string) {
 					continue
 				}
 				delete(c.topics, topic)
+				revoked = append(revoked, revokedItem{c: c, topic: topic})
 				if members := h.topics[topic]; members != nil {
 					delete(members, c)
 					if len(members) == 0 {
 						delete(h.topics, topic)
+						delete(h.topicFest, topic)
 					}
 				}
 				if strings.HasPrefix(topic, "fest:") {
@@ -360,6 +386,9 @@ func (h *Hub) revokeUserTopicsByPrefixLocal(userID, prefix string) {
 	}
 	h.mu.Unlock()
 
+	for _, item := range revoked {
+		sendUnsubscribedFrames([]*Client{item.c}, []string{item.topic})
+	}
 	for _, topic := range affectedFestTopics {
 		h.schedulePresenceBroadcast(topic)
 	}
@@ -374,23 +403,29 @@ func (h *Hub) RevokeTopicAll(ctx context.Context, topic string) {
 	h.revokeTopicAllLocal(topic)
 	if h.broker != nil {
 		if raw, err := json.Marshal(controlMessage{Action: controlActionRevokeAll, Topic: topic}); err == nil {
-			_ = h.broker.Publish(ctx, controlTopic, raw)
+			h.publishControl(ctx, controlActionRevokeAll, raw)
 		}
 	}
 }
 
 func (h *Hub) revokeTopicAllLocal(topic string) {
 	var removed bool
+	var notified []*Client
 	h.mu.Lock()
 	if members := h.topics[topic]; len(members) > 0 {
 		for c := range members {
 			delete(c.topics, topic)
+			notified = append(notified, c)
 		}
 		delete(h.topics, topic)
+		delete(h.topicFest, topic)
 		removed = true
 	}
 	h.mu.Unlock()
 
+	if len(notified) > 0 {
+		sendUnsubscribedFrames(notified, []string{topic})
+	}
 	if removed && strings.HasPrefix(topic, "fest:") {
 		h.schedulePresenceBroadcast(topic)
 	}
@@ -405,7 +440,7 @@ func (h *Hub) DisconnectUser(ctx context.Context, userID string) {
 	h.disconnectUserLocal(userID)
 	if h.broker != nil {
 		if raw, err := json.Marshal(controlMessage{Action: controlActionDisconn, UserID: userID}); err == nil {
-			_ = h.broker.Publish(ctx, controlTopic, raw)
+			h.publishControl(ctx, controlActionDisconn, raw)
 		}
 	}
 }
@@ -508,7 +543,7 @@ func (h *Hub) DisconnectUserDevice(ctx context.Context, userID, deviceID string)
 			UserID:   userID,
 			DeviceID: deviceID,
 		}); err == nil {
-			_ = h.broker.Publish(ctx, controlTopic, raw)
+			h.publishControl(ctx, controlActionDisconnDev, raw)
 		}
 	}
 }
@@ -566,6 +601,7 @@ func (h *Hub) removeClientLocked(c *Client) []string {
 			delete(members, c)
 			if len(members) == 0 {
 				delete(h.topics, topic)
+				delete(h.topicFest, topic)
 			}
 			if strings.HasPrefix(topic, "fest:") {
 				affectedFestTopics = append(affectedFestTopics, topic)
@@ -647,6 +683,7 @@ func (h *Hub) Unsubscribe(c *Client, topic string) {
 		delete(members, c)
 		if len(members) == 0 {
 			delete(h.topics, topic)
+			delete(h.topicFest, topic)
 		}
 	}
 	delete(c.topics, topic)
@@ -710,6 +747,13 @@ func (h *Hub) schedulePresenceBroadcast(topic string) {
 			return
 		}
 		h.publishLocal(topic, data)
+		if h.broker != nil {
+			pCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			if err := h.broker.Publish(pCtx, topic, data); err != nil {
+				h.logger.Warn("failed to broadcast presence update", slog.String("topic", topic), slog.Any("error", err))
+			}
+			cancel()
+		}
 	})
 	h.mu.Unlock()
 }
@@ -791,6 +835,8 @@ func (h *Hub) Shutdown(ctx context.Context) {
 	h.clients = make(map[*Client]struct{})
 	h.byUser = make(map[string][]*Client)
 	h.topics = make(map[string]map[*Client]struct{})
+	h.topicFest = make(map[string]string)
+	h.userRevokeSeq = make(map[string]uint64)
 	h.mu.Unlock()
 
 	if ps != nil && len(festTopics) > 0 {

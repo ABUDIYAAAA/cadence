@@ -1404,6 +1404,24 @@ func (r *Repository) RevertRegistrationNoShow(ctx context.Context, fest *fests.F
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// Lock the parent event and enforce max_capacity before restoring confirmed status (V2-MED-04).
+	liveEv, err := lockEventForWriteTx(ctx, tx, ev)
+	if err != nil {
+		return nil, err
+	}
+	if liveEv.MaxCapacity != nil {
+		var confirmedCount int
+		if err := tx.QueryRow(ctx, `
+			SELECT COUNT(*)::int FROM event_registrations
+			WHERE event_id = $1::uuid AND status = 'confirmed'
+		`, liveEv.ID).Scan(&confirmedCount); err != nil {
+			return nil, fmt.Errorf("count confirmed registrations: %w", err)
+		}
+		if confirmedCount >= *liveEv.MaxCapacity {
+			return nil, ErrEventFull
+		}
+	}
+
 	tag, err := tx.Exec(ctx, `
 		UPDATE event_registrations
 		SET status = $3, updated_at = CURRENT_TIMESTAMP

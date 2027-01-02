@@ -106,9 +106,12 @@ func RateLimitMiddleware(
 				campusLimit = cfg.CampusIPRateLimit
 			}
 
-			// 0. Per-route guard on Kael-backed login/callback and session refresh endpoints so one
-			// abusive device or cookieless client cannot burn the shared Kael /oidc/token quota.
-			if r.URL.Path == "/api/v3/auth/login" || r.URL.Path == "/api/v3/auth/callback" || r.URL.Path == "/api/v3/auth/refresh" {
+			// 0. Per-route guard on Kael-backed login/callback endpoints (and unverified refresh calls)
+			// so one abusive device or cookieless client cannot burn the shared Kael /oidc/token quota.
+			// Verified /api/v3/auth/refresh requests are governed by step 2's refresh_session/refresh_token buckets (V2-HIGH-09).
+			isKaelAuthRoute := r.URL.Path == "/api/v3/auth/login" || r.URL.Path == "/api/v3/auth/callback"
+			isUnverifiedRefresh := r.URL.Path == "/api/v3/auth/refresh" && !IsDeviceIDVerified(ctx)
+			if isKaelAuthRoute || isUnverifiedRefresh {
 				var routeKey string
 				routeLimit := DefaultAuthRouteLimit
 				if IsDeviceIDVerified(ctx) {

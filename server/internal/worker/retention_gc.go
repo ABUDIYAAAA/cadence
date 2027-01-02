@@ -8,8 +8,14 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+const (
+	retentionBatchSize  = 5000
+	retentionMaxBatches = 10
+)
+
 // RetentionGCWorker periodically prunes expired refresh_tokens (>7d), old
-// canvasflow_webhook_events (>30d), and terminal failed outbox_events (>30d).
+// canvasflow_webhook_events (>30d), and terminal failed outbox_events (>30d)
+// in bounded batches to avoid long table locks and WAL spikes.
 // audit_logs is intentionally preserved for compliance (SYS-LOW-11).
 type RetentionGCWorker struct {
 	db       *pgxpool.Pool
@@ -41,20 +47,59 @@ func (w *RetentionGCWorker) runOnce(ctx context.Context) {
 		name  string
 		query string
 	}{
-		{"refresh_tokens", `DELETE FROM refresh_tokens WHERE expires_at < CURRENT_TIMESTAMP - INTERVAL '7 days'`},
-		{"canvasflow_webhook_events", `DELETE FROM canvasflow_webhook_events WHERE received_at < CURRENT_TIMESTAMP - INTERVAL '30 days'`},
-		{"outbox_events_failed", `DELETE FROM outbox_events WHERE failed_at IS NOT NULL AND failed_at < CURRENT_TIMESTAMP - INTERVAL '30 days'`},
+		{
+			name: "refresh_tokens",
+			query: `
+				DELETE FROM refresh_tokens
+				WHERE ctid IN (
+					SELECT ctid FROM refresh_tokens
+					WHERE expires_at < CURRENT_TIMESTAMP - INTERVAL '7 days'
+					LIMIT $1
+				)`,
+		},
+		{
+			name: "canvasflow_webhook_events",
+			query: `
+				DELETE FROM canvasflow_webhook_events
+				WHERE ctid IN (
+					SELECT ctid FROM canvasflow_webhook_events
+					WHERE received_at < CURRENT_TIMESTAMP - INTERVAL '30 days'
+					LIMIT $1
+				)`,
+		},
+		{
+			name: "outbox_events_failed",
+			query: `
+				DELETE FROM outbox_events
+				WHERE ctid IN (
+					SELECT ctid FROM outbox_events
+					WHERE failed_at IS NOT NULL AND failed_at < CURRENT_TIMESTAMP - INTERVAL '30 days'
+					LIMIT $1
+				)`,
+		},
 	}
+
 	for _, j := range jobs {
-		tag, err := w.db.Exec(ctx, j.query)
-		if err != nil {
-			if ctx.Err() == nil {
-				w.logger.Warn("retention gc failed", slog.String("table", j.name), slog.Any("error", err))
+		var total int64
+		for batch := 0; batch < retentionMaxBatches; batch++ {
+			if ctx.Err() != nil {
+				return
 			}
-			continue
+			tag, err := w.db.Exec(ctx, j.query, retentionBatchSize)
+			if err != nil {
+				if ctx.Err() == nil {
+					w.logger.Warn("retention gc failed", slog.String("table", j.name), slog.Any("error", err))
+				}
+				break
+			}
+			n := tag.RowsAffected()
+			total += n
+			if n < retentionBatchSize {
+				break
+			}
 		}
-		if n := tag.RowsAffected(); n > 0 {
-			w.logger.Info("retention gc pruned rows", slog.String("table", j.name), slog.Int64("count", n))
+		if total > 0 {
+			w.logger.Info("retention gc pruned rows", slog.String("table", j.name), slog.Int64("count", total))
 		}
 	}
 }

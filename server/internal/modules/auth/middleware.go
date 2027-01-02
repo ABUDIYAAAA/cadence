@@ -71,6 +71,13 @@ func AuthMiddlewareWithStore(cfg *config.Config, cookieManager *utils.CookieMana
 // OptionalAuthMiddleware attaches verified Cadence access claims to context when present,
 // and allows unauthenticated requests to proceed without returning 401 (used by public forms).
 func OptionalAuthMiddleware(cfg *config.Config, cookieManager *utils.CookieManager) func(http.Handler) http.Handler {
+	return OptionalAuthMiddlewareWithStore(cfg, cookieManager, nil)
+}
+
+// OptionalAuthMiddlewareWithStore is like OptionalAuthMiddleware, additionally verifying
+// token_version and per-device revocation when tvStore is provided so revoked tokens are
+// treated as anonymous instead of authenticated (V2-CRIT-02).
+func OptionalAuthMiddlewareWithStore(cfg *config.Config, cookieManager *utils.CookieManager, tvStore *TokenVersionStore) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			deviceID := ratelimit.GetDeviceID(r.Context())
@@ -79,9 +86,16 @@ func OptionalAuthMiddleware(cfg *config.Config, cookieManager *utils.CookieManag
 					if claims, err := utils.ValidateAccessToken(tokenString, cfg.JWTAccessSecret); err == nil &&
 						claims.DeviceID != "" &&
 						subtle.ConstantTimeCompare([]byte(claims.DeviceID), []byte(deviceID)) == 1 {
-						ctx := context.WithValue(r.Context(), userClaimsKey, claims)
-						ctx = pkgAudit.EnrichActor(ctx, claims.UserID, claims.Email)
-						r = r.WithContext(ctx)
+						valid := true
+						if tvStore != nil {
+							ok, tvErr := tvStore.CheckToken(r.Context(), claims.UserID, claims.DeviceID, claims.TokenVersion)
+							valid = tvErr == nil && ok
+						}
+						if valid {
+							ctx := context.WithValue(r.Context(), userClaimsKey, claims)
+							ctx = pkgAudit.EnrichActor(ctx, claims.UserID, claims.Email)
+							r = r.WithContext(ctx)
+						}
 					}
 				}
 			}

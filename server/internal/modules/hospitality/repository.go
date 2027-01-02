@@ -687,7 +687,7 @@ func (r *Repository) UpdateBudgetItem(ctx context.Context, b BudgetItem) (*Budge
 		    status = $8,
 		    review_comment = CASE WHEN $8 = 'pending_approval' THEN '' ELSE $9 END,
 		    reviewed_by = CASE WHEN $8 = 'pending_approval' THEN NULL ELSE $10::uuid END,
-		    reviewed_at = CASE WHEN $8 = 'pending_approval' THEN NULL ELSE $11 END,
+		    reviewed_at = CASE WHEN $8 = 'pending_approval' THEN NULL ELSE $11::timestamptz END,
 		    pnl_entry_id = $12::uuid, updated_at = CURRENT_TIMESTAMP
 		WHERE guest_id = $1::uuid AND id = $2::uuid AND status <> 'approved'
 	`, b.GuestID, b.ID, b.Title, b.EntryType, b.Amount, b.Reason, b.ProofURL,

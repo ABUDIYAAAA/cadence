@@ -12,10 +12,20 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// BudgetReversedNotifier notifies budget item requesters when an approved P&L entry is reversed.
+type BudgetReversedNotifier func(ctx context.Context, fest *fests.Fest, notice RevertedBudgetNotice, reason, actorID string)
+
 type Service struct {
-	repo     *Repository
-	festsSvc *fests.Service
-	auditor  pkgAudit.Recorder
+	repo                  *Repository
+	festsSvc              *fests.Service
+	auditor               pkgAudit.Recorder
+	budgetReversedNotifier BudgetReversedNotifier
+}
+
+// WithBudgetReversedNotifier wires post-commit reversal notifications (V2-HIGH-08).
+func (s *Service) WithBudgetReversedNotifier(fn BudgetReversedNotifier) *Service {
+	s.budgetReversedNotifier = fn
+	return s
 }
 
 func NewService(repo *Repository, festsSvc *fests.Service) *Service {
@@ -277,7 +287,16 @@ func (s *Service) ReverseBudgetApproval(ctx context.Context, festSlug, entryID, 
 	if err != nil {
 		return nil, err
 	}
-	return s.repo.ReverseBudgetApprovalTx(ctx, fest.ID, entryID, userID, reason)
+	res, err := s.repo.ReverseBudgetApprovalTx(ctx, fest.ID, entryID, userID, reason)
+	if err != nil {
+		return nil, err
+	}
+	if s.budgetReversedNotifier != nil {
+		for _, n := range res.Notices {
+			s.budgetReversedNotifier(ctx, fest, n, reason, userID)
+		}
+	}
+	return res, nil
 }
 
 func (s *Service) Delete(ctx context.Context, festSlug, entryID, userID string) error {

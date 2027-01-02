@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/redis/go-redis/v9"
@@ -40,8 +41,9 @@ type Service struct {
 	auditor   audit.Recorder
 
 	mu         sync.Mutex    // serialises runs so a slow backup never overlaps the next tick
-	lastFailed bool          // audit only transitions, so a healthy schedule adds no noise
-	redis      *redis.Client // optional distributed lock across multiple worker replicas
+	lastFailed   bool          // audit only transitions, so a healthy schedule adds no noise
+	isProduction bool          // fail closed when redis distributed lock is unavailable in production
+	redis        *redis.Client // optional distributed lock across multiple worker replicas
 }
 
 // WithRedisLock attaches an optional Redis client so multi-replica deployments
@@ -60,10 +62,14 @@ return 0
 
 func (s *Service) acquireDistributedLock(ctx context.Context) (func(), bool) {
 	if s.redis == nil {
+		if s.isProduction {
+			s.logger.Warn("backup skipped; Redis distributed lock is required in production")
+			return nil, false
+		}
 		return func() {}, true
 	}
 	const lockKey = "cadence:backup:pg_dump:lock"
-	token := fmt.Sprintf("%d-%d", os.Getpid(), time.Now().UnixNano())
+	token := uuid.NewString()
 	ok, err := s.redis.SetNX(ctx, lockKey, token, dumpTimeout+uploadTimeout).Result()
 	if err != nil {
 		s.logger.Warn("backup lock unavailable; skipping tick to avoid overlapping pg_dump", slog.Any("error", err))
@@ -105,8 +111,9 @@ func New(cfg *config.Config, logger *slog.Logger, auditor audit.Recorder) (*Serv
 		interval:  cfg.BackupInterval,
 		retention: cfg.BackupRetention,
 		client:    client,
-		logger:    logger,
-		auditor:   auditor,
+		logger:       logger,
+		auditor:      auditor,
+		isProduction: cfg.IsProduction(),
 	}, nil
 }
 
@@ -310,7 +317,8 @@ func (s *Service) prune(ctx context.Context) {
 			s.logger.Warn("backup prune: list failed", slog.Any("error", obj.Err))
 			return
 		}
-		if !strings.HasSuffix(obj.Key, ".dump") || !obj.LastModified.Before(cutoff) {
+		base := path.Base(obj.Key)
+		if !strings.HasPrefix(base, "cadence-") || !strings.HasSuffix(base, ".dump") || !obj.LastModified.Before(cutoff) {
 			continue
 		}
 		if err := s.client.RemoveObject(ctx, s.bucket, obj.Key, minio.RemoveObjectOptions{}); err != nil {

@@ -74,6 +74,13 @@ func (s *Service) ConfirmSubmission(ctx context.Context, festSlug, formID, userI
 	if !form.IsActive {
 		return nil, ErrFormInactive
 	}
+	if fest.Status == fests.StatusArchived && form.Purpose != PurposeFeedback {
+		return nil, &APIError{
+			Status:  423,
+			Code:    "fest_archived",
+			Message: "this fest is archived; only post-event feedback forms accept submissions",
+		}
+	}
 	if form.Deadline != nil && time.Now().UTC().After(*form.Deadline) {
 		return nil, ErrFormClosed
 	}

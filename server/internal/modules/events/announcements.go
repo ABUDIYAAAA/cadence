@@ -65,6 +65,7 @@ type Announcement struct {
 	RequestedAt     *time.Time               `json:"requested_at,omitempty"`
 	ApprovedBy      *string                  `json:"approved_by,omitempty"`
 	ApprovedAt      *time.Time               `json:"approved_at,omitempty"`
+	PublishAt       *time.Time               `json:"publish_at,omitempty"`
 	PublishedAt     *time.Time               `json:"published_at,omitempty"`
 	RejectionReason *string                  `json:"rejection_reason,omitempty"`
 	NotifiedAt      *time.Time               `json:"notified_at,omitempty"`
@@ -79,6 +80,7 @@ type CreateAnnouncementRequest struct {
 	TimelineItemID *string                  `json:"timeline_item_id,omitempty"`
 	Attachments    []AnnouncementAttachment `json:"attachments,omitempty"`
 	Publish        bool                     `json:"publish,omitempty"`
+	PublishAt      *time.Time               `json:"publish_at,omitempty"`
 }
 
 type UpdateAnnouncementRequest struct {
@@ -88,6 +90,7 @@ type UpdateAnnouncementRequest struct {
 	TimelineItemID *string                   `json:"timeline_item_id,omitempty"`
 	Attachments    *[]AnnouncementAttachment `json:"attachments,omitempty"`
 	Publish        bool                      `json:"publish,omitempty"`
+	PublishAt      *time.Time                `json:"publish_at,omitempty"`
 }
 
 type RejectAnnouncementRequest struct {
@@ -101,7 +104,7 @@ func (r *Repository) ListEventAnnouncements(ctx context.Context, eventID string,
 		SELECT a.id::text, a.fest_id::text, a.event_id::text, e.slug, e.name, a.timeline_item_id::text,
 		       a.title, a.body, a.category, a.attachments_json, a.status,
 		       a.created_by::text, a.requested_at, a.approved_by::text, a.approved_at,
-		       a.published_at, a.rejection_reason, a.notified_at, a.created_at, a.updated_at
+		       a.published_at, a.publish_at, a.rejection_reason, a.notified_at, a.created_at, a.updated_at
 		FROM event_announcements a
 		JOIN events e ON e.id = a.event_id
 		WHERE a.event_id = $1::uuid
@@ -124,7 +127,7 @@ func (r *Repository) ListPendingAnnouncements(ctx context.Context, festID string
 		SELECT a.id::text, a.fest_id::text, a.event_id::text, e.slug, e.name, a.timeline_item_id::text,
 		       a.title, a.body, a.category, a.attachments_json, a.status,
 		       a.created_by::text, a.requested_at, a.approved_by::text, a.approved_at,
-		       a.published_at, a.rejection_reason, a.notified_at, a.created_at, a.updated_at
+		       a.published_at, a.publish_at, a.rejection_reason, a.notified_at, a.created_at, a.updated_at
 		FROM event_announcements a
 		JOIN events e ON e.id = a.event_id
 		WHERE a.fest_id = $1::uuid AND a.status = 'pending_approval'
@@ -144,7 +147,7 @@ func (r *Repository) GetAnnouncementByID(ctx context.Context, eventID, announcem
 		SELECT a.id::text, a.fest_id::text, a.event_id::text, e.slug, e.name, a.timeline_item_id::text,
 		       a.title, a.body, a.category, a.attachments_json, a.status,
 		       a.created_by::text, a.requested_at, a.approved_by::text, a.approved_at,
-		       a.published_at, a.rejection_reason, a.notified_at, a.created_at, a.updated_at
+		       a.published_at, a.publish_at, a.rejection_reason, a.notified_at, a.created_at, a.updated_at
 		FROM event_announcements a
 		JOIN events e ON e.id = a.event_id
 		WHERE a.event_id = $1::uuid AND a.id = $2::uuid
@@ -152,7 +155,7 @@ func (r *Repository) GetAnnouncementByID(ctx context.Context, eventID, announcem
 		&a.ID, &a.FestID, &a.EventID, &a.EventSlug, &a.EventName, &a.TimelineItemID,
 		&a.Title, &a.Body, &a.Category, &rawAtt, &a.Status,
 		&a.CreatedBy, &a.RequestedAt, &a.ApprovedBy, &a.ApprovedAt,
-		&a.PublishedAt, &a.RejectionReason, &a.NotifiedAt, &a.CreatedAt, &a.UpdatedAt,
+		&a.PublishedAt, &a.PublishAt, &a.RejectionReason, &a.NotifiedAt, &a.CreatedAt, &a.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -176,12 +179,12 @@ func (r *Repository) CreateAnnouncement(ctx context.Context, a Announcement) (*A
 	err = r.db.QueryRow(ctx, `
 		INSERT INTO event_announcements (
 			fest_id, event_id, timeline_item_id, title, body, category, attachments_json,
-			status, created_by, requested_at, approved_by, approved_at, published_at
+			status, created_by, requested_at, approved_by, approved_at, published_at, publish_at
 		)
-		VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+		VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
 		RETURNING id::text
 	`, a.FestID, a.EventID, a.TimelineItemID, a.Title, a.Body, a.Category, attRaw,
-		a.Status, a.CreatedBy, a.RequestedAt, a.ApprovedBy, a.ApprovedAt, a.PublishedAt,
+		a.Status, a.CreatedBy, a.RequestedAt, a.ApprovedBy, a.ApprovedAt, a.PublishedAt, a.PublishAt,
 	).Scan(&id)
 	if err != nil {
 		return nil, fmt.Errorf("create announcement: %w", err)
@@ -198,10 +201,10 @@ func (r *Repository) UpdateAnnouncement(ctx context.Context, a Announcement) (*A
 		UPDATE event_announcements
 		SET title = $3, body = $4, category = $5, timeline_item_id = $6, attachments_json = $7,
 		    status = $8, requested_at = $9, approved_by = $10, approved_at = $11,
-		    published_at = $12, rejection_reason = $13, updated_at = CURRENT_TIMESTAMP
+		    published_at = $12, publish_at = $13, rejection_reason = $14, updated_at = CURRENT_TIMESTAMP
 		WHERE event_id = $1::uuid AND id = $2::uuid
 	`, a.EventID, a.ID, a.Title, a.Body, a.Category, a.TimelineItemID, attRaw,
-		a.Status, a.RequestedAt, a.ApprovedBy, a.ApprovedAt, a.PublishedAt, a.RejectionReason,
+		a.Status, a.RequestedAt, a.ApprovedBy, a.ApprovedAt, a.PublishedAt, a.PublishAt, a.RejectionReason,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("update announcement: %w", err)
@@ -236,7 +239,7 @@ func scanAnnouncements(rows pgx.Rows) ([]Announcement, error) {
 			&a.ID, &a.FestID, &a.EventID, &a.EventSlug, &a.EventName, &a.TimelineItemID,
 			&a.Title, &a.Body, &a.Category, &rawAtt, &a.Status,
 			&a.CreatedBy, &a.RequestedAt, &a.ApprovedBy, &a.ApprovedAt,
-			&a.PublishedAt, &a.RejectionReason, &a.NotifiedAt, &a.CreatedAt, &a.UpdatedAt,
+			&a.PublishedAt, &a.PublishAt, &a.RejectionReason, &a.NotifiedAt, &a.CreatedAt, &a.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan announcement: %w", err)
 		}
@@ -362,9 +365,16 @@ func (s *Service) CreateAnnouncement(ctx context.Context, festSlug, eventSlug, u
 		Category:       cat,
 		Attachments:    attachments,
 		Status:         AnnouncementStatusDraft,
+		PublishAt:      req.PublishAt,
 		CreatedBy:      &userID,
 	}
-	if req.Publish {
+	if req.PublishAt != nil && req.PublishAt.After(now) {
+		if !isFullFestOrg {
+			// Below full fest organiser: require approval before scheduled publishing.
+			a.Status = AnnouncementStatusPendingApproval
+			a.RequestedAt = &now
+		}
+	} else if req.Publish {
 		if isFullFestOrg {
 			a.Status = AnnouncementStatusPublished
 			a.ApprovedBy = &userID

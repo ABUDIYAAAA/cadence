@@ -388,6 +388,10 @@ func (r *Repository) ToggleTask(ctx context.Context, fest *fests.Fest, taskID, a
 		return nil, fmt.Errorf("lock task for toggle: %w", err)
 	}
 
+	if prevStatus == StatusCancelled {
+		return nil, ErrInvalidStatus
+	}
+
 	newStatus := StatusDone
 	now := time.Now().UTC()
 	var completedAt *time.Time = &now

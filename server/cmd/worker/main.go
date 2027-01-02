@@ -292,6 +292,53 @@ func main() {
 	}
 
 	reg.Register(notifService.NewDeadlineReminderWorker(15 * time.Minute))
+	schedWorker := worker.NewScheduledAnnouncementsWorker(dbPool, time.Minute, appLogger).
+		WithOnFestPublished(func(cbCtx context.Context, a worker.PublishedAnnouncement) {
+			var uids []string
+			var err error
+			if len(a.TargetRoleIDs) > 0 {
+				uids, err = festsRepo.ListRoleMemberUserIDs(cbCtx, a.FestID, a.TargetRoleIDs)
+			} else {
+				uids, err = festsRepo.ListMemberUserIDs(cbCtx, a.FestID)
+			}
+			if err != nil {
+				appLogger.Warn("failed to resolve scheduled fest announcement recipients", slog.String("announcement_id", a.ID), slog.Any("error", err))
+				return
+			}
+			meta := notifications.FestAnnouncementMetadata{
+				AnnouncementID: a.ID,
+				FestSlug:       a.FestSlug,
+				FestName:       a.FestName,
+				Category:       a.Category,
+				Title:          a.Title,
+			}
+			title, body := notifications.FormatFestAnnouncement(meta)
+			if err := notifService.EnqueueFanout(cbCtx, a.FestID, notifications.TypeFestAnnouncement, uids, title, body, meta); err != nil {
+				appLogger.Warn("failed to enqueue scheduled fest announcement notification", slog.String("announcement_id", a.ID), slog.Any("error", err))
+			}
+		}).
+		WithOnEventPublished(func(cbCtx context.Context, a worker.PublishedAnnouncement) {
+			uids, err := eventsRepo.ListConfirmedParticipantUserIDs(cbCtx, a.EventID)
+			if err != nil {
+				appLogger.Warn("failed to resolve scheduled event announcement recipients", slog.String("announcement_id", a.ID), slog.Any("error", err))
+				return
+			}
+			meta := notifications.EventAnnouncementMetadata{
+				AnnouncementID: a.ID,
+				EventID:        a.EventID,
+				EventSlug:      a.EventSlug,
+				EventName:      a.EventName,
+				FestSlug:       a.FestSlug,
+				FestName:       a.FestName,
+				Category:       a.Category,
+				Title:          a.Title,
+			}
+			title, body := notifications.FormatEventAnnouncement(meta)
+			if err := notifService.EnqueueFanout(cbCtx, a.FestID, notifications.TypeEventAnnouncement, uids, title, body, meta); err != nil {
+				appLogger.Warn("failed to enqueue scheduled event announcement notification", slog.String("announcement_id", a.ID), slog.Any("error", err))
+			}
+		})
+	reg.Register(schedWorker)
 	if backupService, bErr := backup.New(cfg, appLogger, auditRecorder); bErr != nil {
 		appLogger.Warn("database backup disabled", slog.Any("error", bErr))
 	} else if backupService != nil {

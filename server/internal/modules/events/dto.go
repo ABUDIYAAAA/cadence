@@ -247,6 +247,8 @@ type RegistrationResponse struct {
 	CancelledAt     *time.Time `json:"cancelled_at,omitempty"`
 	CancelledBy     *string    `json:"cancelled_by,omitempty"`
 	PromotedAt      *time.Time `json:"promoted_at,omitempty"`
+	Attended        bool       `json:"attended"`
+	AttendedAt      *time.Time `json:"attended_at,omitempty"`
 	CreatedAt       time.Time  `json:"created_at"`
 	UpdatedAt       time.Time  `json:"updated_at"`
 }

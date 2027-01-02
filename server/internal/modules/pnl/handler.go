@@ -130,6 +130,31 @@ func (h *Handler) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 	utils.JSON(w, http.StatusOK, entry)
 }
 
+func (h *Handler) HandleReverseBudgetApproval(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.GetUserID(r.Context())
+	if !ok || userID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	entryID := chi.URLParam(r, "entryId")
+	if _, err := uuid.Parse(entryID); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid entry id")
+		return
+	}
+	var req struct {
+		Reason string `json:"reason,omitempty"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&req)
+	}
+	res, err := h.service.ReverseBudgetApproval(r.Context(), chi.URLParam(r, "slug"), entryID, userID, req.Reason)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, res)
+}
+
 func (h *Handler) HandleDelete(w http.ResponseWriter, r *http.Request) {
 	userID, ok := auth.GetUserID(r.Context())
 	if !ok || userID == "" {

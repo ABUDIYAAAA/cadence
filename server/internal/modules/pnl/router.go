@@ -17,5 +17,6 @@ func RegisterRoutes(r chi.Router, h *Handler, authMiddleware func(http.Handler) 
 		r.Get("/{entryId}", h.HandleGet)
 		r.Patch("/{entryId}", h.HandleUpdate)
 		r.Delete("/{entryId}", h.HandleDelete)
+		r.Post("/{entryId}/reverse-budget", h.HandleReverseBudgetApproval)
 	})
 }

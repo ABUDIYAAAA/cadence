@@ -232,6 +232,20 @@ func (r *Repository) Update(ctx context.Context, e Entry) (*Entry, error) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	var linked bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM task_budget_items WHERE pnl_entry_id = $1::uuid
+		) OR EXISTS (
+			SELECT 1 FROM hospitality_budget_items WHERE pnl_entry_id = $1::uuid
+		)
+	`, e.ID).Scan(&linked); err != nil {
+		return nil, fmt.Errorf("check linked budget items for pnl update: %w", err)
+	}
+	if linked {
+		return nil, ErrLinkedBudgetItem
+	}
+
 	ct, err := tx.Exec(ctx, `
 		UPDATE fest_pnl_entries
 		SET entry_type = $3,
@@ -311,6 +325,121 @@ func (r *Repository) Delete(ctx context.Context, festID, entryID string) error {
 		return fmt.Errorf("record pnl delete audit: %w", err)
 	}
 	return tx.Commit(ctx)
+}
+
+// ReverseBudgetResult describes the budget item(s) reverted by ReverseBudgetApprovalTx.
+type ReverseBudgetResult struct {
+	EntryID               string   `json:"entry_id"`
+	RevertedTaskItems     []string `json:"reverted_task_items"`
+	RevertedHospitalItems []string `json:"reverted_hospitality_items"`
+}
+
+// ReverseBudgetApprovalTx atomically unlocks any task/hospitality budget items linked to entryID
+// (reverting them to 'needs_revision' and clearing pnl_entry_id), deletes the merged P&L entry,
+// and records a transactional audit event.
+func (r *Repository) ReverseBudgetApprovalTx(ctx context.Context, festID, entryID, actorID, reason string) (*ReverseBudgetResult, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin reverse budget tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var exists string
+	if err := tx.QueryRow(ctx, `
+		SELECT id::text FROM fest_pnl_entries
+		WHERE fest_id = $1::uuid AND id = $2::uuid
+		FOR UPDATE
+	`, festID, entryID).Scan(&exists); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrEntryNotFound
+		}
+		return nil, fmt.Errorf("lock pnl entry for reversal: %w", err)
+	}
+
+	note := strings.TrimSpace(reason)
+	if note == "" {
+		note = "Approval reversed from P&L ledger"
+	}
+
+	res := &ReverseBudgetResult{
+		EntryID:               entryID,
+		RevertedTaskItems:     []string{},
+		RevertedHospitalItems: []string{},
+	}
+
+	tRows, err := tx.Query(ctx, `
+		UPDATE task_budget_items
+		SET status = 'needs_revision',
+		    pnl_entry_id = NULL,
+		    review_comment = $2,
+		    reviewed_by = NULLIF($3, '')::uuid,
+		    reviewed_at = CURRENT_TIMESTAMP,
+		    updated_at = CURRENT_TIMESTAMP
+		WHERE pnl_entry_id = $1::uuid AND fest_id = $4::uuid
+		RETURNING id::text
+	`, entryID, note, actorID, festID)
+	if err != nil {
+		return nil, fmt.Errorf("revert task budget items: %w", err)
+	}
+	for tRows.Next() {
+		var id string
+		if err := tRows.Scan(&id); err != nil {
+			tRows.Close()
+			return nil, err
+		}
+		res.RevertedTaskItems = append(res.RevertedTaskItems, id)
+	}
+	tRows.Close()
+	if err := tRows.Err(); err != nil {
+		return nil, err
+	}
+
+	hRows, err := tx.Query(ctx, `
+		UPDATE hospitality_budget_items
+		SET status = 'needs_revision',
+		    pnl_entry_id = NULL,
+		    review_comment = $2,
+		    reviewed_by = NULLIF($3, '')::uuid,
+		    reviewed_at = CURRENT_TIMESTAMP,
+		    updated_at = CURRENT_TIMESTAMP
+		WHERE pnl_entry_id = $1::uuid AND fest_id = $4::uuid
+		RETURNING id::text
+	`, entryID, note, actorID, festID)
+	if err != nil {
+		return nil, fmt.Errorf("revert hospitality budget items: %w", err)
+	}
+	for hRows.Next() {
+		var id string
+		if err := hRows.Scan(&id); err != nil {
+			hRows.Close()
+			return nil, err
+		}
+		res.RevertedHospitalItems = append(res.RevertedHospitalItems, id)
+	}
+	hRows.Close()
+	if err := hRows.Err(); err != nil {
+		return nil, err
+	}
+
+	if _, err := tx.Exec(ctx, `DELETE FROM fest_pnl_entries WHERE fest_id = $1::uuid AND id = $2::uuid`, festID, entryID); err != nil {
+		return nil, fmt.Errorf("delete pnl entry on reversal: %w", err)
+	}
+
+	if err := r.recordAuditTx(ctx, tx, festID, actorID, pkgAudit.ActionPnLEntryDeleted, entryID,
+		fmt.Sprintf("Reversed budget approval and removed P&L entry %s", entryID),
+		map[string]any{
+			"reason":                     note,
+			"reverted_task_items":        res.RevertedTaskItems,
+			"reverted_hospitality_items": res.RevertedHospitalItems,
+		},
+	); err != nil {
+		return nil, fmt.Errorf("record pnl reversal audit: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit reverse budget tx: %w", err)
+	}
+	return res, nil
 }
 
 func actorIDFromCtx(ctx context.Context) string {

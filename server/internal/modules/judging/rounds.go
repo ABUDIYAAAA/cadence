@@ -146,6 +146,9 @@ func (s *Service) UpdateRound(ctx context.Context, festSlug, eventSlug, roundID,
 		if !isValidRoundStatus(st) {
 			return nil, ErrInvalidRoundStatus
 		}
+		if existing.ScoresLocked && st == RoundStatusDraft {
+			return nil, ErrScoresLocked
+		}
 		existing.Status = st
 	}
 	if req.RoundOrder != nil && *req.RoundOrder > 0 {

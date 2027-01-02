@@ -317,7 +317,7 @@ func TestAuditPipeline_WithTestcontainers(t *testing.T) {
 		poisonID := uuid.NewString()
 		healthyEv := pkg.NewSimpleEvent(pkg.ActionAuthLogout, pkg.TargetSession, uuid.NewString(), "healthy behind poison")
 
-		if err := writer.Enqueue(ctx, poisonID, "unregistered_queue", "bad.event", map[string]string{"x": "1"}); err != nil {
+		if err := writer.Enqueue(ctx, poisonID, "failing_queue", "bad.event", map[string]string{"x": "1"}); err != nil {
 			t.Fatalf("enqueue poison row: %v", err)
 		}
 		healthyID, err := enqueueTyped(false, healthyEv)
@@ -325,7 +325,11 @@ func TestAuditPipeline_WithTestcontainers(t *testing.T) {
 			t.Fatalf("enqueue healthy row: %v", err)
 		}
 
-		relay := outbox.NewRelay(env.pgPool, map[string]amqpqueue.Broker{queueName: broker}, outbox.RelayConfig{
+		failBroker := &alwaysFailBroker{err: fmt.Errorf("broker unavailable")}
+		relay := outbox.NewRelay(env.pgPool, map[string]amqpqueue.Broker{
+			queueName:       broker,
+			"failing_queue": failBroker,
+		}, outbox.RelayConfig{
 			BatchSize:   10,
 			MaxAttempts: 2,
 			BaseBackoff: 30 * time.Millisecond,
@@ -357,3 +361,14 @@ func TestAuditPipeline_WithTestcontainers(t *testing.T) {
 		}
 	})
 }
+
+type alwaysFailBroker struct {
+	err error
+}
+
+func (b *alwaysFailBroker) Publish(_ context.Context, _ []byte, _ ...amqpqueue.PublishOption) error {
+	return b.err
+}
+func (b *alwaysFailBroker) StartConsumers(_ context.Context, _ int, _ amqpqueue.Handler) {}
+func (b *alwaysFailBroker) IsHealthy() bool                                              { return false }
+func (b *alwaysFailBroker) Close() error                                                 { return nil }

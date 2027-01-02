@@ -277,6 +277,26 @@ func (r *Repository) CancelEventTx(ctx context.Context, festID, festSlug, eventS
 				}
 			}
 		}
+		// Also notify POCs of hospitality guests linked to the cancelled event.
+		if pRows, pErr := tx.Query(ctx, `
+			SELECT DISTINCT fm.user_id::text
+			FROM hospitality_guests g
+			JOIN hospitality_guest_pocs p ON p.guest_id = g.id
+			JOIN fest_members fm ON fm.id = p.member_id
+			WHERE g.fest_id = $1::uuid AND g.event_id = $2::uuid AND fm.user_id IS NOT NULL
+		`, festID, eventID); pErr == nil {
+			for pRows.Next() {
+				var uid string
+				if sErr := pRows.Scan(&uid); sErr == nil && uid != "" {
+					if _, ok := seenUID[uid]; !ok {
+						seenUID[uid] = struct{}{}
+						uids = append(uids, uid)
+					}
+				}
+			}
+			pRows.Close()
+		}
+
 		if len(uids) > 0 {
 			metaRaw, _ := json.Marshal(map[string]any{
 				"event_id":   eventID,

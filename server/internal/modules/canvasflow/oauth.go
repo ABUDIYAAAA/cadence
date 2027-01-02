@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"devclubxnst.com/cadence/internal/modules/fests"
+	pkgAudit "devclubxnst.com/cadence/pkg/audit"
 )
 
 func (s *Service) StartConnect(ctx context.Context, userID, scope, festSlug, returnPath string) (string, error) {
@@ -189,7 +190,16 @@ func (s *Service) Disconnect(ctx context.Context, userID, festSlug, connectionID
 			}
 		}
 	}
-	return s.repo.MarkConnectionDisconnected(ctx, conn.ID)
+	if err := s.repo.MarkConnectionDisconnected(ctx, conn.ID); err != nil {
+		return err
+	}
+	if conn.FestID != nil && *conn.FestID != "" {
+		s.recordAudit(ctx, *conn.FestID, userID, pkgAudit.ActionCanvasFlowConnectionDisconnected, conn.ID,
+			fmt.Sprintf("Disconnected CanvasFlow connection %s", conn.ID),
+			map[string]any{"connection_id": conn.ID, "scope": conn.Scope},
+		)
+	}
+	return nil
 }
 
 // --- Forms ---

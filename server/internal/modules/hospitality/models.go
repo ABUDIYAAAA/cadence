@@ -48,6 +48,7 @@ var (
 type Guest struct {
 	ID            string         `json:"id"`
 	FestID        string         `json:"fest_id"`
+	EventID       *string        `json:"event_id,omitempty"`
 	Name          string         `json:"name"`
 	RoleTitle     string         `json:"role_title"`
 	Organization  string         `json:"organization"`
@@ -124,6 +125,7 @@ type BudgetItem struct {
 // --- Requests ---
 
 type CreateGuestRequest struct {
+	EventID       *string    `json:"event_id,omitempty"`
 	Name          string     `json:"name"`
 	RoleTitle     string     `json:"role_title,omitempty"`
 	Organization  string     `json:"organization,omitempty"`
@@ -139,6 +141,7 @@ type CreateGuestRequest struct {
 }
 
 type UpdateGuestRequest struct {
+	EventID       *string    `json:"event_id,omitempty"`
 	Name          *string    `json:"name,omitempty"`
 	RoleTitle     *string    `json:"role_title,omitempty"`
 	Organization  *string    `json:"organization,omitempty"`

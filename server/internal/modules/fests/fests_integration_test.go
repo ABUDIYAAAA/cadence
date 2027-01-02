@@ -143,8 +143,10 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 			t.Fatalf("expected UUID-chunked slug on collision, got %q", second.Slug)
 		}
 
-		// Concurrent auto-slug creation with the exact same name: all 6 must succeed with unique slugs.
-		const concurrent = 6
+		// Concurrent auto-slug creation with the exact same name: 3 drafts for a dedicated owner
+		// (respecting MaxDraftFestsPerOwner = 5) must all succeed with unique UUID-chunked slugs.
+		_, authConc := seedUser("conc-owner@example.com", "Concurrent Owner")
+		const concurrent = 3
 		var (
 			cwg   sync.WaitGroup
 			cmu   sync.Mutex
@@ -157,7 +159,7 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 				defer cwg.Done()
 				<-start
 				creq := httptest.NewRequest(http.MethodPost, "/api/v3/fests", bytes.NewReader([]byte(`{"name":"Concurrent Fest"}`)))
-				authOwner(creq)
+				authConc(creq)
 				crec := httptest.NewRecorder()
 				r.ServeHTTP(crec, creq)
 				if crec.Code != http.StatusCreated {
@@ -1303,6 +1305,7 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 
 	// 10. Fest preferences (draft/archived non-organiser visibility) & editing all fest info.
 	t.Run("fest preferences control draft and archived visibility for non-organisers and allow full fest editing", func(t *testing.T) {
+		_, authOwner := seedUser("prefs-owner@example.com", "Prefs Owner")
 		cfReq := httptest.NewRequest(http.MethodPost, "/api/v3/fests", bytes.NewReader([]byte(`{"name":"Prefs Fest"}`)))
 		authOwner(cfReq)
 		cfRec := httptest.NewRecorder()
@@ -1398,9 +1401,9 @@ func TestFestsModule_FullStackWithTestcontainers(t *testing.T) {
 			t.Fatalf("unexpected edited fest: %+v", edited)
 		}
 
-		// Archived fests remain restricted to fest-level organisers and owners only.
-		if got := countMine(authP); got != 0 {
-			t.Fatalf("expected 0 fests for participant on archived fest, got %d", got)
+		// With ShowInArchivedToNonOrganisers=true, participants can view the archived fest (SYS-HIGH-10).
+		if got := countMine(authP); got != 1 {
+			t.Fatalf("expected 1 fest for participant on archived fest with ShowInArchivedToNonOrganisers=true, got %d", got)
 		}
 
 		// Clearing end_date to null works cleanly.

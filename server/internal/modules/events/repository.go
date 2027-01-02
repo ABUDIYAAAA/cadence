@@ -873,6 +873,30 @@ func (r *Repository) DeleteEvent(ctx context.Context, fest *fests.Fest, ev *Even
 		return nil, nil, fmt.Errorf("iterate event file keys for delete: %w", err)
 	}
 
+	// Collect chat attachment storage keys from event-scoped channels before cascade delete.
+	chatKeyRows, err := tx.Query(ctx, `
+		SELECT a.storage_key
+		FROM chat_message_attachments a
+		JOIN chat_messages m ON m.id = a.message_id
+		JOIN chat_channels c ON c.id = m.channel_id
+		WHERE c.fest_id = $1::uuid AND c.event_id = $2::uuid AND a.storage_key <> ''
+	`, fest.ID, ev.ID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("collect chat attachment keys for event delete: %w", err)
+	}
+	for chatKeyRows.Next() {
+		var k string
+		if err := chatKeyRows.Scan(&k); err != nil {
+			chatKeyRows.Close()
+			return nil, nil, fmt.Errorf("scan chat attachment key for event delete: %w", err)
+		}
+		deleteKeys = append(deleteKeys, k)
+	}
+	chatKeyRows.Close()
+	if err := chatKeyRows.Err(); err != nil {
+		return nil, nil, fmt.Errorf("iterate chat attachment keys for event delete: %w", err)
+	}
+
 	// Unlink polymorphic fest_tasks pointing to this event or its timeline items before cascading delete
 	// so tasks and their approved budget/P&L history are preserved without dangling references.
 	if _, err := tx.Exec(ctx, `

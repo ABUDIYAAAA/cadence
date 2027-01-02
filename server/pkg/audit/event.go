@@ -171,9 +171,10 @@ const (
 	ActionHospitalityBudgetReviewed  Action = "hospitality.budget_reviewed"
 
 	// CanvasFlow form lifecycle audit actions
-	ActionCanvasFlowFormCreated Action = "canvasflow.form_created"
-	ActionCanvasFlowFormUpdated Action = "canvasflow.form_updated"
-	ActionCanvasFlowFormDeleted Action = "canvasflow.form_deleted"
+	ActionCanvasFlowFormCreated            Action = "canvasflow.form_created"
+	ActionCanvasFlowFormUpdated            Action = "canvasflow.form_updated"
+	ActionCanvasFlowFormDeleted            Action = "canvasflow.form_deleted"
+	ActionCanvasFlowConnectionDisconnected Action = "canvasflow.connection_disconnected"
 
 	// Task budget item workflow audit actions
 	ActionTaskBudgetCreated  Action = "tasks.budget_created"

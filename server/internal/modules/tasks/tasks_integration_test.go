@@ -71,7 +71,7 @@ func TestTasksModule_FullStackWithTestcontainers(t *testing.T) {
 		}
 	}
 
-	_, authOwner := seedUser("owner@example.com", "Fest Owner")
+	ownerID, authOwner := seedUser("owner@example.com", "Fest Owner")
 	_, authOrg := seedUser("org@example.com", "Fest Organiser")
 	volID, authVol := seedUser("vol@example.com", "Fest Volunteer")
 	_, authVol2 := seedUser("vol2@example.com", "Other Volunteer")
@@ -121,6 +121,12 @@ func TestTasksModule_FullStackWithTestcontainers(t *testing.T) {
 
 	baseURL := "/api/v3/fests/" + fest.Slug + "/tasks"
 	linkedEventID := uuid.NewString()
+	if _, err := stack.PGPool.Exec(ctx, `
+		INSERT INTO events (id, fest_id, slug, name, start_time, end_time, status, visibility, participation_mode, created_by)
+		VALUES ($1::uuid, $2::uuid, $3, 'Audio Test Event', CURRENT_TIMESTAMP + INTERVAL '1 day', CURRENT_TIMESTAMP + INTERVAL '2 days', 'published', 'public', 'solo', $4::uuid)
+	`, linkedEventID, fest.ID, "audio-test-"+linkedEventID[:8], ownerID); err != nil {
+		t.Fatalf("seed linked event: %v", err)
+	}
 
 	t.Run("task CRUD, polymorphic links, organiser/volunteer assignee validation, independent subtask/task toggles, and comments", func(t *testing.T) {
 		// Assigning a participant (non-organiser) must fail with 400.

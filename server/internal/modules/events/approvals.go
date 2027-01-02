@@ -77,10 +77,15 @@ func (r *Repository) RequestEventPublish(ctx context.Context, festID, eventID, r
 			    publish_rejection_reason = NULL,
 			    updated_at = CURRENT_TIMESTAMP
 			WHERE fest_id = $1::uuid AND id = $2::uuid
+			  AND status IN ('draft', 'pending_approval')
 			RETURNING status
 		`, festID, eventID, requesterID).Scan(&status)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
+				var exists bool
+				if qErr := r.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM events WHERE fest_id = $1::uuid AND id = $2::uuid)`, festID, eventID).Scan(&exists); qErr == nil && exists {
+					return "", ErrInvalidEventTransition
+				}
 				return "", ErrEventNotFound
 			}
 			return "", err

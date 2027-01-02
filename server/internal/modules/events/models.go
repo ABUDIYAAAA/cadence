@@ -193,6 +193,8 @@ type Registration struct {
 	CancelledAt     *time.Time
 	CancelledBy     *string
 	PromotedAt      *time.Time
+	Attended        bool
+	AttendedAt      *time.Time
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
 }

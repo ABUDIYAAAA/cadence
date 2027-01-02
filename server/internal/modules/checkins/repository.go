@@ -779,13 +779,18 @@ func (r *Repository) HasConfirmedEventRegistration(ctx context.Context, eventID,
 	var ok bool
 	err := r.db.QueryRow(ctx, `
 		SELECT EXISTS (
-			SELECT 1 FROM event_registrations
-			WHERE event_id = $1::uuid AND user_id = $2::uuid AND status = 'confirmed'
+			SELECT 1
+			FROM event_registrations r
+			JOIN events e ON e.id = r.event_id
+			WHERE r.event_id = $1::uuid AND r.user_id = $2::uuid
+			  AND r.status = 'confirmed' AND e.status = 'published'
 		) OR EXISTS (
 			SELECT 1
 			FROM event_team_members tm
 			JOIN event_registrations r ON r.team_id = tm.team_id
-			WHERE r.event_id = $1::uuid AND r.status = 'confirmed' AND tm.user_id = $2::uuid
+			JOIN events e ON e.id = r.event_id
+			WHERE r.event_id = $1::uuid AND r.status = 'confirmed'
+			  AND e.status = 'published' AND tm.user_id = $2::uuid
 		)
 	`, eventID, userID).Scan(&ok)
 	if err != nil {

@@ -87,7 +87,7 @@ func (r *Repository) ListGuests(ctx context.Context, festID string, onlyForUserI
 		       g.phone, g.email, g.arriving_at, g.departing_at,
 		       g.travel_mode, g.travel_details, g.accommodation, g.notes, g.status,
 		       (SELECT COUNT(*) FROM hospitality_guest_pocs p WHERE p.guest_id = g.id) AS poc_count,
-		       g.created_by::text, g.created_at, g.updated_at
+		       g.event_id::text, g.created_by::text, g.created_at, g.updated_at
 		FROM hospitality_guests g
 		WHERE g.fest_id = $1::uuid
 	`
@@ -113,7 +113,7 @@ func (r *Repository) ListGuests(ctx context.Context, festID string, onlyForUserI
 			&g.ID, &g.FestID, &g.Name, &g.RoleTitle, &g.Organization,
 			&g.Phone, &g.Email, &g.ArrivingAt, &g.DepartingAt,
 			&g.TravelMode, &g.TravelDetails, &g.Accommodation, &g.Notes, &g.Status,
-			&g.POCCount, &g.CreatedBy, &g.CreatedAt, &g.UpdatedAt,
+			&g.POCCount, &g.EventID, &g.CreatedBy, &g.CreatedAt, &g.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -164,14 +164,14 @@ func (r *Repository) GetGuestByID(ctx context.Context, festID, guestID string) (
 		       g.phone, g.email, g.arriving_at, g.departing_at,
 		       g.travel_mode, g.travel_details, g.accommodation, g.notes, g.status,
 		       (SELECT COUNT(*) FROM hospitality_guest_pocs p WHERE p.guest_id = g.id) AS poc_count,
-		       g.created_by::text, g.created_at, g.updated_at
+		       g.event_id::text, g.created_by::text, g.created_at, g.updated_at
 		FROM hospitality_guests g
 		WHERE g.fest_id = $1::uuid AND g.id = $2::uuid
 	`, festID, guestID).Scan(
 		&g.ID, &g.FestID, &g.Name, &g.RoleTitle, &g.Organization,
 		&g.Phone, &g.Email, &g.ArrivingAt, &g.DepartingAt,
 		&g.TravelMode, &g.TravelDetails, &g.Accommodation, &g.Notes, &g.Status,
-		&g.POCCount, &g.CreatedBy, &g.CreatedAt, &g.UpdatedAt,
+		&g.POCCount, &g.EventID, &g.CreatedBy, &g.CreatedAt, &g.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrGuestNotFound
@@ -188,17 +188,27 @@ func (r *Repository) GetGuestByID(ctx context.Context, festID, guestID string) (
 	return &g, nil
 }
 
+func (r *Repository) EventBelongsToFest(ctx context.Context, festID, eventID string) (bool, error) {
+	var ok bool
+	if err := r.db.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM events WHERE id = $1::uuid AND fest_id = $2::uuid)
+	`, eventID, festID).Scan(&ok); err != nil {
+		return false, err
+	}
+	return ok, nil
+}
+
 func (r *Repository) CreateGuest(ctx context.Context, g Guest) (*Guest, error) {
 	var id string
 	err := r.db.QueryRow(ctx, `
 		INSERT INTO hospitality_guests (
-			fest_id, name, role_title, organization, phone, email,
+			fest_id, event_id, name, role_title, organization, phone, email,
 			arriving_at, departing_at, travel_mode, travel_details,
 			accommodation, notes, status, created_by
 		)
-		VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::uuid)
+		VALUES ($1::uuid, NULLIF($2, '')::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15::uuid)
 		RETURNING id::text
-	`, g.FestID, g.Name, g.RoleTitle, g.Organization, g.Phone, g.Email,
+	`, g.FestID, ptrStr(g.EventID), g.Name, g.RoleTitle, g.Organization, g.Phone, g.Email,
 		g.ArrivingAt, g.DepartingAt, g.TravelMode, g.TravelDetails,
 		g.Accommodation, g.Notes, g.Status, g.CreatedBy,
 	).Scan(&id)
@@ -211,11 +221,11 @@ func (r *Repository) CreateGuest(ctx context.Context, g Guest) (*Guest, error) {
 func (r *Repository) UpdateGuest(ctx context.Context, g Guest) (*Guest, error) {
 	tag, err := r.db.Exec(ctx, `
 		UPDATE hospitality_guests
-		SET name = $3, role_title = $4, organization = $5, phone = $6, email = $7,
-		    arriving_at = $8, departing_at = $9, travel_mode = $10, travel_details = $11,
-		    accommodation = $12, notes = $13, status = $14, updated_at = CURRENT_TIMESTAMP
+		SET event_id = NULLIF($3, '')::uuid, name = $4, role_title = $5, organization = $6, phone = $7, email = $8,
+		    arriving_at = $9, departing_at = $10, travel_mode = $11, travel_details = $12,
+		    accommodation = $13, notes = $14, status = $15, updated_at = CURRENT_TIMESTAMP
 		WHERE fest_id = $1::uuid AND id = $2::uuid
-	`, g.FestID, g.ID, g.Name, g.RoleTitle, g.Organization, g.Phone, g.Email,
+	`, g.FestID, g.ID, ptrStr(g.EventID), g.Name, g.RoleTitle, g.Organization, g.Phone, g.Email,
 		g.ArrivingAt, g.DepartingAt, g.TravelMode, g.TravelDetails,
 		g.Accommodation, g.Notes, g.Status,
 	)
@@ -226,6 +236,13 @@ func (r *Repository) UpdateGuest(ctx context.Context, g Guest) (*Guest, error) {
 		return nil, ErrGuestNotFound
 	}
 	return r.GetGuestByID(ctx, g.FestID, g.ID)
+}
+
+func ptrStr(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return strings.TrimSpace(*s)
 }
 
 func (r *Repository) DeleteGuest(ctx context.Context, festID, guestID string) error {

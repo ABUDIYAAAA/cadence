@@ -2,6 +2,7 @@ package hospitality
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"devclubxnst.com/cadence/internal/modules/fests"
 	"devclubxnst.com/cadence/internal/modules/pnl"
 	pkgAudit "devclubxnst.com/cadence/pkg/audit"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -155,9 +157,25 @@ func (s *Service) CreateGuest(ctx context.Context, festSlug, userID string, req 
 	if req.ArrivingAt != nil && req.DepartingAt != nil && req.DepartingAt.Before(*req.ArrivingAt) {
 		return nil, ErrInvalidTimelineTime
 	}
+	var eventID *string
+	if req.EventID != nil && strings.TrimSpace(*req.EventID) != "" {
+		eid := strings.TrimSpace(*req.EventID)
+		if _, err := uuid.Parse(eid); err != nil {
+			return nil, errors.New("invalid event_id")
+		}
+		ok, err := s.repo.EventBelongsToFest(ctx, fest.ID, eid)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, errors.New("event not found in fest")
+		}
+		eventID = &eid
+	}
 	createdBy := userID
 	guest, err := s.repo.CreateGuest(ctx, Guest{
 		FestID:        fest.ID,
+		EventID:       eventID,
 		Name:          name,
 		RoleTitle:     strings.TrimSpace(req.RoleTitle),
 		Organization:  strings.TrimSpace(req.Organization),
@@ -192,6 +210,24 @@ func (s *Service) UpdateGuest(ctx context.Context, festSlug, guestID, userID str
 			return nil, ErrInvalidGuestName
 		}
 		existing.Name = n
+	}
+	if req.EventID != nil {
+		eid := strings.TrimSpace(*req.EventID)
+		if eid == "" {
+			existing.EventID = nil
+		} else {
+			if _, err := uuid.Parse(eid); err != nil {
+				return nil, errors.New("invalid event_id")
+			}
+			ok, err := s.repo.EventBelongsToFest(ctx, fest.ID, eid)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				return nil, errors.New("event not found in fest")
+			}
+			existing.EventID = &eid
+		}
 	}
 	if req.RoleTitle != nil {
 		existing.RoleTitle = strings.TrimSpace(*req.RoleTitle)

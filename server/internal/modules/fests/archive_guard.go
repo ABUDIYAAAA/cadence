@@ -84,6 +84,15 @@ func (r *Repository) ArchiveExpiredFestsDetailed(ctx context.Context) ([]Archive
 		}
 		mRows.Close()
 
+		// Archive all active chat channels in the fest atomically with fest archival.
+		if _, err := tx.Exec(ctx, `
+			UPDATE chat_channels
+			SET is_archived = TRUE, updated_at = CURRENT_TIMESTAMP
+			WHERE fest_id = $1::uuid AND is_archived = FALSE
+		`, f.ID); err != nil {
+			return nil, err
+		}
+
 		if r.auditor != nil {
 			ev, aErr := pkgAudit.NewEvent(
 				pkgAudit.ActionFestAutoArchived,

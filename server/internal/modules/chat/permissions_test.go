@@ -116,6 +116,7 @@ func TestResolveMentionRecipients_EveryoneDoesNotLeakRestrictedChannel(t *testin
 			"ops-2":    true,
 			"outsider": true,
 			"blocked":  true,
+			"guest-1":  true,
 		},
 		roles: map[string][]string{
 			"role-ops": {"ops-1", "ops-2", "blocked"},

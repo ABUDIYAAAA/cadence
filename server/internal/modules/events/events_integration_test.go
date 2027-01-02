@@ -180,10 +180,13 @@ func TestEventsSponsorsTeams_FullStackWithTestcontainers(t *testing.T) {
 	r.ServeHTTP(rlRec, rlReq)
 	var rolesResp fests.RolesResponse
 	_ = json.Unmarshal(rlRec.Body.Bytes(), &rolesResp)
-	var partRoleID string
+	var partRoleID, orgRoleID string
 	for _, rl := range rolesResp.Roles {
 		if rl.Name == fests.SystemGroupParticipant {
 			partRoleID = rl.ID
+		}
+		if rl.Name == fests.SystemGroupOrganiser {
+			orgRoleID = rl.ID
 		}
 	}
 
@@ -205,7 +208,7 @@ func TestEventsSponsorsTeams_FullStackWithTestcontainers(t *testing.T) {
 		_ = json.Unmarshal(rec.Body.Bytes(), &m)
 		return m
 	}
-	orgMember := addMember("org@example.com", "")
+	orgMember := addMember("org@example.com", orgRoleID)
 	part1Member := addMember("p1@example.com", partRoleID)
 	_ = addMember("p2@example.com", partRoleID)
 	_ = addMember("p3@example.com", partRoleID)
@@ -1075,14 +1078,23 @@ func TestEventsSponsorsTeams_FullStackWithTestcontainers(t *testing.T) {
 			t.Fatalf("expected 403 for event organiser deleting evA, got %d", delARec.Code)
 		}
 
-		// 3. CAN add a co-organiser on evA (201), then remove so part1 can register as participant below.
+		// 3. CANNOT self-delegate: event organiser adding a co-organiser is blocked (403);
+		// fest-level organiser/owner must add & remove co-organisers.
 		addOtherEO := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+fest.Slug+"/events/"+evA.Slug+"/organisers",
 			bytes.NewReader([]byte(`{"member_id":"`+part1Member.ID+`"}`)))
 		authEvOrg(addOtherEO)
 		addOtherEORec := httptest.NewRecorder()
 		r.ServeHTTP(addOtherEORec, addOtherEO)
-		if addOtherEORec.Code != http.StatusCreated {
-			t.Fatalf("expected 201 for event organiser adding a co-organiser, got %d", addOtherEORec.Code)
+		if addOtherEORec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for event organiser adding a co-organiser, got %d", addOtherEORec.Code)
+		}
+		addByOwner := httptest.NewRequest(http.MethodPost, "/api/v3/fests/"+fest.Slug+"/events/"+evA.Slug+"/organisers",
+			bytes.NewReader([]byte(`{"member_id":"`+part1Member.ID+`"}`)))
+		authOwner(addByOwner)
+		addByOwnerRec := httptest.NewRecorder()
+		r.ServeHTTP(addByOwnerRec, addByOwner)
+		if addByOwnerRec.Code != http.StatusCreated {
+			t.Fatalf("expected 201 for owner adding a co-organiser, got %d", addByOwnerRec.Code)
 		}
 		rmOtherEO := httptest.NewRequest(http.MethodDelete, "/api/v3/fests/"+fest.Slug+"/events/"+evA.Slug+"/organisers/"+part1Member.ID, nil)
 		authOwner(rmOtherEO)
@@ -1312,6 +1324,7 @@ func TestEventsSponsorsTeams_FullStackWithTestcontainers(t *testing.T) {
 
 		// Verify GET /api/v3/media/* streams the uploaded PDF with application/pdf.
 		mediaReq := httptest.NewRequest(http.MethodGet, uploadedFile.FileURL, nil)
+		authOwner(mediaReq)
 		mediaRec := httptest.NewRecorder()
 		r.ServeHTTP(mediaRec, mediaReq)
 		if mediaRec.Code != http.StatusOK {
@@ -1402,7 +1415,7 @@ func TestEventsSponsorsTeams_FullStackWithTestcontainers(t *testing.T) {
 		// Shrinking event end_time before step2Start must fail with 409.
 		shrinkBody, _ := json.Marshal(map[string]any{"end_time": evStart.Add(12 * time.Hour)})
 		shrinkReq := httptest.NewRequest(http.MethodPatch, evBase, bytes.NewReader(shrinkBody))
-		authLead(shrinkReq)
+		authOrg(shrinkReq)
 		shrinkRec := httptest.NewRecorder()
 		r.ServeHTTP(shrinkRec, shrinkReq)
 		if shrinkRec.Code != http.StatusConflict {

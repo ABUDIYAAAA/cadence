@@ -361,7 +361,7 @@ func (r *Repository) ListRegistrations(ctx context.Context, eventID, statusFilte
 		SELECT er.id, er.event_id, er.user_id, COALESCE(u.email, er.participant_email), COALESCE(u.name, er.participant_name), er.team_id, COALESCE(t.name, er.team_name_snapshot),
 		       er.registered_by, er.status, er.rejection_reason,
 		       er.reviewed_by, er.reviewed_at, er.cancelled_at, er.cancelled_by,
-		       er.promoted_at, er.created_at, er.updated_at
+		       er.promoted_at, er.attended, er.attended_at, er.created_at, er.updated_at
 		FROM event_registrations er
 		LEFT JOIN users u ON u.id = er.user_id
 		LEFT JOIN event_teams t ON t.id = er.team_id
@@ -405,7 +405,7 @@ func (r *Repository) ListRegistrations(ctx context.Context, eventID, statusFilte
 			&reg.ID, &reg.EventID, &reg.UserID, &reg.UserEmail, &reg.UserName, &reg.TeamID, &reg.TeamName,
 			&reg.RegisteredBy, &reg.Status, &reg.RejectionReason,
 			&reg.ReviewedBy, &reg.ReviewedAt, &reg.CancelledAt, &reg.CancelledBy,
-			&reg.PromotedAt, &reg.CreatedAt, &reg.UpdatedAt,
+			&reg.PromotedAt, &reg.Attended, &reg.AttendedAt, &reg.CreatedAt, &reg.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan registration: %w", err)
 		}
@@ -930,7 +930,7 @@ func loadRegistrationTx(ctx context.Context, tx pgx.Tx, regID string) (*Registra
 		SELECT er.id, er.event_id, er.user_id, COALESCE(u.email, er.participant_email), COALESCE(u.name, er.participant_name), er.team_id, COALESCE(t.name, er.team_name_snapshot),
 		       er.registered_by, er.status, er.rejection_reason,
 		       er.reviewed_by, er.reviewed_at, er.cancelled_at, er.cancelled_by,
-		       er.promoted_at, er.created_at, er.updated_at
+		       er.promoted_at, er.attended, er.attended_at, er.created_at, er.updated_at
 		FROM event_registrations er
 		LEFT JOIN users u ON u.id = er.user_id
 		LEFT JOIN event_teams t ON t.id = er.team_id
@@ -939,7 +939,7 @@ func loadRegistrationTx(ctx context.Context, tx pgx.Tx, regID string) (*Registra
 		&reg.ID, &reg.EventID, &reg.UserID, &reg.UserEmail, &reg.UserName, &reg.TeamID, &reg.TeamName,
 		&reg.RegisteredBy, &reg.Status, &reg.RejectionReason,
 		&reg.ReviewedBy, &reg.ReviewedAt, &reg.CancelledAt, &reg.CancelledBy,
-		&reg.PromotedAt, &reg.CreatedAt, &reg.UpdatedAt,
+		&reg.PromotedAt, &reg.Attended, &reg.AttendedAt, &reg.CreatedAt, &reg.UpdatedAt,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("load registration %s: %w", regID, err)
@@ -1109,6 +1109,9 @@ func (s *Service) PromoteRegistration(ctx context.Context, festSlug, eventSlug, 
 	if err != nil {
 		return nil, err
 	}
+	if ev.Status != StatusPublished {
+		return nil, ErrRegistrationClosed
+	}
 	reg, err := s.repo.PromoteRegistration(ctx, fest, ev, regID)
 	if err != nil {
 		return nil, err
@@ -1126,6 +1129,9 @@ func (s *Service) ReviewRegistration(ctx context.Context, festSlug, eventSlug, r
 	fest, ev, err := s.authorizeEventManager(ctx, festSlug, eventSlug, reviewerID, fests.PermFestRegistrationsManage)
 	if err != nil {
 		return nil, err
+	}
+	if ev.Status != StatusPublished {
+		return nil, ErrRegistrationClosed
 	}
 	decision := strings.ToLower(strings.TrimSpace(req.Status))
 	if decision != "approved" && decision != "rejected" && decision != "waitlisted" {
@@ -1378,6 +1384,8 @@ func toRegistrationResponse(reg Registration) RegistrationResponse {
 		CancelledAt:     reg.CancelledAt,
 		CancelledBy:     reg.CancelledBy,
 		PromotedAt:      reg.PromotedAt,
+		Attended:        reg.Attended,
+		AttendedAt:      reg.AttendedAt,
 		CreatedAt:       reg.CreatedAt,
 		UpdatedAt:       reg.UpdatedAt,
 	}

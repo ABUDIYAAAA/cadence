@@ -264,6 +264,14 @@ func (s *Service) Update(ctx context.Context, festSlug, entryID, userID string, 
 	return res, err
 }
 
+func (s *Service) ReverseBudgetApproval(ctx context.Context, festSlug, entryID, userID, reason string) (*ReverseBudgetResult, error) {
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestPnLDelete)
+	if err != nil {
+		return nil, err
+	}
+	return s.repo.ReverseBudgetApprovalTx(ctx, fest.ID, entryID, userID, reason)
+}
+
 func (s *Service) Delete(ctx context.Context, festSlug, entryID, userID string) error {
 	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestPnLDelete)
 	if err != nil {

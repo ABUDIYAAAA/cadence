@@ -630,7 +630,10 @@ func (r *Repository) UpdateBudgetItem(ctx context.Context, b BudgetItem) (*Budge
 	tag, err := r.db.Exec(ctx, `
 		UPDATE hospitality_budget_items
 		SET title = $3, entry_type = $4, amount = $5, reason = $6, proof_url = $7,
-		    status = $8, review_comment = $9, reviewed_by = $10::uuid, reviewed_at = $11,
+		    status = $8,
+		    review_comment = CASE WHEN $8 = 'pending_approval' THEN '' ELSE $9 END,
+		    reviewed_by = CASE WHEN $8 = 'pending_approval' THEN NULL ELSE $10::uuid END,
+		    reviewed_at = CASE WHEN $8 = 'pending_approval' THEN NULL ELSE $11 END,
 		    pnl_entry_id = $12::uuid, updated_at = CURRENT_TIMESTAMP
 		WHERE guest_id = $1::uuid AND id = $2::uuid AND status <> 'approved'
 	`, b.GuestID, b.ID, b.Title, b.EntryType, b.Amount, b.Reason, b.ProofURL,

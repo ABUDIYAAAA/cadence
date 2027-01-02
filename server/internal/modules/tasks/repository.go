@@ -397,10 +397,12 @@ func (r *Repository) ToggleTask(ctx context.Context, fest *fests.Fest, taskID, a
 		SET status = $3, completed_at = $4, completed_by = $5, updated_at = CURRENT_TIMESTAMP
 		WHERE id = $1 AND fest_id = $2
 		RETURNING id, fest_id, title, description, status, priority, deadline,
-		          linked_type, linked_id, department_id::text, completed_at, completed_by, created_by, created_at, updated_at
+		          linked_type, linked_id, department_id::text, budget_type, budget_amount, actual_amount,
+		          completed_at, completed_by, created_by, created_at, updated_at
 	`, taskID, fest.ID, newStatus, completedAt, completedBy).Scan(
 		&out.ID, &out.FestID, &out.Title, &out.Description, &out.Status, &out.Priority, &out.Deadline,
-		&out.LinkedType, &out.LinkedID, &out.DepartmentID, &out.CompletedAt, &out.CompletedBy, &out.CreatedBy, &out.CreatedAt, &out.UpdatedAt,
+		&out.LinkedType, &out.LinkedID, &out.DepartmentID, &out.BudgetType, &out.BudgetAmount, &out.ActualAmount,
+		&out.CompletedAt, &out.CompletedBy, &out.CreatedBy, &out.CreatedAt, &out.UpdatedAt,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("toggle task: %w", err)
@@ -814,7 +816,7 @@ func (r *Repository) ValidateLinkInFest(ctx context.Context, festID, linkedType,
 		}
 		return ok, nil
 	default:
-		return true, nil
+		return false, nil
 	}
 }
 

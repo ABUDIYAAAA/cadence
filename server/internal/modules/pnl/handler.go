@@ -12,6 +12,7 @@ import (
 	"devclubxnst.com/cadence/pkg/utils"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type Handler struct {
@@ -148,6 +149,11 @@ func (h *Handler) HandleDelete(w http.ResponseWriter, r *http.Request) {
 }
 
 func writeError(w http.ResponseWriter, err error) {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+		utils.ErrorJSON(w, http.StatusConflict, "a conflicting P&L entry already exists")
+		return
+	}
 	switch {
 	case errors.Is(err, fests.ErrFestNotFound), errors.Is(err, ErrEntryNotFound):
 		utils.ErrorJSON(w, http.StatusNotFound, err.Error())

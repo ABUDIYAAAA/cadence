@@ -511,13 +511,6 @@ func (s *Service) UpdateTaskFinance(ctx context.Context, festSlug, taskID, userI
 	if err != nil {
 		return nil, err
 	}
-	_, callerAccess, err := s.festsSvc.GetFestWithAccess(ctx, festSlug, userID)
-	if err != nil {
-		return nil, mapFestErr(err)
-	}
-	if !canSyncTaskFinance(callerAccess) {
-		return nil, ErrForbidden
-	}
 	safeProofURL, err := pnl.ValidateOptionalProofURL(req.ProofURL)
 	if err != nil {
 		return nil, err

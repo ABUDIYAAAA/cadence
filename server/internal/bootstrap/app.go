@@ -17,7 +17,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
-	"devclubxnst.com/cadence/internal/backup"
 	"devclubxnst.com/cadence/internal/config"
 	"devclubxnst.com/cadence/internal/database"
 	"devclubxnst.com/cadence/internal/media"
@@ -271,17 +270,8 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	authMiddleware := auth.AuthMiddlewareWithStore(cfg, cookieManager, tokenVersionStore)
 	optionalAuthMiddleware := auth.OptionalAuthMiddleware(cfg, cookieManager)
 
-	// Scheduled PostgreSQL backups to Cloudflare R2 (disabled when BACKUP_DISABLED=true or R2_* unset)
-	backupService, err := backup.New(cfg, appLogger, auditRecorder)
-	if err != nil {
-		appLogger.Warn("database backup disabled", slog.Any("error", err))
-	} else if backupService != nil {
-		backupService.Start(ctx)
-	} else if cfg.BackupDisabled {
-		appLogger.Info("database backup disabled: BACKUP_DISABLED=true")
-	} else {
-		appLogger.Info("database backup disabled: R2 credentials not configured")
-	}
+	// Scheduled PostgreSQL backups and task deadline reminders run in cmd/worker (SYS-MED-02)
+	// so multi-replica cmd/api instances never run overlapping pg_dump jobs or duplicate reminder loops.
 
 	// Realtime WebSocket Hub, Redis Pub/Sub Broker & single-use Ticket Store
 	wsBroker := realtime.NewRedisBroker(redisClient, appLogger)
@@ -360,7 +350,6 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	notifRepo := notifications.NewRepository(dbPool)
 	notifService := notifications.NewService(notifRepo, wsHub, appLogger).WithOutbox(outboxWriter)
 	notifHandler := notifications.NewHandler(notifService)
-	notifService.StartDeadlineReminderWorker(ctx, 15*time.Minute)
 
 	// Profit & Loss sheet module (strictly scoped via fest.pnl.* permissions, owner-only by default)
 	pnlRepo := pnl.NewRepository(dbPool)

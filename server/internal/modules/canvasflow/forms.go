@@ -301,7 +301,7 @@ func (s *Service) CreateOrAttachForm(ctx context.Context, festSlug, userID strin
 	if err != nil {
 		return nil, err
 	}
-	if saved.EventID != nil && *saved.EventID != "" && saved.Deadline != nil && s.hooks.SyncEventRegEnd != nil {
+	if saved.Purpose == PurposeRegistration && saved.EventID != nil && *saved.EventID != "" && saved.Deadline != nil && s.hooks.SyncEventRegEnd != nil {
 		_ = s.hooks.SyncEventRegEnd(ctx, fest.ID, *saved.EventID, saved.Deadline)
 	}
 	s.decorateForm(fest.Slug, saved)
@@ -379,11 +379,19 @@ func (s *Service) UpdateForm(ctx context.Context, festSlug, formID, userID strin
 	if err != nil {
 		return nil, err
 	}
-	if req.Deadline != nil && updated.EventID != nil && *updated.EventID != "" && s.hooks.SyncEventRegEnd != nil {
+	if updated.Purpose == PurposeRegistration && req.Deadline != nil && updated.EventID != nil && *updated.EventID != "" && s.hooks.SyncEventRegEnd != nil {
 		_ = s.hooks.SyncEventRegEnd(ctx, fest.ID, *updated.EventID, updated.Deadline)
 	}
 	s.decorateForm(fest.Slug, updated)
 	return updated, nil
+}
+
+func (s *Service) DeleteForm(ctx context.Context, festSlug, formID, userID string) error {
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestFormsManage)
+	if err != nil {
+		return err
+	}
+	return s.repo.DeleteForm(ctx, fest.ID, formID)
 }
 
 func (s *Service) SyncFormSchema(ctx context.Context, festSlug, formID, userID string) (*Form, error) {

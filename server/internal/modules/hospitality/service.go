@@ -140,6 +140,9 @@ func (s *Service) CreateGuest(ctx context.Context, festSlug, userID string, req 
 	if !isValidGuestStatus(status) {
 		return nil, ErrInvalidGuestStatus
 	}
+	if req.ArrivingAt != nil && req.DepartingAt != nil && req.DepartingAt.Before(*req.ArrivingAt) {
+		return nil, ErrInvalidTimelineTime
+	}
 	createdBy := userID
 	guest, err := s.repo.CreateGuest(ctx, Guest{
 		FestID:        fest.ID,
@@ -195,6 +198,9 @@ func (s *Service) UpdateGuest(ctx context.Context, festSlug, guestID, userID str
 	}
 	if req.DepartingAt != nil {
 		existing.DepartingAt = req.DepartingAt
+	}
+	if existing.ArrivingAt != nil && existing.DepartingAt != nil && existing.DepartingAt.Before(*existing.ArrivingAt) {
+		return nil, ErrInvalidTimelineTime
 	}
 	if req.TravelMode != nil {
 		existing.TravelMode = strings.TrimSpace(*req.TravelMode)

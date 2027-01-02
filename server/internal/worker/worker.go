@@ -160,6 +160,14 @@ func Run(ctx context.Context, workers []Worker) error {
 		wg.Add(1)
 		go func(wk Worker) {
 			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					errOnce.Do(func() {
+						firstErr = fmt.Errorf("worker %q panicked: %v", wk.Name(), r)
+					})
+					cancel()
+				}
+			}()
 			if err := wk.Run(runCtx); err != nil {
 				errOnce.Do(func() {
 					firstErr = fmt.Errorf("worker %q: %w", wk.Name(), err)

@@ -185,6 +185,15 @@ func (s *Service) UpsertMember(ctx context.Context, festSlug, deptID, actorID st
 			return ErrInvalidMember
 		}
 	}
+	if req.IsHead {
+		ok, hErr := s.repo.IsEligibleHead(ctx, fest.ID, req.MemberID)
+		if hErr != nil {
+			return hErr
+		}
+		if !ok {
+			return ErrInvalidMember
+		}
+	}
 	if err := s.repo.UpsertMember(ctx, fest.ID, deptID, req.MemberID, req.IsHead, actorID); err != nil {
 		return err
 	}
@@ -202,6 +211,15 @@ func (s *Service) UpdateMemberHead(ctx context.Context, festSlug, deptID, member
 	}
 	if _, err := s.repo.GetByID(ctx, fest.ID, deptID); err != nil {
 		return err
+	}
+	if isHead {
+		ok, hErr := s.repo.IsEligibleHead(ctx, fest.ID, memberID)
+		if hErr != nil {
+			return hErr
+		}
+		if !ok {
+			return ErrInvalidMember
+		}
 	}
 	if err := s.repo.UpdateMemberHead(ctx, deptID, memberID, isHead); err != nil {
 		return err

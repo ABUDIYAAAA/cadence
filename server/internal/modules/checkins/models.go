@@ -24,6 +24,7 @@ var (
 	ErrGateClosed        = errors.New("this check-in gate is outside its open time window")
 	ErrInvalidGateName   = errors.New("gate name must be between 2 and 120 characters")
 	ErrInvalidScanMode   = errors.New("scan_mode must be individual or team_leader")
+	ErrInvalidGateWindow = errors.New("closes_at must be after opens_at")
 	ErrInvalidCodeMode   = errors.New("code_mode must be static or rotating")
 	ErrInvalidTicket     = errors.New("invalid or tampered check-in ticket")
 	ErrWrongFestTicket   = errors.New("ticket does not belong to this fest")

@@ -230,6 +230,24 @@ func (h *Handler) HandleUpdateForm(w http.ResponseWriter, r *http.Request) {
 	utils.JSON(w, http.StatusOK, updated)
 }
 
+func (h *Handler) HandleDeleteForm(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.GetUserID(r.Context())
+	if !ok || userID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	formID := chi.URLParam(r, "formId")
+	if _, err := uuid.Parse(formID); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid form id")
+		return
+	}
+	if err := h.service.DeleteForm(r.Context(), chi.URLParam(r, "slug"), formID, userID); err != nil {
+		writeError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (h *Handler) HandleSyncFormSchema(w http.ResponseWriter, r *http.Request) {
 	userID, ok := auth.GetUserID(r.Context())
 	if !ok || userID == "" {

@@ -343,7 +343,14 @@ func (b *AMQPBroker) handleDelivery(ctx context.Context, ch *amqp.Channel, deliv
 		Attempt:   attempt,
 	}
 
-	err := handler(ctx, msg)
+	err := func() (callErr error) {
+		defer func() {
+			if r := recover(); r != nil {
+				callErr = fmt.Errorf("amqp handler panic on %s: %v", b.cfg.QueueName, r)
+			}
+		}()
+		return handler(ctx, msg)
+	}()
 	if err == nil {
 		_ = delivery.Ack(false)
 		return

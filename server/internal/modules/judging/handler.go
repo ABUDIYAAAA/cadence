@@ -490,6 +490,7 @@ func (h *Handler) HandleAutoDistribute(w http.ResponseWriter, r *http.Request) {
 
 // readUploadBody supports both multipart/form-data (`file` field) and raw text/csv bodies.
 func readUploadBody(r *http.Request) ([]byte, error) {
+	r.Body = http.MaxBytesReader(nil, r.Body, maxImportBytes+1)
 	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
 	if strings.HasPrefix(ct, "multipart/form-data") {
 		if err := r.ParseMultipartForm(maxImportBytes); err != nil {
@@ -500,9 +501,17 @@ func readUploadBody(r *http.Request) ([]byte, error) {
 			return nil, ErrInvalidImportData
 		}
 		defer file.Close()
-		return io.ReadAll(io.LimitReader(file, maxImportBytes))
+		data, err := io.ReadAll(io.LimitReader(file, maxImportBytes+1))
+		if err != nil || int64(len(data)) > maxImportBytes {
+			return nil, ErrInvalidImportData
+		}
+		return data, nil
 	}
-	return io.ReadAll(io.LimitReader(r.Body, maxImportBytes))
+	data, err := io.ReadAll(io.LimitReader(r.Body, maxImportBytes+1))
+	if err != nil || int64(len(data)) > maxImportBytes {
+		return nil, ErrInvalidImportData
+	}
+	return data, nil
 }
 
 func writeError(w http.ResponseWriter, err error) {

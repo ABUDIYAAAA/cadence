@@ -39,6 +39,7 @@ func RegisterRoutes(
 			r.Get("/remote", h.HandleListRemoteForms)
 			r.Post("/", h.HandleCreateOrAttachForm)
 			r.Patch("/{formId}", h.HandleUpdateForm)
+			r.Delete("/{formId}", h.HandleDeleteForm)
 			r.Post("/{formId}/sync-schema", h.HandleSyncFormSchema)
 			r.Post("/{formId}/sync-responses", h.HandleSyncFormResponses)
 			r.Get("/{formId}/viewers", h.HandleListFormViewers)

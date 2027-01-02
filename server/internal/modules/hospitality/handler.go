@@ -375,7 +375,8 @@ func writeError(w http.ResponseWriter, err error) {
 		errors.Is(err, ErrInvalidTimelineTime),
 		errors.Is(err, ErrInvalidBudgetTitle),
 		errors.Is(err, ErrInvalidBudgetEntryType),
-		errors.Is(err, ErrInvalidBudgetAmount):
+		errors.Is(err, ErrInvalidBudgetAmount),
+		errors.Is(err, utils.ErrInvalidURLScheme):
 		utils.ErrorJSON(w, http.StatusBadRequest, err.Error())
 	default:
 		utils.ErrorJSON(w, http.StatusInternalServerError, "internal server error")

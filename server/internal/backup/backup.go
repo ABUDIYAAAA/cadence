@@ -15,6 +15,7 @@ import (
 
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
+	"github.com/redis/go-redis/v9"
 
 	"devclubxnst.com/cadence/internal/config"
 	"devclubxnst.com/cadence/pkg/audit"
@@ -37,9 +38,45 @@ type Service struct {
 	logger    *slog.Logger
 	auditor   audit.Recorder
 
-	mu         sync.Mutex // serialises runs so a slow backup never overlaps the next tick
-	lastFailed bool       // audit only transitions, so a healthy schedule adds no noise
-	_          struct{}   // serialises runs so a slow backup never overlaps the next tick
+	mu         sync.Mutex    // serialises runs so a slow backup never overlaps the next tick
+	lastFailed bool          // audit only transitions, so a healthy schedule adds no noise
+	redis      *redis.Client // optional distributed lock across multiple worker replicas
+}
+
+// WithRedisLock attaches an optional Redis client so multi-replica deployments
+// never execute overlapping pg_dump uploads simultaneously (SYS-MED-02).
+func (s *Service) WithRedisLock(client *redis.Client) *Service {
+	s.redis = client
+	return s
+}
+
+var releaseLockScript = redis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+	return redis.call("DEL", KEYS[1])
+end
+return 0
+`)
+
+func (s *Service) acquireDistributedLock(ctx context.Context) (func(), bool) {
+	if s.redis == nil {
+		return func() {}, true
+	}
+	const lockKey = "cadence:backup:pg_dump:lock"
+	token := fmt.Sprintf("%d-%d", os.Getpid(), time.Now().UnixNano())
+	ok, err := s.redis.SetNX(ctx, lockKey, token, dumpTimeout+uploadTimeout).Result()
+	if err != nil {
+		s.logger.Warn("backup lock unavailable; skipping tick to avoid overlapping pg_dump", slog.Any("error", err))
+		return nil, false
+	}
+	if !ok {
+		s.logger.Info("backup skipped; another replica holds the distributed lock")
+		return nil, false
+	}
+	return func() {
+		releaseCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = releaseLockScript.Run(releaseCtx, s.redis, []string{lockKey}, token).Err()
+	}, true
 }
 
 // New builds a backup service from config. It returns nil, nil when R2 is not configured.
@@ -130,6 +167,12 @@ func (s *Service) audit(ctx context.Context, action audit.Action, desc string, m
 func (s *Service) Run(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	release, ok := s.acquireDistributedLock(ctx)
+	if !ok {
+		return nil
+	}
+	defer release()
 
 	metrics.BackupLastRunTimestamp.SetToCurrentTime()
 
@@ -236,7 +279,11 @@ func (s *Service) prune(ctx context.Context) {
 		return
 	}
 	cutoff := time.Now().Add(-s.retention)
-	for obj := range s.client.ListObjects(ctx, s.bucket, minio.ListObjectsOptions{Prefix: s.prefix + "/"}) {
+	prefix := ""
+	if s.prefix != "" {
+		prefix = strings.TrimSuffix(s.prefix, "/") + "/"
+	}
+	for obj := range s.client.ListObjects(ctx, s.bucket, minio.ListObjectsOptions{Prefix: prefix}) {
 		if obj.Err != nil {
 			s.logger.Warn("backup prune: list failed", slog.Any("error", obj.Err))
 			return

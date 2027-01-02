@@ -207,6 +207,9 @@ func (s *Service) CreateGate(ctx context.Context, festSlug, userID string, req C
 	if err != nil {
 		return nil, err
 	}
+	if req.OpensAt != nil && req.ClosesAt != nil && !req.ClosesAt.After(*req.OpensAt) {
+		return nil, ErrInvalidGateWindow
+	}
 	createdBy := userID
 
 	gate, err := s.repo.CreateGate(ctx, Gate{
@@ -325,6 +328,9 @@ func (s *Service) UpdateGate(ctx context.Context, festSlug, gateID, userID strin
 	}
 	if req.ClosesAt != nil {
 		existing.ClosesAt = req.ClosesAt
+	}
+	if existing.OpensAt != nil && existing.ClosesAt != nil && !existing.ClosesAt.After(*existing.OpensAt) {
+		return nil, ErrInvalidGateWindow
 	}
 	if err := s.repo.ValidateOptionalGateLinks(ctx, fest.ID, existing.TimelineItemID, existing.TaskID); err != nil {
 		return nil, err

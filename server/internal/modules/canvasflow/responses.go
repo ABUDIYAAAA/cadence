@@ -391,6 +391,12 @@ func (s *Service) RunKeepaliveAndReconcile(ctx context.Context) {
 				page, pErr = s.client.ListResponses(ctx, tok, form.RemoteFormID, cursor)
 				return pErr
 			}); err != nil {
+				var apiErr *APIError
+				if errors.As(err, &apiErr) && apiErr.Status == 404 {
+					s.logger.Warn("canvasflow remote form returned 404; deactivating local form",
+						slog.String("form_id", form.ID), slog.String("remote_form_id", form.RemoteFormID))
+					_ = s.repo.DeactivateForm(ctx, form.ID)
+				}
 				break
 			}
 			for j := range page.Responses {

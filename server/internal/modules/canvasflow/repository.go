@@ -420,6 +420,29 @@ func (r *Repository) UpdateFormSchema(ctx context.Context, formID string, schema
 	return err
 }
 
+func (r *Repository) DeactivateForm(ctx context.Context, formID string) error {
+	_, err := r.db.Exec(ctx, `
+		UPDATE canvasflow_forms
+		SET is_active = FALSE, updated_at = CURRENT_TIMESTAMP
+		WHERE id = $1::uuid
+	`, formID)
+	return err
+}
+
+func (r *Repository) DeleteForm(ctx context.Context, festID, formID string) error {
+	tag, err := r.db.Exec(ctx, `
+		DELETE FROM canvasflow_forms
+		WHERE fest_id = $1::uuid AND id = $2::uuid
+	`, festID, formID)
+	if err != nil {
+		return fmt.Errorf("delete canvasflow form: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrFormNotFound
+	}
+	return nil
+}
+
 // --- Webhooks (Atomic Idempotent Ingest + Outbox Enqueue) ---
 
 func (r *Repository) RecordWebhookAndEnqueueSync(ctx context.Context, ev *WebhookEvent, rawPayload []byte) (inserted bool, err error) {

@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"devclubxnst.com/cadence/internal/backup"
 	"devclubxnst.com/cadence/internal/bootstrap"
 	"github.com/redis/go-redis/v9"
 	"devclubxnst.com/cadence/internal/config"
@@ -279,6 +280,12 @@ func main() {
 	}
 
 	notifService := notifications.NewService(notifications.NewRepository(dbPool), notifPublisher, appLogger)
+	notifService.StartDeadlineReminderWorker(ctx, 15*time.Minute)
+	if backupService, bErr := backup.New(cfg, appLogger, auditRecorder); bErr != nil {
+		appLogger.Warn("database backup disabled", slog.Any("error", bErr))
+	} else if backupService != nil {
+		backupService.WithRedisLock(redisClient).Start(ctx)
+	}
 	reg.Register(notifications.NewWorker(notifFanoutBroker, notifService, concurrency, appLogger))
 	reg.Register(chat.NewWorker(
 		chatNotifBroker,

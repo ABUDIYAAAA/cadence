@@ -182,6 +182,34 @@ func (r *Repository) Delete(ctx context.Context, festID, deptID string) error {
 	return nil
 }
 
+// IsEligibleHead returns true when memberID belongs to festID and holds an organiser-flagged
+// group (including pending invites, excluding participants).
+func (r *Repository) IsEligibleHead(ctx context.Context, festID, memberID string) (bool, error) {
+	var ok bool
+	err := r.db.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM fest_members fm
+			JOIN fests f ON f.id = fm.fest_id
+			WHERE fm.fest_id = $1::uuid
+			  AND fm.id = $2::uuid
+			  AND (
+			      fm.user_id = f.owner_id
+			      OR EXISTS (
+			          SELECT 1
+			          FROM fest_member_groups mg
+			          JOIN fest_permission_groups g ON g.id = mg.group_id
+			          WHERE mg.member_id = fm.id AND g.is_organiser = TRUE
+			      )
+			  )
+		)
+	`, festID, memberID).Scan(&ok)
+	if err != nil {
+		return false, fmt.Errorf("check eligible department head: %w", err)
+	}
+	return ok, nil
+}
+
 func (r *Repository) UpsertMember(ctx context.Context, festID, deptID, memberID string, isHead bool, addedBy string) error {
 	_, err := r.db.Exec(ctx, `
 		INSERT INTO fest_department_members (department_id, member_id, is_head, added_by)

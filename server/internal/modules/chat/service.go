@@ -603,9 +603,12 @@ func (s *Service) DeleteMessage(ctx context.Context, festSlug, channelID, messag
 }
 
 func (s *Service) SetReaction(ctx context.Context, festSlug, channelID, messageID, userID, rawEmoji string, add bool) error {
-	_, _, chAccess, err := s.authorizeChannel(ctx, festSlug, channelID, userID)
+	_, ch, chAccess, err := s.authorizeChannel(ctx, festSlug, channelID, userID)
 	if err != nil {
 		return err
+	}
+	if ch.IsArchived && !chAccess.CanModerate {
+		return ErrChannelArchived
 	}
 	if !chAccess.CanRead && !chAccess.CanModerate {
 		return ErrForbidden
@@ -619,9 +622,18 @@ func (s *Service) SetReaction(ctx context.Context, festSlug, channelID, messageI
 	}
 	updated, err := s.repo.GetMessageByID(ctx, channelID, messageID, userID)
 	if err == nil {
+		// Strip the acting user's Reacted boolean before broadcasting to all subscribers (SYS-MED-14).
+		broadcastReactions := make([]ReactionSummary, len(updated.Reactions))
+		for i, rx := range updated.Reactions {
+			rx.Reacted = false
+			broadcastReactions[i] = rx
+		}
 		s.broadcast(ctx, channelID, "reaction.updated", map[string]any{
 			"message_id": messageID,
-			"reactions":  updated.Reactions,
+			"reactions":  broadcastReactions,
+			"actor_id":   userID,
+			"emoji":      emoji,
+			"added":      add,
 		})
 	}
 	return nil

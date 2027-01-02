@@ -305,6 +305,7 @@ func writeError(w http.ResponseWriter, err error) {
 		utils.ErrorJSON(w, http.StatusConflict, err.Error())
 	case errors.Is(err, ErrInvalidGateName),
 		errors.Is(err, ErrInvalidScanMode),
+		errors.Is(err, ErrInvalidGateWindow),
 		errors.Is(err, ErrInvalidCodeMode),
 		errors.Is(err, ErrInvalidTicket),
 		errors.Is(err, ErrInvalidGateCode),

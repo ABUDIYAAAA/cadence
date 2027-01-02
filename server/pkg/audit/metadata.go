@@ -286,6 +286,12 @@ func NewSimpleEvent(action Action, targetType TargetType, targetID string, descr
 }
 
 // DecodeMetadata unmarshals an event's JSON metadata into its concrete strongly-typed Metadata struct.
+// GenericModuleMetadata decodes unstructured module audit metadata payloads.
+type GenericModuleMetadata map[string]any
+
+func (GenericModuleMetadata) MetadataKind() string { return "module_generic" }
+func (GenericModuleMetadata) auditMetadata()       {}
+
 func DecodeMetadata(event Event) (Metadata, error) {
 	if len(event.Metadata) == 0 {
 		return nil, nil
@@ -391,6 +397,22 @@ func DecodeMetadata(event Event) (Metadata, error) {
 		var m FestTaskMetadata
 		if err := json.Unmarshal(event.Metadata, &m); err != nil {
 			return nil, fmt.Errorf("decode FestTaskMetadata: %w", err)
+		}
+		return m, nil
+	case ActionCheckinGateCreated, ActionCheckinGateUpdated, ActionCheckinGateDeleted,
+		ActionCheckinGateCodeRegenerated, ActionCheckinTicketScanned, ActionCheckinSelfCheckedIn,
+		ActionChatChannelCreated, ActionChatChannelUpdated, ActionChatRulesReplaced,
+		ActionChatMemberUpserted, ActionChatMemberRemoved, ActionChatMessageDeleted, ActionChatMessagePinned,
+		ActionDepartmentCreated, ActionDepartmentUpdated, ActionDepartmentDeleted,
+		ActionDepartmentMemberUpsert, ActionDepartmentHeadUpdated, ActionDepartmentMemberRemoved,
+		ActionPnLEntryCreated, ActionPnLEntryUpdated, ActionPnLEntryDeleted,
+		ActionHospitalityGuestCreated, ActionHospitalityGuestUpdated, ActionHospitalityGuestDeleted,
+		ActionHospitalityPOCAssigned, ActionHospitalityPOCUpdated, ActionHospitalityPOCRemoved,
+		ActionHospitalityTimelineCreated, ActionHospitalityTimelineUpdated, ActionHospitalityTimelineDeleted,
+		ActionHospitalityBudgetCreated, ActionHospitalityBudgetUpdated, ActionHospitalityBudgetDeleted, ActionHospitalityBudgetReviewed:
+		var m GenericModuleMetadata
+		if err := json.Unmarshal(event.Metadata, &m); err != nil {
+			return nil, fmt.Errorf("decode module metadata: %w", err)
 		}
 		return m, nil
 	default:

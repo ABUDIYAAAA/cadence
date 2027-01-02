@@ -19,6 +19,7 @@ type CreateEventRequest struct {
 	Name                 string                   `json:"name"`
 	Slug                 *string                  `json:"slug,omitempty"`
 	Description          string                   `json:"description"`
+	EligibilityRules     string                   `json:"eligibility_rules,omitempty"`
 	Venue                string                   `json:"venue"`
 	StartTime            time.Time                `json:"start_time"`
 	EndTime              time.Time                `json:"end_time"`
@@ -49,6 +50,7 @@ type UpdateEventRequest struct {
 	Name                 *string                  `json:"name,omitempty"`
 	Slug                 *string                  `json:"slug,omitempty"`
 	Description          *string                  `json:"description,omitempty"`
+	EligibilityRules     *string                  `json:"eligibility_rules,omitempty"`
 	Venue                *string                  `json:"venue,omitempty"`
 	StartTime            *time.Time               `json:"start_time,omitempty"`
 	EndTime              *time.Time               `json:"end_time,omitempty"`
@@ -152,10 +154,16 @@ type EventResponse struct {
 	CancelledAt          *time.Time               `json:"cancelled_at,omitempty"`
 	CancelledBy          *string                  `json:"cancelled_by,omitempty"`
 	CancellationReason   *string                  `json:"cancellation_reason,omitempty"`
-	CompletedAt          *time.Time               `json:"completed_at,omitempty"`
-	CompletedBy          *string                  `json:"completed_by,omitempty"`
-	CreatedAt            time.Time                `json:"created_at"`
-	UpdatedAt            time.Time                `json:"updated_at"`
+	CompletedAt            *time.Time               `json:"completed_at,omitempty"`
+	CompletedBy            *string                  `json:"completed_by,omitempty"`
+	EligibilityRules       string                   `json:"eligibility_rules"`
+	PublishRequestedBy     *string                  `json:"publish_requested_by,omitempty"`
+	PublishRequestedAt     *time.Time               `json:"publish_requested_at,omitempty"`
+	PublishApprovedBy      *string                  `json:"publish_approved_by,omitempty"`
+	PublishApprovedAt      *time.Time               `json:"publish_approved_at,omitempty"`
+	PublishRejectionReason *string                  `json:"publish_rejection_reason,omitempty"`
+	CreatedAt              time.Time                `json:"created_at"`
+	UpdatedAt              time.Time                `json:"updated_at"`
 }
 
 type EventsResponse struct {
@@ -199,6 +207,7 @@ type TeamResponse struct {
 	JoinCode           string               `json:"join_code"`
 	LeaderID           string               `json:"leader_id,omitempty"`
 	LeaderEmail        string               `json:"leader_email,omitempty"`
+	IsLocked           bool                 `json:"is_locked"`
 	RegistrationStatus *string              `json:"registration_status,omitempty"`
 	Members            []TeamMemberResponse `json:"members"`
 	CreatedAt          time.Time            `json:"created_at"`

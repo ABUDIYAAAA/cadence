@@ -337,14 +337,14 @@ func (r *Repository) Summary(ctx context.Context, festID string) (*SummaryRespon
 	s.NetActual = s.ActualIncome - s.ActualExpense
 
 	rows, err := r.db.Query(ctx, `
-		SELECT category, entry_type,
+		SELECT LOWER(category), entry_type,
 		       COALESCE(SUM(COALESCE(budget_amount, 0)), 0),
 		       COALESCE(SUM(actual_amount), 0),
 		       COUNT(*)
 		FROM fest_pnl_entries
 		WHERE fest_id = $1
-		GROUP BY category, entry_type
-		ORDER BY entry_type ASC, category ASC
+		GROUP BY LOWER(category), entry_type
+		ORDER BY entry_type ASC, LOWER(category) ASC
 	`, festID)
 	if err != nil {
 		return nil, fmt.Errorf("compute pnl category breakdown: %w", err)

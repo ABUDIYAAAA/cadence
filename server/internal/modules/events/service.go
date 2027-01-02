@@ -219,6 +219,7 @@ func (s *Service) CreateEvent(ctx context.Context, festSlug, userID string, req 
 		FestID:               fest.ID,
 		Name:                 name,
 		Description:          req.Description,
+		EligibilityRules:     strings.TrimSpace(req.EligibilityRules),
 		Venue:                strings.TrimSpace(req.Venue),
 		StartTime:            req.StartTime,
 		EndTime:              req.EndTime,
@@ -329,6 +330,9 @@ func (s *Service) UpdateEvent(ctx context.Context, festSlug, eventSlug, userID s
 	}
 	if req.Description != nil {
 		updated.Description = *req.Description
+	}
+	if req.EligibilityRules != nil {
+		updated.EligibilityRules = strings.TrimSpace(*req.EligibilityRules)
 	}
 	if req.Venue != nil {
 		updated.Venue = strings.TrimSpace(*req.Venue)

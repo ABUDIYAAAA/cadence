@@ -198,6 +198,7 @@ func main() {
 		},
 	))
 	reg.Register(audit.NewWorker(auditBroker, audit.NewRepository(dbPool), concurrency, appLogger))
+	reg.Register(worker.NewRetentionGCWorker(dbPool, 6*time.Hour, appLogger))
 
 	// Publish-only Redis Pub/Sub broker so worker-delivered notifications and auto-archive
 	// revocations push live over API WebSockets.

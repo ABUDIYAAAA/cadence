@@ -208,7 +208,7 @@ func (r *Repository) ListTeams(ctx context.Context, eventID string, onlyUserID s
 		err  error
 	)
 	const selectCols = `
-		SELECT t.id, t.event_id, t.name, t.join_code, COALESCE(t.leader_id::text, ''), t.leader_email, er.status, t.created_at, t.updated_at
+		SELECT t.id, t.event_id, t.name, t.join_code, COALESCE(t.leader_id::text, ''), t.leader_email, t.is_locked, er.status, t.created_at, t.updated_at
 		FROM event_teams t
 		LEFT JOIN event_registrations er
 		  ON er.team_id = t.id AND er.status IN ('pending_approval', 'confirmed', 'waitlisted')
@@ -236,7 +236,7 @@ func (r *Repository) ListTeams(ctx context.Context, eventID string, onlyUserID s
 	for rows.Next() {
 		var t Team
 		if err := rows.Scan(
-			&t.ID, &t.EventID, &t.Name, &t.JoinCode, &t.LeaderID, &t.LeaderEmail, &t.RegistrationStatus, &t.CreatedAt, &t.UpdatedAt,
+			&t.ID, &t.EventID, &t.Name, &t.JoinCode, &t.LeaderID, &t.LeaderEmail, &t.IsLocked, &t.RegistrationStatus, &t.CreatedAt, &t.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan event team: %w", err)
 		}
@@ -310,13 +310,13 @@ func (r *Repository) GetTeamByID(ctx context.Context, eventID, teamID string) (*
 
 	var t Team
 	err = tx.QueryRow(ctx, `
-		SELECT t.id, t.event_id, t.name, t.join_code, COALESCE(t.leader_id::text, ''), t.leader_email, er.status, t.created_at, t.updated_at
+		SELECT t.id, t.event_id, t.name, t.join_code, COALESCE(t.leader_id::text, ''), t.leader_email, t.is_locked, er.status, t.created_at, t.updated_at
 		FROM event_teams t
 		LEFT JOIN event_registrations er
 		  ON er.team_id = t.id AND er.status IN ('pending_approval', 'confirmed', 'waitlisted')
 		WHERE t.id = $1 AND t.event_id = $2
 	`, teamID, eventID).Scan(
-		&t.ID, &t.EventID, &t.Name, &t.JoinCode, &t.LeaderID, &t.LeaderEmail, &t.RegistrationStatus, &t.CreatedAt, &t.UpdatedAt,
+		&t.ID, &t.EventID, &t.Name, &t.JoinCode, &t.LeaderID, &t.LeaderEmail, &t.IsLocked, &t.RegistrationStatus, &t.CreatedAt, &t.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

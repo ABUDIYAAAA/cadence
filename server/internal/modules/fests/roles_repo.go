@@ -404,8 +404,9 @@ func (r *Repository) ListAuditLogs(ctx context.Context, festID string, filter Au
 		return nil, 0, errors.New("fests: audit reader not configured")
 	}
 	rows, total, err := r.auditReader.ListByFest(ctx, festID, auditMod.FestLogFilter{
-		Action:     filter.Action,
-		ActorID:    filter.ActorID,
+		Action:       filter.Action,
+		ActionPrefix: filter.ActionPrefix,
+		ActorID:      filter.ActorID,
 		TargetType: filter.TargetType,
 		From:       filter.From,
 		To:         filter.To,

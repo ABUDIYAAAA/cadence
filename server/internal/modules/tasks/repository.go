@@ -273,14 +273,15 @@ func (r *Repository) UpdateTask(
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var prevStatus string
+	var prevDeadline *time.Time
 	var prevCompletedAt *time.Time
 	var prevCompletedBy *string
 	err = tx.QueryRow(ctx, `
-		SELECT status, completed_at, completed_by
+		SELECT status, deadline, completed_at, completed_by
 		FROM fest_tasks
 		WHERE id = $1 AND fest_id = $2
 		FOR UPDATE
-	`, t.ID, fest.ID).Scan(&prevStatus, &prevCompletedAt, &prevCompletedBy)
+	`, t.ID, fest.ID).Scan(&prevStatus, &prevDeadline, &prevCompletedAt, &prevCompletedBy)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrTaskNotFound
@@ -337,6 +338,14 @@ func (r *Repository) UpdateTask(
 	if hasAssignees {
 		if err := replaceAssigneesTx(ctx, tx, fest.ID, fest.OwnerID, out.ID, assigneeMemberIDs); err != nil {
 			return nil, err
+		}
+	}
+	// Reset deadline reminders whenever the task's deadline is rescheduled (SYS-LOW-06).
+	deadlineChanged := (prevDeadline == nil) != (t.Deadline == nil) ||
+		(prevDeadline != nil && t.Deadline != nil && !prevDeadline.Equal(*t.Deadline))
+	if deadlineChanged {
+		if _, err := tx.Exec(ctx, `DELETE FROM task_deadline_reminders_sent WHERE task_id = $1::uuid`, out.ID); err != nil {
+			return nil, fmt.Errorf("reset task deadline reminders: %w", err)
 		}
 	}
 

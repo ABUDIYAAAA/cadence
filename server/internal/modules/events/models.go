@@ -70,9 +70,15 @@ type Event struct {
 	CancelledAt          *time.Time
 	CancelledBy          *string
 	CancellationReason   *string
-	CompletedAt          *time.Time
-	CompletedBy          *string
-	Preferences          EventPreferences
+	CompletedAt            *time.Time
+	CompletedBy            *string
+	EligibilityRules       string
+	PublishRequestedBy     *string
+	PublishRequestedAt     *time.Time
+	PublishApprovedBy      *string
+	PublishApprovedAt      *time.Time
+	PublishRejectionReason *string
+	Preferences            EventPreferences
 	POCs                 []POC
 	Sponsors             []LinkedSponsor
 	Links                []EventLink
@@ -154,6 +160,7 @@ type Team struct {
 	JoinCode           string
 	LeaderID           string
 	LeaderEmail        string
+	IsLocked           bool
 	RegistrationStatus *string
 	Members            []TeamMember
 	CreatedAt          time.Time

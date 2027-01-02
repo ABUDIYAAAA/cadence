@@ -224,6 +224,7 @@ func toTeamResponse(t Team) TeamResponse {
 		JoinCode:           t.JoinCode,
 		LeaderID:           t.LeaderID,
 		LeaderEmail:        t.LeaderEmail,
+		IsLocked:           t.IsLocked,
 		RegistrationStatus: t.RegistrationStatus,
 		Members:            members,
 		CreatedAt:          t.CreatedAt,

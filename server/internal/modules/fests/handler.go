@@ -455,6 +455,7 @@ func (h *Handler) HandleListAuditLogs(w http.ResponseWriter, r *http.Request) {
 		filter.To = &t
 	}
 
+	filter.ActionPrefix = strings.TrimSpace(q.Get("action_prefix"))
 	entries, total, limit, offset, err := h.service.ListAuditLogs(r.Context(), chi.URLParam(r, "slug"), userID, filter)
 	if err != nil {
 		writeServiceError(w, err)
@@ -477,6 +478,7 @@ func (h *Handler) HandleListAuditLogs(w http.ResponseWriter, r *http.Request) {
 			TargetID:    e.TargetID,
 			Description: e.Description,
 			Metadata:    meta,
+			DeviceID:    e.DeviceID,
 			UserAgent:   e.UserAgent,
 			IPAddress:   e.IPAddress,
 			CreatedAt:   e.CreatedAt,

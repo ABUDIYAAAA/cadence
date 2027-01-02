@@ -828,7 +828,10 @@ func (r *Repository) MarkRead(ctx context.Context, channelID, userID, lastReadMe
 		INSERT INTO chat_read_cursors (channel_id, user_id, last_read_message_id, last_read_at)
 		VALUES ($1::uuid, $2::uuid, $3::uuid, $4)
 		ON CONFLICT (channel_id, user_id) DO UPDATE
-		SET last_read_message_id = EXCLUDED.last_read_message_id,
+		SET last_read_message_id = CASE
+		        WHEN EXCLUDED.last_read_at >= chat_read_cursors.last_read_at THEN EXCLUDED.last_read_message_id
+		        ELSE chat_read_cursors.last_read_message_id
+		    END,
 		    last_read_at = GREATEST(chat_read_cursors.last_read_at, EXCLUDED.last_read_at)
 	`, channelID, userID, lastReadMessageID, msgTime)
 	return err

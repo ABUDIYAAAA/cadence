@@ -192,8 +192,9 @@ type AuditLogEntry struct {
 
 // AuditLogFilter controls pagination and filtering for fest-scoped audit logs.
 type AuditLogFilter struct {
-	Action     string
-	ActorID    string
+	Action       string
+	ActionPrefix string
+	ActorID      string
 	TargetType string
 	From       *time.Time
 	To         *time.Time

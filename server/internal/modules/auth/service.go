@@ -142,6 +142,9 @@ func (s *Service) HandleCallback(ctx context.Context, code, codeVerifier, expect
 	if err != nil {
 		return nil, nil, err
 	}
+	if hydrated, hErr := s.repo.GetUserByID(ctx, user.ID); hErr == nil && hydrated != nil {
+		user = hydrated
+	}
 
 	for _, hook := range s.onAuthHooks {
 		if err := hook.fn(ctx, user.ID, user.Email); err != nil {

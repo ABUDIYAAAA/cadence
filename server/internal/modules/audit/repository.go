@@ -107,8 +107,9 @@ func (r *Repository) ListByFest(ctx context.Context, festID string, filter FestL
 		argIdx++
 	}
 	if filter.ActionPrefix != "" {
-		where = append(where, fmt.Sprintf("action LIKE $%d", argIdx))
-		args = append(args, filter.ActionPrefix+"%")
+		escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(filter.ActionPrefix)
+		where = append(where, fmt.Sprintf("action LIKE $%d ESCAPE '\\'", argIdx))
+		args = append(args, escaped+"%")
 		argIdx++
 	}
 	if filter.ActorID != "" {

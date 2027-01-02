@@ -166,6 +166,19 @@ func (h *Hub) revokeUserTopicLocal(userID, topic string) {
 	}
 }
 
+// PublishRevokeUserFest broadcasts a cross-node fest revocation control message over broker.
+// Used by out-of-process workers (such as cmd/worker's AutoArchiveWorker) that do not hold an in-process Hub.
+func PublishRevokeUserFest(ctx context.Context, broker Broker, userID, festID string) error {
+	if broker == nil || userID == "" || festID == "" {
+		return nil
+	}
+	raw, err := json.Marshal(controlMessage{Action: controlActionRevokeFest, UserID: userID, FestID: festID})
+	if err != nil {
+		return err
+	}
+	return broker.Publish(ctx, controlTopic, raw)
+}
+
 // RevokeUserFest immediately unsubscribes all of userID's active connections from every
 // topic tagged with festID, leaving subscriptions for other fests untouched.
 func (h *Hub) RevokeUserFest(ctx context.Context, userID, festID string) {
@@ -173,11 +186,7 @@ func (h *Hub) RevokeUserFest(ctx context.Context, userID, festID string) {
 		return
 	}
 	h.revokeUserFestLocal(userID, festID)
-	if h.broker != nil {
-		if raw, err := json.Marshal(controlMessage{Action: controlActionRevokeFest, UserID: userID, FestID: festID}); err == nil {
-			_ = h.broker.Publish(ctx, controlTopic, raw)
-		}
-	}
+	_ = PublishRevokeUserFest(ctx, h.broker, userID, festID)
 }
 
 func (h *Hub) revokeUserFestLocal(userID, festID string) {

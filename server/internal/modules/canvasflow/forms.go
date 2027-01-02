@@ -199,6 +199,14 @@ func (s *Service) CreateOrAttachForm(ctx context.Context, festSlug, userID strin
 	if err := validateFormConfig(req.Purpose, req.AccessMode, req.AutoSyncAction); err != nil {
 		return nil, err
 	}
+	if fest.Status == fests.StatusArchived {
+		if strings.ToLower(strings.TrimSpace(req.Purpose)) != PurposeFeedback {
+			return nil, ErrFestArchived
+		}
+		if as := strings.ToLower(strings.TrimSpace(req.AutoSyncAction)); as != "" && as != AutoSyncNone {
+			return nil, ErrFestArchived
+		}
+	}
 	if err := s.authorizeAutoSyncConfig(ctx, fest.ID, access, req.AutoSyncAction, req.FieldMappings.RoleID); err != nil {
 		return nil, err
 	}

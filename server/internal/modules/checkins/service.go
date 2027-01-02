@@ -696,6 +696,22 @@ func (s *Service) GateAnalytics(ctx context.Context, festSlug, gateID, userID st
 	return s.repo.GetGateAnalytics(ctx, gate)
 }
 
+func (s *Service) OpenGateCSVExport(ctx context.Context, festSlug, gateID, userID string) (*Gate, *ExportCursor, error) {
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestCheckinsManage)
+	if err != nil {
+		return nil, nil, err
+	}
+	gate, err := s.repo.GetGateByID(ctx, fest.ID, gateID)
+	if err != nil {
+		return nil, nil, err
+	}
+	cur, err := s.repo.OpenRecordsExport(ctx, fest.ID, gateID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return gate, cur, nil
+}
+
 func (s *Service) ExportGateCSVRecords(ctx context.Context, festSlug, gateID, userID string) (*Gate, []Record, error) {
 	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestCheckinsManage)
 	if err != nil {

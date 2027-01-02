@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"devclubxnst.com/cadence/internal/bootstrap"
+	"github.com/redis/go-redis/v9"
 	"devclubxnst.com/cadence/internal/config"
 	"devclubxnst.com/cadence/internal/database"
 	"devclubxnst.com/cadence/internal/media"
@@ -196,7 +197,63 @@ func main() {
 		},
 	))
 	reg.Register(audit.NewWorker(auditBroker, audit.NewRepository(dbPool), concurrency, appLogger))
-	reg.Register(fests.NewAutoArchiveWorker(festsRepo, time.Hour, appLogger))
+
+	// Publish-only Redis Pub/Sub broker so worker-delivered notifications and auto-archive
+	// revocations push live over API WebSockets.
+	var (
+		notifPublisher notifications.Publisher
+		wsBroker       realtime.Broker
+		redisClient    *redis.Client
+	)
+	if cfg.RedisURL != "" {
+		rc, rErr := database.NewRedisClientWithOptions(ctx, cfg.RedisURL, database.RedisPoolOptions{
+			PoolSize:        5,
+			MinIdleConns:    1,
+			SkipInitialPing: true,
+		})
+		if rErr != nil {
+			appLogger.Warn("worker redis publisher disabled; notifications will persist without live WS push", slog.Any("error", rErr))
+		} else {
+			redisClient = rc
+			defer func() { _ = redisClient.Close() }()
+			wsBroker = realtime.NewRedisBroker(redisClient, appLogger)
+			notifPublisher = realtime.NewEnvelopePublisher(wsBroker)
+			appLogger.Info("worker realtime Redis publisher enabled")
+		}
+	}
+
+	chatRepo := chat.NewRepository(dbPool, redisClient).WithAudience(festsRepo, eventsRepo)
+
+	autoArchiveWorker := fests.NewAutoArchiveWorker(festsRepo, time.Hour, appLogger)
+	if aa, ok := autoArchiveWorker.(*fests.AutoArchiveWorker); ok {
+		aa.WithOnArchived(func(hookCtx context.Context, archived []fests.ArchivedFestInfo) {
+			for _, f := range archived {
+				if notifPublisher != nil {
+					payload, _ := json.Marshal(map[string]any{"fest_id": f.ID, "slug": f.Slug, "status": fests.StatusArchived, "auto": true})
+					env := realtime.Envelope{
+						Type:    "fest.archived",
+						Topic:   "fest:" + f.ID,
+						Payload: payload,
+						TS:      time.Now().UnixMilli(),
+					}
+					if err := notifPublisher.Publish(hookCtx, env.Topic, env); err != nil {
+						appLogger.Warn("auto-archive fest.archived broadcast failed", slog.String("fest_id", f.ID), slog.Any("error", err))
+					}
+				}
+				for _, uid := range f.MemberUserIDs {
+					if redisClient != nil {
+						chatRepo.InvalidateAllUserPermCache(hookCtx, uid)
+					}
+					if wsBroker != nil {
+						if err := realtime.PublishRevokeUserFest(hookCtx, wsBroker, uid, f.ID); err != nil {
+							appLogger.Warn("auto-archive WS revocation publish failed", slog.String("fest_id", f.ID), slog.String("user_id", uid), slog.Any("error", err))
+						}
+					}
+				}
+			}
+		})
+	}
+	reg.Register(autoArchiveWorker)
 
 	if cfg.CanvasFlowEnabled() && cfSyncBroker != nil {
 		_, cfSvc := bootstrap.NewCanvasFlowService(
@@ -218,25 +275,6 @@ func main() {
 				appLogger.Info("canvasflow webhooks not configured; enabling 5-minute response reconciliation polling")
 			}
 			reg.Register(canvasflow.NewMaintenanceWorker(cfSvc, maintenanceInterval, appLogger))
-		}
-	}
-
-	chatRepo := chat.NewRepository(dbPool, nil).WithAudience(festsRepo, eventsRepo)
-
-	// Publish-only Redis Pub/Sub broker so worker-delivered notifications push live over API WebSockets.
-	var notifPublisher notifications.Publisher
-	if cfg.RedisURL != "" {
-		redisClient, rErr := database.NewRedisClientWithOptions(ctx, cfg.RedisURL, database.RedisPoolOptions{
-			PoolSize:        5,
-			MinIdleConns:    1,
-			SkipInitialPing: true,
-		})
-		if rErr != nil {
-			appLogger.Warn("worker redis publisher disabled; notifications will persist without live WS push", slog.Any("error", rErr))
-		} else {
-			defer func() { _ = redisClient.Close() }()
-			notifPublisher = realtime.NewEnvelopePublisher(realtime.NewRedisBroker(redisClient, appLogger))
-			appLogger.Info("worker realtime Redis publisher enabled")
 		}
 	}
 

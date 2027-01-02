@@ -898,43 +898,150 @@ func (r *Repository) ClaimPendingAllowlist(ctx context.Context, userID, email st
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var total int64
-	queries := []string{
-		`UPDATE event_allowed_users a
-		 SET user_id = $1
-		 WHERE LOWER(a.email) = $2 AND a.user_id IS NULL
-		   AND NOT EXISTS (
-		       SELECT 1 FROM event_allowed_users a2
-		       WHERE a2.event_id = a.event_id AND a2.user_id = $1
-		   )`,
-		`UPDATE event_teams
-		 SET leader_id = $1
-		 WHERE LOWER(leader_email) = $2 AND leader_id IS NULL`,
-		`UPDATE event_team_members tm
-		 SET user_id = $1
-		 WHERE LOWER(tm.email) = $2 AND tm.user_id IS NULL
-		   AND NOT EXISTS (
-		       SELECT 1 FROM event_team_members tm2
-		       WHERE tm2.team_id = tm.team_id AND tm2.user_id = $1
-		   )`,
-		`UPDATE event_registrations r
-		 SET user_id = $1
-		 WHERE LOWER(r.participant_email) = $2 AND r.user_id IS NULL
-		   AND (
-		       r.status NOT IN ('pending_approval', 'confirmed', 'waitlisted')
-		       OR NOT EXISTS (
-		           SELECT 1 FROM event_registrations r2
-		           WHERE r2.event_id = r.event_id
-		             AND r2.user_id = $1
-		             AND r2.status IN ('pending_approval', 'confirmed', 'waitlisted')
-		       )
-		   )`,
+	// Reconcile each table in order inside one transaction (SYS-CRIT-10):
+	// 1) Deduplicate multiple unbound rows for the same email (keeping highest-priority / earliest).
+	// 2) Bind surviving unbound rows when no bound row already exists for userID.
+	// 3) Delete any remaining superseded unbound rows that conflict with an existing bound row.
+	steps := []struct {
+		count     bool
+		emailOnly bool
+		query     string
+	}{
+		{
+			count:     false,
+			emailOnly: true,
+			query: `DELETE FROM event_allowed_users
+			        WHERE ctid IN (
+			            SELECT ctid FROM (
+			                SELECT ctid, ROW_NUMBER() OVER (PARTITION BY event_id, LOWER(email) ORDER BY created_at ASC, id ASC) AS rn
+			                FROM event_allowed_users
+			                WHERE LOWER(email) = $1 AND user_id IS NULL
+			            ) d WHERE d.rn > 1
+			        )`,
+		},
+		{
+			count: true,
+			query: `UPDATE event_allowed_users a
+			        SET user_id = $1
+			        WHERE LOWER(a.email) = $2 AND a.user_id IS NULL
+			          AND NOT EXISTS (
+			              SELECT 1 FROM event_allowed_users a2
+			              WHERE a2.event_id = a.event_id AND a2.user_id = $1
+			          )`,
+		},
+		{
+			count: false,
+			query: `DELETE FROM event_allowed_users a
+			        WHERE LOWER(a.email) = $2 AND a.user_id IS NULL
+			          AND EXISTS (
+			              SELECT 1 FROM event_allowed_users a2
+			              WHERE a2.event_id = a.event_id AND a2.user_id = $1
+			          )`,
+		},
+		{
+			count: true,
+			query: `UPDATE event_teams
+			        SET leader_id = $1
+			        WHERE LOWER(leader_email) = $2 AND leader_id IS NULL`,
+		},
+		{
+			count:     false,
+			emailOnly: true,
+			query: `DELETE FROM event_team_members
+			        WHERE ctid IN (
+			            SELECT ctid FROM (
+			                SELECT ctid, ROW_NUMBER() OVER (PARTITION BY team_id, LOWER(email) ORDER BY joined_at ASC, ctid ASC) AS rn
+			                FROM event_team_members
+			                WHERE LOWER(email) = $1 AND user_id IS NULL
+			            ) d WHERE d.rn > 1
+			        )`,
+		},
+		{
+			count: true,
+			query: `UPDATE event_team_members tm
+			        SET user_id = $1
+			        WHERE LOWER(tm.email) = $2 AND tm.user_id IS NULL
+			          AND NOT EXISTS (
+			              SELECT 1 FROM event_team_members tm2
+			              WHERE tm2.team_id = tm.team_id AND tm2.user_id = $1
+			          )`,
+		},
+		{
+			count: false,
+			query: `DELETE FROM event_team_members tm
+			        WHERE LOWER(tm.email) = $2 AND tm.user_id IS NULL
+			          AND EXISTS (
+			              SELECT 1 FROM event_team_members tm2
+			              WHERE tm2.team_id = tm.team_id AND tm2.user_id = $1
+			          )`,
+		},
+		{
+			count:     false,
+			emailOnly: true,
+			query: `DELETE FROM event_registrations
+			        WHERE ctid IN (
+			            SELECT ctid FROM (
+			                SELECT ctid, ROW_NUMBER() OVER (
+			                    PARTITION BY event_id, LOWER(participant_email)
+			                    ORDER BY CASE status
+			                        WHEN 'confirmed' THEN 1
+			                        WHEN 'waitlisted' THEN 2
+			                        WHEN 'pending_approval' THEN 3
+			                        ELSE 4
+			                    END, created_at ASC, id ASC
+			                ) AS rn
+			                FROM event_registrations
+			                WHERE LOWER(participant_email) = $1
+			                  AND user_id IS NULL
+			                  AND status IN ('pending_approval', 'confirmed', 'waitlisted')
+			            ) d WHERE d.rn > 1
+			        )`,
+		},
+		{
+			count: true,
+			query: `UPDATE event_registrations r
+			        SET user_id = $1
+			        WHERE LOWER(r.participant_email) = $2 AND r.user_id IS NULL
+			          AND (
+			              r.status NOT IN ('pending_approval', 'confirmed', 'waitlisted')
+			              OR NOT EXISTS (
+			                  SELECT 1 FROM event_registrations r2
+			                  WHERE r2.event_id = r.event_id
+			                    AND r2.user_id = $1
+			                    AND r2.status IN ('pending_approval', 'confirmed', 'waitlisted')
+			              )
+			          )`,
+		},
+		{
+			count: false,
+			query: `DELETE FROM event_registrations r
+			        WHERE LOWER(r.participant_email) = $2
+			          AND r.user_id IS NULL
+			          AND r.status IN ('pending_approval', 'confirmed', 'waitlisted')
+			          AND EXISTS (
+			              SELECT 1 FROM event_registrations r2
+			              WHERE r2.event_id = r.event_id
+			                AND r2.user_id = $1
+			                AND r2.status IN ('pending_approval', 'confirmed', 'waitlisted')
+			          )`,
+		},
 	}
-	for _, q := range queries {
-		tag, err := tx.Exec(ctx, q, userID, email)
+	for _, step := range steps {
+		var (
+			tag pgconn.CommandTag
+			err error
+		)
+		if step.emailOnly {
+			tag, err = tx.Exec(ctx, step.query, email)
+		} else {
+			tag, err = tx.Exec(ctx, step.query, userID, email)
+		}
 		if err != nil {
 			return 0, fmt.Errorf("claim pending event email binding: %w", err)
 		}
-		total += tag.RowsAffected()
+		if step.count {
+			total += tag.RowsAffected()
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return 0, fmt.Errorf("commit claim pending allowlist tx: %w", err)

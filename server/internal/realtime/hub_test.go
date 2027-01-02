@@ -273,4 +273,18 @@ func TestHubRevokeUserFest_IsolatesOtherFests(t *testing.T) {
 	if len(cB.send) != 1 {
 		t.Fatalf("expected user-b to still receive fest-1 chat (1 msg), got %d", len(cB.send))
 	}
+
+	// Verify PublishRevokeUserFest (used by cmd/worker) emits a valid control message.
+	capBroker := &captureBroker{}
+	if err := PublishRevokeUserFest(ctx, capBroker, "user-b", "fest-1"); err != nil {
+		t.Fatalf("PublishRevokeUserFest failed: %v", err)
+	}
+	if capBroker.topic != controlTopic {
+		t.Fatalf("expected control topic %q, got %q", controlTopic, capBroker.topic)
+	}
+	hub.handleControlMessage(capBroker.payload)
+	hub.publishLocal("chat:f1-ch", []byte(`{"c":2}`))
+	if len(cB.send) != 1 {
+		t.Fatalf("expected user-b NOT to receive fest-1 chat after control message, got %d", len(cB.send))
+	}
 }

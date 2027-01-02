@@ -576,6 +576,7 @@ func NewApplication(ctx context.Context) (*Application, error) {
 				// Only owner restore and post-event respondent submission routes remain writable while archived.
 				AllowedRoutes: []fests.ArchivedAllowedRoute{
 					{Method: http.MethodPost, Pattern: "/restore"},
+					{Method: http.MethodPost, Pattern: "/forms"},
 					{Method: http.MethodPost, Pattern: "/forms/*/fill-link"},
 					{Method: http.MethodPost, Pattern: "/forms/*/responses/confirm"},
 				},

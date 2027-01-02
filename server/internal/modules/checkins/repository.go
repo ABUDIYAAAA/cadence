@@ -425,7 +425,38 @@ const MaxExportRecords = 50000
 
 // ListRecordsForExport returns up to MaxExportRecords check-in records for CSV export,
 // separate from the paginated UI ListRecords endpoint.
-func (r *Repository) ListRecordsForExport(ctx context.Context, festID, gateID string) ([]Record, error) {
+// ExportCursor streams check-in records directly from pgx.Rows without buffering the full result set.
+type ExportCursor struct {
+	rows pgx.Rows
+}
+
+func (c *ExportCursor) Close() {
+	if c != nil && c.rows != nil {
+		c.rows.Close()
+	}
+}
+
+func (c *ExportCursor) ForEach(fn func(Record) error) error {
+	for c.rows.Next() {
+		var rec Record
+		if err := c.rows.Scan(
+			&rec.ID, &rec.FestID, &rec.GateID, &rec.GateName,
+			&rec.UserID, &rec.UserName, &rec.UserEmail,
+			&rec.MemberID, &rec.TeamID, &rec.TeamName,
+			&rec.Method, &rec.ScannedBy, &rec.ScannerName, &rec.CheckedInAt,
+		); err != nil {
+			return fmt.Errorf("scan checkin record for export: %w", err)
+		}
+		if err := fn(rec); err != nil {
+			return err
+		}
+	}
+	return c.rows.Err()
+}
+
+// OpenRecordsExport opens a streaming cursor over all check-in records for a gate (no row cap).
+// Callers must always call cursor.Close().
+func (r *Repository) OpenRecordsExport(ctx context.Context, festID, gateID string) (*ExportCursor, error) {
 	const q = `
 		SELECT cr.id::text, cr.fest_id::text, cr.gate_id::text, g.name,
 		       cr.user_id::text, COALESCE(u.name, ''), COALESCE(u.email, ''),
@@ -438,28 +469,33 @@ func (r *Repository) ListRecordsForExport(ctx context.Context, festID, gateID st
 		LEFT JOIN users sc ON sc.id = cr.scanned_by
 		WHERE cr.fest_id = $1::uuid AND cr.gate_id = $2::uuid
 		ORDER BY cr.checked_in_at DESC
-		LIMIT $3
 	`
-	rows, err := r.db.Query(ctx, q, festID, gateID, MaxExportRecords)
+	rows, err := r.db.Query(ctx, q, festID, gateID)
 	if err != nil {
-		return nil, fmt.Errorf("list checkin records for export: %w", err)
+		return nil, fmt.Errorf("open checkin records export: %w", err)
 	}
-	defer rows.Close()
+	return &ExportCursor{rows: rows}, nil
+}
 
-	out := make([]Record, 0)
-	for rows.Next() {
-		var rec Record
-		if err := rows.Scan(
-			&rec.ID, &rec.FestID, &rec.GateID, &rec.GateName,
-			&rec.UserID, &rec.UserName, &rec.UserEmail,
-			&rec.MemberID, &rec.TeamID, &rec.TeamName,
-			&rec.Method, &rec.ScannedBy, &rec.ScannerName, &rec.CheckedInAt,
-		); err != nil {
-			return nil, fmt.Errorf("scan checkin record for export: %w", err)
-		}
-		out = append(out, rec)
+// StreamRecordsForExport streams all check-in records for a gate to fn without full-slice buffering.
+func (r *Repository) StreamRecordsForExport(ctx context.Context, festID, gateID string, fn func(Record) error) error {
+	cur, err := r.OpenRecordsExport(ctx, festID, gateID)
+	if err != nil {
+		return err
 	}
-	return out, rows.Err()
+	defer cur.Close()
+	return cur.ForEach(fn)
+}
+
+func (r *Repository) ListRecordsForExport(ctx context.Context, festID, gateID string) ([]Record, error) {
+	out := make([]Record, 0)
+	if err := r.StreamRecordsForExport(ctx, festID, gateID, func(rec Record) error {
+		out = append(out, rec)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (r *Repository) GetFestAnalytics(ctx context.Context, festID string) (*FestCheckinAnalytics, error) {

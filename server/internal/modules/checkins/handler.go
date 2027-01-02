@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -234,11 +235,12 @@ func (h *Handler) HandleExportGateCSV(w http.ResponseWriter, r *http.Request) {
 		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	gate, recs, err := h.service.ExportGateCSVRecords(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "gateId"), userID)
+	gate, cur, err := h.service.OpenGateCSVExport(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "gateId"), userID)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
+	defer cur.Close()
 
 	safeName := utils.SanitizeFilePart(gate.Name)
 	if safeName == "export" && gate.ID != "" {
@@ -250,8 +252,9 @@ func (h *Handler) HandleExportGateCSV(w http.ResponseWriter, r *http.Request) {
 
 	cw := csv.NewWriter(w)
 	_ = cw.Write([]string{"gate_name", "user_name", "email", "team_name", "method", "scanned_by", "checked_in_at"})
-	for _, rec := range recs {
-		_ = cw.Write(utils.SanitizeCSVRow([]string{
+	written := 0
+	if err := cur.ForEach(func(rec Record) error {
+		if err := cw.Write(utils.SanitizeCSVRow([]string{
 			gate.Name,
 			rec.UserName,
 			rec.UserEmail,
@@ -259,7 +262,20 @@ func (h *Handler) HandleExportGateCSV(w http.ResponseWriter, r *http.Request) {
 			rec.Method,
 			rec.ScannerName,
 			rec.CheckedInAt.UTC().Format(time.RFC3339),
-		}))
+		})); err != nil {
+			return err
+		}
+		written++
+		if written%256 == 0 {
+			cw.Flush()
+		}
+		return nil
+	}); err != nil {
+		slog.Warn("check-in CSV export stream aborted mid-response",
+			slog.String("gate_id", gate.ID),
+			slog.Int("rows_written", written),
+			slog.Any("error", err),
+		)
 	}
 	cw.Flush()
 }

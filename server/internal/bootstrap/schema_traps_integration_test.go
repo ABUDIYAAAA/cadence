@@ -208,5 +208,15 @@ func TestP2014_SchemaAndUniqueIndexRuntimeTraps(t *testing.T) {
 		if claimed != 1 {
 			t.Fatalf("expected 1 non-conflicting registration claimed (evt2), got %d", claimed)
 		}
+		var orphanedRegs, orphanedTeamMembers int
+		if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM event_registrations WHERE LOWER(participant_email) = $1 AND user_id IS NULL`, claimEmail).Scan(&orphanedRegs); err != nil {
+			t.Fatal(err)
+		}
+		if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM event_team_members WHERE LOWER(email) = $1 AND user_id IS NULL`, claimEmail).Scan(&orphanedTeamMembers); err != nil {
+			t.Fatal(err)
+		}
+		if orphanedRegs != 0 || orphanedTeamMembers != 0 {
+			t.Fatalf("expected 0 orphaned unbound rows after reconciliation, got regs=%d teamMembers=%d", orphanedRegs, orphanedTeamMembers)
+		}
 	})
 }

@@ -259,14 +259,16 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	})
 
 	// v3 Auth module (Kael for identity, Cadence-owned JWT + refresh tokens, minimal users: id, email, name)
+	tokenVersionStore := auth.NewTokenVersionStore(redisClient)
 	authRepo := auth.NewRepository(dbPool)
 	authService := auth.NewService(authRepo, kaelClient, cfg).
 		WithLogger(appLogger).
 		WithAuditor(auditRecorder).
+		WithTokenVersionStore(tokenVersionStore).
 		AddOnUserAuthenticated("claim_fest_memberships", festsService.ClaimPendingMemberships).
 		AddOnUserAuthenticated("claim_event_allowlist", eventsService.ClaimPendingAllowlist)
 	authHandler := auth.NewHandler(authService, cookieManager, cfg)
-	authMiddleware := auth.AuthMiddleware(cfg, cookieManager)
+	authMiddleware := auth.AuthMiddlewareWithStore(cfg, cookieManager, tokenVersionStore)
 	optionalAuthMiddleware := auth.OptionalAuthMiddleware(cfg, cookieManager)
 
 	// Scheduled PostgreSQL backups to Cloudflare R2 (disabled when BACKUP_DISABLED=true or R2_* unset)

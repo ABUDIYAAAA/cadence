@@ -34,6 +34,30 @@ type Service struct {
 	logger             *slog.Logger
 	onAuthHooks        []authHook
 	onUserDisconnected func(ctx context.Context, userID string)
+	tokenVersions      *TokenVersionStore
+}
+
+// WithTokenVersionStore wires the Redis-backed token version store used to immediately
+// invalidate stateless access tokens on logout and session revocation.
+func (s *Service) WithTokenVersionStore(store *TokenVersionStore) *Service {
+	s.tokenVersions = store
+	return s
+}
+
+func (s *Service) bumpTokenVersion(ctx context.Context, userID string) {
+	if userID == "" {
+		return
+	}
+	newVersion, err := s.repo.IncrementTokenVersion(ctx, userID)
+	if err != nil {
+		s.logger.Warn("failed to increment user token_version", slog.String("user_id", userID), slog.Any("error", err))
+		return
+	}
+	if s.tokenVersions != nil {
+		if err := s.tokenVersions.Set(ctx, userID, newVersion); err != nil {
+			s.logger.Warn("failed to cache updated user token_version", slog.String("user_id", userID), slog.Any("error", err))
+		}
+	}
 }
 
 // WithUserDisconnectHook registers a callback invoked on logout / revoke-all-sessions to close live WS connections.
@@ -251,6 +275,7 @@ func (s *Service) Logout(ctx context.Context, rawRefreshToken string) error {
 	if s.onUserDisconnected != nil && userID != "" {
 		s.onUserDisconnected(ctx, userID)
 	}
+	s.bumpTokenVersion(ctx, userID)
 	return nil
 }
 
@@ -279,6 +304,7 @@ func (s *Service) RevokeSession(ctx context.Context, userID, sessionID string) (
 	if s.onUserDisconnected != nil && userID != "" {
 		s.onUserDisconnected(ctx, userID)
 	}
+	s.bumpTokenVersion(ctx, userID)
 	return devID, nil
 }
 
@@ -302,6 +328,7 @@ func (s *Service) RevokeOtherSessionsByFamily(ctx context.Context, userID, rawRe
 					s.recordAudit(ctx, ev)
 				}
 			}
+			s.bumpTokenVersion(ctx, userID)
 			return n, nil
 		}
 	}
@@ -328,6 +355,7 @@ func (s *Service) RevokeOtherSessions(ctx context.Context, userID, keepDeviceID 
 	if s.onUserDisconnected != nil {
 		s.onUserDisconnected(ctx, userID)
 	}
+	s.bumpTokenVersion(ctx, userID)
 	return n, nil
 }
 
@@ -351,6 +379,7 @@ func (s *Service) RevokeAllSessions(ctx context.Context, userID string) (int64, 
 	if s.onUserDisconnected != nil {
 		s.onUserDisconnected(ctx, userID)
 	}
+	s.bumpTokenVersion(ctx, userID)
 	return n, nil
 }
 
@@ -403,12 +432,16 @@ func (s *Service) UpdatePreferences(ctx context.Context, userID string, req Upda
 }
 
 func (s *Service) generateAccessToken(user *User, deviceID string) (string, error) {
+	tv := user.TokenVersion
+	if tv < 1 {
+		tv = 1
+	}
 	accessToken, err := utils.GenerateAccessTokenWithDevice(
 		user.ID,
 		user.Email,
 		"",
 		deviceID,
-		1,
+		tv,
 		s.cfg.JWTAccessSecret,
 		s.cfg.JWTAccessExpiry,
 	)

@@ -18,6 +18,12 @@ const userClaimsKey contextKey = "user_claims"
 // AuthMiddleware verifies Cadence's own HS256 access token and strictly enforces that its
 // did claim matches the server-signed _did device cookie on the request.
 func AuthMiddleware(cfg *config.Config, cookieManager *utils.CookieManager) func(http.Handler) http.Handler {
+	return AuthMiddlewareWithStore(cfg, cookieManager, nil)
+}
+
+// AuthMiddlewareWithStore verifies Cadence's access token, device binding, and (when tvStore
+// is provided) checks token_version against Redis, failing closed with 503 on Redis errors.
+func AuthMiddlewareWithStore(cfg *config.Config, cookieManager *utils.CookieManager, tvStore *TokenVersionStore) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			deviceID := ratelimit.GetDeviceID(r.Context())
@@ -41,6 +47,18 @@ func AuthMiddleware(cfg *config.Config, cookieManager *utils.CookieManager) func
 			if claims.DeviceID == "" || subtle.ConstantTimeCompare([]byte(claims.DeviceID), []byte(deviceID)) != 1 {
 				utils.ErrorJSON(w, http.StatusUnauthorized, "token device mismatch")
 				return
+			}
+
+			if tvStore != nil {
+				ok, tvErr := tvStore.Check(r.Context(), claims.UserID, claims.TokenVersion)
+				if tvErr != nil {
+					utils.ErrorJSON(w, http.StatusServiceUnavailable, "unable to verify token revocation status")
+					return
+				}
+				if !ok {
+					utils.ErrorJSON(w, http.StatusUnauthorized, "access token has been revoked")
+					return
+				}
 			}
 
 			ctx := context.WithValue(r.Context(), userClaimsKey, claims)

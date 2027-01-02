@@ -39,11 +39,11 @@ func (r *Repository) UpsertUser(ctx context.Context, id, email, name string) (*U
 			email = EXCLUDED.email,
 			name = EXCLUDED.name,
 			updated_at = CURRENT_TIMESTAMP
-		RETURNING id, email, name, created_at, updated_at
+		RETURNING id, email, name, token_version, created_at, updated_at
 	`
 	var u User
 	err := r.db.QueryRow(ctx, q, id, email, name).Scan(
-		&u.ID, &u.Email, &u.Name, &u.CreatedAt, &u.UpdatedAt,
+		&u.ID, &u.Email, &u.Name, &u.TokenVersion, &u.CreatedAt, &u.UpdatedAt,
 	)
 	if err == nil {
 		return &u, nil
@@ -72,7 +72,7 @@ func (r *Repository) UpsertUser(ctx context.Context, id, email, name string) (*U
 	}
 
 	if err := tx.QueryRow(ctx, q, id, email, name).Scan(
-		&u.ID, &u.Email, &u.Name, &u.CreatedAt, &u.UpdatedAt,
+		&u.ID, &u.Email, &u.Name, &u.TokenVersion, &u.CreatedAt, &u.UpdatedAt,
 	); err != nil {
 		return nil, fmt.Errorf("upsert user after email release: %w", err)
 	}
@@ -85,7 +85,7 @@ func (r *Repository) UpsertUser(ctx context.Context, id, email, name string) (*U
 // GetUserByID retrieves a user and their synced preferences in a single query.
 func (r *Repository) GetUserByID(ctx context.Context, id string) (*User, error) {
 	const q = `
-		SELECT u.id, u.email, u.name, u.created_at, u.updated_at,
+		SELECT u.id, u.email, u.name, u.token_version, u.created_at, u.updated_at,
 		       COALESCE(p.theme, 'system'), p.current_workspace, COALESCE(p.updated_at, u.updated_at)
 		FROM users u
 		LEFT JOIN user_preferences p ON p.user_id = u.id
@@ -93,7 +93,7 @@ func (r *Repository) GetUserByID(ctx context.Context, id string) (*User, error) 
 	`
 	var u User
 	err := r.db.QueryRow(ctx, q, id).Scan(
-		&u.ID, &u.Email, &u.Name, &u.CreatedAt, &u.UpdatedAt,
+		&u.ID, &u.Email, &u.Name, &u.TokenVersion, &u.CreatedAt, &u.UpdatedAt,
 		&u.Preferences.Theme, &u.Preferences.CurrentWorkspace, &u.Preferences.UpdatedAt,
 	)
 	if err != nil {
@@ -103,6 +103,25 @@ func (r *Repository) GetUserByID(ctx context.Context, id string) (*User, error) 
 		return nil, fmt.Errorf("get user by id: %w", err)
 	}
 	return &u, nil
+}
+
+// IncrementTokenVersion atomically increments users.token_version and returns the new value.
+func (r *Repository) IncrementTokenVersion(ctx context.Context, userID string) (int, error) {
+	var newVersion int
+	err := r.db.QueryRow(ctx, `
+		UPDATE users
+		SET token_version = token_version + 1,
+		    updated_at = CURRENT_TIMESTAMP
+		WHERE id = $1::uuid
+		RETURNING token_version
+	`, userID).Scan(&newVersion)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, ErrUserNotFound
+		}
+		return 0, fmt.Errorf("increment token version: %w", err)
+	}
+	return newVersion, nil
 }
 
 // UpsertUserPreferences partially updates a user's synced preferences and returns the persisted values.
@@ -161,7 +180,7 @@ func (r *Repository) RotateRefreshToken(ctx context.Context, oldTokenHash, newTo
 
 	const selectQ = `
 		SELECT rt.id, rt.user_id, rt.device_id, rt.family_id, rt.user_agent, rt.ip_address, rt.is_revoked, rt.expires_at,
-		       u.email, u.name, u.created_at, u.updated_at
+		       u.email, u.name, u.token_version, u.created_at, u.updated_at
 		FROM refresh_tokens rt
 		JOIN users u ON u.id = rt.user_id
 		WHERE rt.token_hash = $1
@@ -179,7 +198,7 @@ func (r *Repository) RotateRefreshToken(ctx context.Context, oldTokenHash, newTo
 	)
 	err = tx.QueryRow(ctx, selectQ, oldTokenHash).Scan(
 		&tokenID, &user.ID, &storedDeviceID, &familyID, &userAgent, &ipAddress, &isRevoked, &expiresAt,
-		&user.Email, &user.Name, &user.CreatedAt, &user.UpdatedAt,
+		&user.Email, &user.Name, &user.TokenVersion, &user.CreatedAt, &user.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

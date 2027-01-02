@@ -13,12 +13,13 @@ type UserPreferences struct {
 
 // User represents the minimal Kael-backed identity stored in the users table.
 type User struct {
-	ID          string
-	Email       string
-	Name        string
-	Preferences UserPreferences
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
+	ID           string
+	Email        string
+	Name         string
+	TokenVersion int
+	Preferences  UserPreferences
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
 }
 
 // RefreshToken represents a Cadence-owned rotating refresh token session bound to a device ID.

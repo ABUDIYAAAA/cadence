@@ -62,6 +62,19 @@ func NewRepository(db *pgxpool.Pool, outboxWriter *outbox.Writer, auditor pkgAud
 	}
 }
 
+func (r *Repository) ValidateDepartmentInFest(ctx context.Context, festID, departmentID string) (bool, error) {
+	if _, err := uuid.Parse(departmentID); err != nil {
+		return false, nil
+	}
+	var exists bool
+	if err := r.db.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM fest_departments WHERE id = $1::uuid AND fest_id = $2::uuid)
+	`, departmentID, festID).Scan(&exists); err != nil {
+		return false, fmt.Errorf("validate department in fest: %w", err)
+	}
+	return exists, nil
+}
+
 func (r *Repository) CreateEvent(
 	ctx context.Context,
 	fest *fests.Fest,
@@ -84,14 +97,14 @@ func (r *Repository) CreateEvent(
 	var out Event
 	err = tx.QueryRow(ctx, `
 		INSERT INTO events (
-			id, fest_id, slug, name, description, eligibility_rules, venue, start_time, end_time,
+			id, fest_id, slug, name, description, eligibility_rules, department_id, venue, start_time, end_time,
 			reg_start, reg_end, max_capacity, waitlist_enabled,
 			first_prize, second_prize, third_prize, timeline_public,
 			status, visibility, participation_mode, can_form_teams,
 			min_team_size, max_team_size, teams_require_approval, allow_multiple_teams, created_by
 		)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26)
-		RETURNING id, fest_id, slug, name, description, eligibility_rules, venue, start_time, end_time,
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27)
+		RETURNING id, fest_id, slug, name, description, eligibility_rules, department_id::text, venue, start_time, end_time,
 		          reg_start, reg_end, max_capacity, waitlist_enabled,
 		          banner_url, banner_key, banner_status,
 		          first_prize, second_prize, third_prize, timeline_public,
@@ -99,13 +112,13 @@ func (r *Repository) CreateEvent(
 		          participation_mode, can_form_teams, min_team_size, max_team_size,
 		          teams_require_approval, allow_multiple_teams, created_by, created_at, updated_at
 	`,
-		ev.ID, fest.ID, ev.Slug, ev.Name, ev.Description, ev.EligibilityRules, ev.Venue, ev.StartTime, ev.EndTime,
+		ev.ID, fest.ID, ev.Slug, ev.Name, ev.Description, ev.EligibilityRules, ev.DepartmentID, ev.Venue, ev.StartTime, ev.EndTime,
 		ev.RegStart, ev.RegEnd, ev.MaxCapacity, ev.WaitlistEnabled,
 		ev.FirstPrize, ev.SecondPrize, ev.ThirdPrize, ev.TimelinePublic,
 		ev.Status, ev.Visibility, ev.ParticipationMode, ev.CanFormTeams,
 		ev.MinTeamSize, ev.MaxTeamSize, ev.TeamsRequireApproval, ev.AllowMultipleTeams, ev.CreatedBy,
 	).Scan(
-		&out.ID, &out.FestID, &out.Slug, &out.Name, &out.Description, &out.EligibilityRules, &out.Venue, &out.StartTime, &out.EndTime,
+		&out.ID, &out.FestID, &out.Slug, &out.Name, &out.Description, &out.EligibilityRules, &out.DepartmentID, &out.Venue, &out.StartTime, &out.EndTime,
 		&out.RegStart, &out.RegEnd, &out.MaxCapacity, &out.WaitlistEnabled,
 		&out.BannerURL, &out.BannerKey, &out.BannerStatus,
 		&out.FirstPrize, &out.SecondPrize, &out.ThirdPrize, &out.TimelinePublic,
@@ -186,7 +199,7 @@ func (r *Repository) GetEventBySlug(ctx context.Context, festID, eventSlug strin
 		       e.participation_mode, e.can_form_teams, e.min_team_size, e.max_team_size,
 		       e.teams_require_approval, e.allow_multiple_teams, e.created_by,
 		       e.cancelled_at, e.cancelled_by::text, e.cancellation_reason, e.completed_at, e.completed_by::text,
-		       e.eligibility_rules, e.publish_requested_by::text, e.publish_requested_at,
+		       e.eligibility_rules, e.department_id::text, e.publish_requested_by::text, e.publish_requested_at,
 		       e.publish_approved_by::text, e.publish_approved_at, e.publish_rejection_reason,
 		       e.created_at, e.updated_at,
 		       COALESCE(ep.waitlist_promotion_mode, 'manual'),
@@ -205,7 +218,7 @@ func (r *Repository) GetEventBySlug(ctx context.Context, festID, eventSlug strin
 		&out.ParticipationMode, &out.CanFormTeams, &out.MinTeamSize, &out.MaxTeamSize,
 		&out.TeamsRequireApproval, &out.AllowMultipleTeams, &out.CreatedBy,
 		&out.CancelledAt, &out.CancelledBy, &out.CancellationReason, &out.CompletedAt, &out.CompletedBy,
-		&out.EligibilityRules, &out.PublishRequestedBy, &out.PublishRequestedAt,
+		&out.EligibilityRules, &out.DepartmentID, &out.PublishRequestedBy, &out.PublishRequestedAt,
 		&out.PublishApprovedBy, &out.PublishApprovedAt, &out.PublishRejectionReason,
 		&out.CreatedAt, &out.UpdatedAt,
 		&out.Preferences.WaitlistPromotionMode, &out.Preferences.AllowReregister, &out.Preferences.DisbandTeamOnCancel, &out.Preferences.UpdatedAt,
@@ -241,7 +254,7 @@ func (r *Repository) ListEvents(ctx context.Context, festID, statusFilter string
 				       e.participation_mode, e.can_form_teams, e.min_team_size, e.max_team_size,
 				       e.teams_require_approval, e.allow_multiple_teams, e.created_by,
 			       e.cancelled_at, e.cancelled_by::text, e.cancellation_reason, e.completed_at, e.completed_by::text,
-			       e.eligibility_rules, e.publish_requested_by::text, e.publish_requested_at,
+			       e.eligibility_rules, e.department_id::text, e.publish_requested_by::text, e.publish_requested_at,
 			       e.publish_approved_by::text, e.publish_approved_at, e.publish_rejection_reason,
 			       e.created_at, e.updated_at,
 				       COALESCE(ep.waitlist_promotion_mode, 'manual'),
@@ -264,7 +277,7 @@ func (r *Repository) ListEvents(ctx context.Context, festID, statusFilter string
 				       e.participation_mode, e.can_form_teams, e.min_team_size, e.max_team_size,
 				       e.teams_require_approval, e.allow_multiple_teams, e.created_by,
 			       e.cancelled_at, e.cancelled_by::text, e.cancellation_reason, e.completed_at, e.completed_by::text,
-			       e.eligibility_rules, e.publish_requested_by::text, e.publish_requested_at,
+			       e.eligibility_rules, e.department_id::text, e.publish_requested_by::text, e.publish_requested_at,
 			       e.publish_approved_by::text, e.publish_approved_at, e.publish_rejection_reason,
 			       e.created_at, e.updated_at,
 				       COALESCE(ep.waitlist_promotion_mode, 'manual'),
@@ -288,7 +301,7 @@ func (r *Repository) ListEvents(ctx context.Context, festID, statusFilter string
 			       e.participation_mode, e.can_form_teams, e.min_team_size, e.max_team_size,
 			       e.teams_require_approval, e.allow_multiple_teams, e.created_by,
 			       e.cancelled_at, e.cancelled_by::text, e.cancellation_reason, e.completed_at, e.completed_by::text,
-			       e.eligibility_rules, e.publish_requested_by::text, e.publish_requested_at,
+			       e.eligibility_rules, e.department_id::text, e.publish_requested_by::text, e.publish_requested_at,
 			       e.publish_approved_by::text, e.publish_approved_at, e.publish_rejection_reason,
 			       e.created_at, e.updated_at,
 			       COALESCE(ep.waitlist_promotion_mode, 'manual'),
@@ -304,6 +317,16 @@ func (r *Repository) ListEvents(ctx context.Context, festID, statusFilter string
 			          FROM event_organisers eo
 			          JOIN fest_members fm ON fm.id = eo.member_id
 			          WHERE eo.event_id = e.id
+			            AND fm.fest_id = $1
+			            AND fm.user_id = $2::uuid
+			      )
+			      OR EXISTS (
+			          SELECT 1
+			          FROM fest_department_members dm
+			          JOIN fest_members fm ON fm.id = dm.member_id
+			          WHERE dm.department_id = e.department_id
+			            AND dm.is_head = TRUE
+			            AND e.department_id IS NOT NULL
 			            AND fm.fest_id = $1
 			            AND fm.user_id = $2::uuid
 			      )
@@ -349,7 +372,7 @@ func (r *Repository) ListEvents(ctx context.Context, festID, statusFilter string
 			&ev.ParticipationMode, &ev.CanFormTeams, &ev.MinTeamSize, &ev.MaxTeamSize,
 			&ev.TeamsRequireApproval, &ev.AllowMultipleTeams, &ev.CreatedBy,
 			&ev.CancelledAt, &ev.CancelledBy, &ev.CancellationReason, &ev.CompletedAt, &ev.CompletedBy,
-			&ev.EligibilityRules, &ev.PublishRequestedBy, &ev.PublishRequestedAt,
+			&ev.EligibilityRules, &ev.DepartmentID, &ev.PublishRequestedBy, &ev.PublishRequestedAt,
 			&ev.PublishApprovedBy, &ev.PublishApprovedAt, &ev.PublishRejectionReason,
 			&ev.CreatedAt, &ev.UpdatedAt,
 			&ev.Preferences.WaitlistPromotionMode, &ev.Preferences.AllowReregister, &ev.Preferences.DisbandTeamOnCancel, &ev.Preferences.UpdatedAt,
@@ -607,16 +630,16 @@ func (r *Repository) UpdateEvent(
 	hasSponsors bool, sponsorIDs []string,
 	hasAllowedEmails bool, allowedEmails []string,
 	hasAllowedRoles bool, allowedRoleIDs []string,
-) (*Event, error) {
+) (*Event, []string, error) {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("begin update event tx: %w", err)
+		return nil, nil, fmt.Errorf("begin update event tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	// Lock parent fest row FOR SHARE and re-validate event timings against live fest date bounds.
 	if err := validateLiveFestBoundsTx(ctx, tx, fest.ID, ev.StartTime, ev.EndTime); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// Ensure shrinking event timings does not orphan existing timeline items outside [start_time, end_time].
@@ -627,10 +650,10 @@ func (r *Repository) UpdateEvent(
 		WHERE event_id = $1
 		  AND (start_time < $2 OR COALESCE(end_time, start_time) > $3)
 	`, ev.ID, ev.StartTime, ev.EndTime).Scan(&outsideTimelineCount); err != nil {
-		return nil, fmt.Errorf("check timeline bounds on event update: %w", err)
+		return nil, nil, fmt.Errorf("check timeline bounds on event update: %w", err)
 	}
 	if outsideTimelineCount > 0 {
-		return nil, ErrTimelineOutsideEventTimes
+		return nil, nil, ErrTimelineOutsideEventTimes
 	}
 
 	var out Event
@@ -659,6 +682,7 @@ func (r *Repository) UpdateEvent(
 		    teams_require_approval = $23,
 		    allow_multiple_teams = $24,
 		    eligibility_rules = $25,
+		    department_id = $26,
 		    updated_at = CURRENT_TIMESTAMP
 		WHERE id = $1 AND fest_id = $2
 		RETURNING id, fest_id, slug, name, description, venue, start_time, end_time,
@@ -669,7 +693,7 @@ func (r *Repository) UpdateEvent(
 		          participation_mode, can_form_teams, min_team_size, max_team_size,
 		          teams_require_approval, allow_multiple_teams, created_by,
 		          cancelled_at, cancelled_by::text, cancellation_reason, completed_at, completed_by::text,
-		          eligibility_rules, publish_requested_by::text, publish_requested_at,
+		          eligibility_rules, department_id::text, publish_requested_by::text, publish_requested_at,
 		          publish_approved_by::text, publish_approved_at, publish_rejection_reason,
 		          created_at, updated_at
 	`,
@@ -677,7 +701,7 @@ func (r *Repository) UpdateEvent(
 		ev.RegStart, ev.RegEnd, ev.MaxCapacity, ev.WaitlistEnabled,
 		ev.FirstPrize, ev.SecondPrize, ev.ThirdPrize, ev.TimelinePublic,
 		ev.Status, ev.Visibility, ev.ParticipationMode, ev.CanFormTeams,
-		ev.MinTeamSize, ev.MaxTeamSize, ev.TeamsRequireApproval, ev.AllowMultipleTeams, ev.EligibilityRules,
+		ev.MinTeamSize, ev.MaxTeamSize, ev.TeamsRequireApproval, ev.AllowMultipleTeams, ev.EligibilityRules, ev.DepartmentID,
 	).Scan(
 		&out.ID, &out.FestID, &out.Slug, &out.Name, &out.Description, &out.Venue, &out.StartTime, &out.EndTime,
 		&out.RegStart, &out.RegEnd, &out.MaxCapacity, &out.WaitlistEnabled,
@@ -687,54 +711,62 @@ func (r *Repository) UpdateEvent(
 		&out.ParticipationMode, &out.CanFormTeams, &out.MinTeamSize, &out.MaxTeamSize,
 		&out.TeamsRequireApproval, &out.AllowMultipleTeams, &out.CreatedBy,
 		&out.CancelledAt, &out.CancelledBy, &out.CancellationReason, &out.CompletedAt, &out.CompletedBy,
-		&out.EligibilityRules, &out.PublishRequestedBy, &out.PublishRequestedAt,
+		&out.EligibilityRules, &out.DepartmentID, &out.PublishRequestedBy, &out.PublishRequestedAt,
 		&out.PublishApprovedBy, &out.PublishApprovedAt, &out.PublishRejectionReason,
 		&out.CreatedAt, &out.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrEventNotFound
+			return nil, nil, ErrEventNotFound
 		}
-		return nil, mapPgError(err, "update event")
+		return nil, nil, mapPgError(err, "update event")
 	}
 
 	if prefs != nil && (prefs.WaitlistPromotionMode != nil || prefs.AllowReregister != nil || prefs.DisbandTeamOnCancel != nil) {
 		ep, err := upsertEventPreferencesTx(ctx, tx, out.ID, prefs.WaitlistPromotionMode, prefs.AllowReregister, prefs.DisbandTeamOnCancel)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		out.Preferences = *ep
 	} else {
 		ep, err := getEventPreferencesTx(ctx, tx, out.ID, out.UpdatedAt)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		out.Preferences = *ep
 	}
 
 	if hasPOCs {
 		if err := replacePOCsTx(ctx, tx, fest.ID, fest.OwnerID, out.ID, pocMemberIDs); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	if hasSponsors {
 		if err := replaceSponsorsTx(ctx, tx, fest.ID, out.ID, sponsorIDs); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	if hasAllowedEmails {
 		if err := replaceAllowedUsersTx(ctx, tx, out.ID, allowedEmails); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	if hasAllowedRoles {
 		if err := replaceAllowedRolesTx(ctx, tx, fest.ID, out.ID, allowedRoleIDs); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
 	if err := hydrateEventTx(ctx, tx, &out, true); err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+
+	var archivedChannelIDs []string
+	if out.Status == StatusArchived {
+		archivedChannelIDs, err = archiveEventChatChannelsTx(ctx, tx, fest.ID, out.ID)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 
 	if r.auditor != nil {
@@ -746,51 +778,134 @@ func (r *Repository) UpdateEvent(
 			pkgAudit.FestEventMetadata{FestID: fest.ID, Slug: fest.Slug, EventID: out.ID, EventSlug: out.Slug, Name: out.Name, Status: out.Status},
 		)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if err := r.auditor.RecordTx(ctx, tx, aev); err != nil {
-			return nil, fmt.Errorf("record event update audit: %w", err)
+			return nil, nil, fmt.Errorf("record event update audit: %w", err)
 		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("commit update event tx: %w", err)
+		return nil, nil, fmt.Errorf("commit update event tx: %w", err)
 	}
-	return &out, nil
+	return &out, archivedChannelIDs, nil
 }
 
-func (r *Repository) DeleteEvent(ctx context.Context, fest *fests.Fest, ev *Event) error {
+func (r *Repository) DeleteEvent(ctx context.Context, fest *fests.Fest, ev *Event) ([]string, []string, error) {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("begin delete event tx: %w", err)
+		return nil, nil, fmt.Errorf("begin delete event tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Collect affected users & event chat channels before cascade delete so callers can
+	// invalidate chat permission caches and revoke live WebSocket subscriptions.
+	var affectedUserIDs []string
+	userRows, err := tx.Query(ctx, `
+		SELECT DISTINCT uid FROM (
+			SELECT user_id::text AS uid FROM event_registrations WHERE event_id = $1 AND user_id IS NOT NULL
+			UNION
+			SELECT etm.user_id::text AS uid
+			FROM event_team_members etm
+			JOIN event_teams et ON et.id = etm.team_id
+			WHERE et.event_id = $1 AND etm.user_id IS NOT NULL
+			UNION
+			SELECT fm.user_id::text AS uid
+			FROM event_organisers eo
+			JOIN fest_members fm ON fm.id = eo.member_id
+			WHERE eo.event_id = $1 AND fm.user_id IS NOT NULL
+			UNION
+			SELECT user_id::text AS uid FROM event_allowed_users WHERE event_id = $1 AND user_id IS NOT NULL
+		) sub
+		WHERE uid IS NOT NULL AND uid <> ''
+	`, ev.ID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("collect affected users for event delete: %w", err)
+	}
+	for userRows.Next() {
+		var uid string
+		if err := userRows.Scan(&uid); err != nil {
+			userRows.Close()
+			return nil, nil, fmt.Errorf("scan affected user for event delete: %w", err)
+		}
+		affectedUserIDs = append(affectedUserIDs, uid)
+	}
+	userRows.Close()
+	if err := userRows.Err(); err != nil {
+		return nil, nil, fmt.Errorf("iterate affected users for event delete: %w", err)
+	}
+
+	var deletedChannelIDs []string
+	chRows, err := tx.Query(ctx, `
+		SELECT id::text FROM chat_channels WHERE fest_id = $1::uuid AND event_id = $2::uuid
+	`, fest.ID, ev.ID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("collect chat channels for event delete: %w", err)
+	}
+	for chRows.Next() {
+		var chID string
+		if err := chRows.Scan(&chID); err != nil {
+			chRows.Close()
+			return nil, nil, fmt.Errorf("scan chat channel for event delete: %w", err)
+		}
+		deletedChannelIDs = append(deletedChannelIDs, chID)
+	}
+	chRows.Close()
+	if err := chRows.Err(); err != nil {
+		return nil, nil, fmt.Errorf("iterate chat channels for event delete: %w", err)
+	}
 
 	var deleteKeys []string
 	fileRows, err := tx.Query(ctx, `SELECT file_key FROM event_files WHERE event_id = $1 AND file_key <> ''`, ev.ID)
 	if err != nil {
-		return fmt.Errorf("collect event file keys for delete: %w", err)
+		return nil, nil, fmt.Errorf("collect event file keys for delete: %w", err)
 	}
 	for fileRows.Next() {
 		var k string
 		if err := fileRows.Scan(&k); err != nil {
 			fileRows.Close()
-			return fmt.Errorf("scan event file key for delete: %w", err)
+			return nil, nil, fmt.Errorf("scan event file key for delete: %w", err)
 		}
 		deleteKeys = append(deleteKeys, k)
 	}
 	fileRows.Close()
 	if err := fileRows.Err(); err != nil {
-		return fmt.Errorf("iterate event file keys for delete: %w", err)
+		return nil, nil, fmt.Errorf("iterate event file keys for delete: %w", err)
+	}
+
+	// Unlink polymorphic fest_tasks pointing to this event or its timeline items before cascading delete
+	// so tasks and their approved budget/P&L history are preserved without dangling references.
+	if _, err := tx.Exec(ctx, `
+		UPDATE fest_tasks
+		SET linked_type = NULL, linked_id = NULL, updated_at = CURRENT_TIMESTAMP
+		WHERE fest_id = $1::uuid
+		  AND (
+		      (linked_type = 'event' AND linked_id = $2::uuid)
+		      OR (linked_type = 'timeline_item' AND linked_id IN (
+		          SELECT id FROM event_timeline_items WHERE event_id = $2::uuid
+		      ))
+		  )
+	`, fest.ID, ev.ID); err != nil {
+		return nil, nil, fmt.Errorf("unlink fest tasks on event delete: %w", err)
+	}
+
+	// Deactivate linked check-in gates before ON DELETE SET NULL clears event_id so deleted
+	// events never leave orphaned active gates behind.
+	if _, err := tx.Exec(ctx, `
+		UPDATE checkin_gates
+		SET is_active = FALSE, updated_at = CURRENT_TIMESTAMP
+		WHERE fest_id = $1::uuid AND event_id = $2::uuid AND is_active = TRUE
+	`, fest.ID, ev.ID); err != nil {
+		return nil, nil, fmt.Errorf("deactivate checkin gates on event delete: %w", err)
 	}
 
 	var bannerKey *string
 	err = tx.QueryRow(ctx, `DELETE FROM events WHERE id = $1 AND fest_id = $2 RETURNING banner_key`, ev.ID, fest.ID).Scan(&bannerKey)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrEventNotFound
+			return nil, nil, ErrEventNotFound
 		}
-		return fmt.Errorf("delete event: %w", err)
+		return nil, nil, fmt.Errorf("delete event: %w", err)
 	}
 	if bannerKey != nil && *bannerKey != "" {
 		deleteKeys = append(deleteKeys, *bannerKey)
@@ -804,7 +919,7 @@ func (r *Repository) DeleteEvent(ctx context.Context, fest *fests.Fest, ev *Even
 			FestID:     fest.ID,
 			DeleteKeys: deleteKeys,
 		}); err != nil {
-			return fmt.Errorf("enqueue event media cleanup: %w", err)
+			return nil, nil, fmt.Errorf("enqueue event media cleanup: %w", err)
 		}
 	}
 
@@ -817,17 +932,17 @@ func (r *Repository) DeleteEvent(ctx context.Context, fest *fests.Fest, ev *Even
 			pkgAudit.FestEventMetadata{FestID: fest.ID, Slug: fest.Slug, EventID: ev.ID, EventSlug: ev.Slug, Name: ev.Name},
 		)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		if err := r.auditor.RecordTx(ctx, tx, aev); err != nil {
-			return fmt.Errorf("record event delete audit: %w", err)
+			return nil, nil, fmt.Errorf("record event delete audit: %w", err)
 		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit delete event tx: %w", err)
+		return nil, nil, fmt.Errorf("commit delete event tx: %w", err)
 	}
-	return nil
+	return affectedUserIDs, deletedChannelIDs, nil
 }
 
 func (r *Repository) EnqueueBannerJob(ctx context.Context, fest *fests.Fest, ev *Event, job media.FestLogoJob) error {

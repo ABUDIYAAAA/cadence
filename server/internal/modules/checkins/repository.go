@@ -7,16 +7,23 @@ import (
 	"strings"
 	"time"
 
+	pkgAudit "devclubxnst.com/cadence/pkg/audit"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type Repository struct {
-	db *pgxpool.Pool
+	db      *pgxpool.Pool
+	auditor pkgAudit.Recorder
 }
 
 func NewRepository(db *pgxpool.Pool) *Repository {
 	return &Repository{db: db}
+}
+
+func (r *Repository) WithAuditor(rec pkgAudit.Recorder) *Repository {
+	r.auditor = rec
+	return r
 }
 
 func (r *Repository) GetMemberID(ctx context.Context, festID, userID string) (string, error) {
@@ -201,14 +208,35 @@ func (r *Repository) UpdateGate(ctx context.Context, g Gate) (*Gate, error) {
 }
 
 func (r *Repository) DeleteGate(ctx context.Context, festID, gateID string) error {
-	tag, err := r.db.Exec(ctx, `DELETE FROM checkin_gates WHERE fest_id = $1::uuid AND id = $2::uuid`, festID, gateID)
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	tag, err := tx.Exec(ctx, `DELETE FROM checkin_gates WHERE fest_id = $1::uuid AND id = $2::uuid`, festID, gateID)
 	if err != nil {
 		return fmt.Errorf("delete checkin gate: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrGateNotFound
 	}
-	return nil
+	if r.auditor != nil {
+		ev, evErr := pkgAudit.NewEvent(pkgAudit.ActionCheckinGateDeleted, pkgAudit.TargetCheckinGate, gateID,
+			fmt.Sprintf("Deleted check-in gate %s", gateID),
+			pkgAudit.ModuleMutationMetadata{FestID: festID, Module: "checkins", EntityID: gateID},
+		)
+		if evErr == nil {
+			ev.FestID = &festID
+			if meta, ok := pkgAudit.RequestMetaFromContext(ctx); ok && meta.ActorID != nil {
+				ev.Actor.ID = meta.ActorID
+			}
+			if err := r.auditor.RecordTx(ctx, tx, ev); err != nil {
+				return fmt.Errorf("record checkin gate delete audit: %w", err)
+			}
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 // HasPrerequisiteCycle checks whether setting gateID.requires_gate_id = reqGateID creates a cycle.
@@ -764,4 +792,32 @@ func (r *Repository) HasConfirmedEventRegistration(ctx context.Context, eventID,
 		return false, fmt.Errorf("check confirmed event registration: %w", err)
 	}
 	return ok, nil
+}
+
+// MarkEventRegistrationAttended flags the confirmed solo or team registration as attended
+// (idempotent; preserves the first attended_at timestamp).
+func (r *Repository) MarkEventRegistrationAttended(ctx context.Context, eventID, userID string, teamID *string) error {
+	if teamID != nil && *teamID != "" {
+		_, err := r.db.Exec(ctx, `
+			UPDATE event_registrations
+			SET attended = TRUE,
+			    attended_at = COALESCE(attended_at, CURRENT_TIMESTAMP),
+			    updated_at = CURRENT_TIMESTAMP
+			WHERE event_id = $1::uuid AND team_id = $2::uuid AND status = 'confirmed'
+		`, eventID, *teamID)
+		return err
+	}
+	_, err := r.db.Exec(ctx, `
+		UPDATE event_registrations
+		SET attended = TRUE,
+		    attended_at = COALESCE(attended_at, CURRENT_TIMESTAMP),
+		    updated_at = CURRENT_TIMESTAMP
+		WHERE event_id = $1::uuid
+		  AND status = 'confirmed'
+		  AND (
+		      user_id = $2::uuid
+		      OR team_id IN (SELECT team_id FROM event_team_members WHERE user_id = $2::uuid)
+		  )
+	`, eventID, userID)
+	return err
 }

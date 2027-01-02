@@ -65,6 +65,16 @@ func (r *Repository) IsEventOrganiser(ctx context.Context, festID, eventID, user
 			  AND e.fest_id = $2::uuid
 			  AND fm.fest_id = $2::uuid
 			  AND fm.user_id = $3::uuid
+		) OR EXISTS (
+			SELECT 1
+			FROM events e
+			JOIN fest_department_members dm ON dm.department_id = e.department_id AND dm.is_head = TRUE
+			JOIN fest_members fm ON fm.id = dm.member_id
+			WHERE e.id = $1::uuid
+			  AND e.fest_id = $2::uuid
+			  AND e.department_id IS NOT NULL
+			  AND fm.fest_id = $2::uuid
+			  AND fm.user_id = $3::uuid
 		)
 	`, eventID, festID, userID).Scan(&ok)
 	if err != nil {
@@ -283,7 +293,14 @@ func (s *Service) AddEventOrganiser(ctx context.Context, festSlug, eventSlug, ca
 	if err != nil {
 		return nil, err
 	}
-	return s.repo.AddEventOrganiser(ctx, fest, ev, memberID, callerID)
+	org, err := s.repo.AddEventOrganiser(ctx, fest, ev, memberID, callerID)
+	if err != nil {
+		return nil, err
+	}
+	if s.onAccessChanged != nil && org != nil && org.UserID != nil && *org.UserID != "" {
+		s.onAccessChanged(ctx, ev.ID, *org.UserID)
+	}
+	return org, nil
 }
 
 // RemoveEventOrganiser is strictly gated by fest-level fest.events.update (event organisers cannot remove others).

@@ -7,16 +7,43 @@ import (
 	"strings"
 	"time"
 
+	pkgAudit "devclubxnst.com/cadence/pkg/audit"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type Repository struct {
-	db *pgxpool.Pool
+	db      *pgxpool.Pool
+	auditor pkgAudit.Recorder
 }
 
 func NewRepository(db *pgxpool.Pool) *Repository {
 	return &Repository{db: db}
+}
+
+func (r *Repository) WithAuditor(rec pkgAudit.Recorder) *Repository {
+	r.auditor = rec
+	return r
+}
+
+func (r *Repository) recordAuditTx(ctx context.Context, tx pgx.Tx, festID, actorID string, action pkgAudit.Action, targetID, desc string, details map[string]any) error {
+	if r.auditor == nil {
+		return nil
+	}
+	ev, err := pkgAudit.NewEvent(action, pkgAudit.TargetPnLEntry, targetID, desc, pkgAudit.ModuleMutationMetadata{
+		FestID:   festID,
+		Module:   "pnl",
+		EntityID: targetID,
+		Details:  details,
+	})
+	if err != nil {
+		return err
+	}
+	ev.FestID = &festID
+	if actorID != "" {
+		ev.Actor.ID = &actorID
+	}
+	return r.auditor.RecordTx(ctx, tx, ev)
 }
 
 const entrySelectColumns = `
@@ -143,9 +170,24 @@ func (r *Repository) GetByID(ctx context.Context, festID, entryID string) (*Entr
 }
 
 func (r *Repository) Create(ctx context.Context, e Entry) (*Entry, error) {
-	id, err := r.insertEntry(ctx, r.db, e)
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin create pnl entry tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	id, err := r.insertEntry(ctx, tx, e)
 	if err != nil {
 		return nil, err
+	}
+	if err := r.recordAuditTx(ctx, tx, e.FestID, actorIDFromCtx(ctx), pkgAudit.ActionPnLEntryCreated, id,
+		fmt.Sprintf("Created P&L %s entry %q (%.2f)", e.EntryType, e.Title, e.ActualAmount),
+		map[string]any{"entry_type": e.EntryType, "title": e.Title, "actual_amount": e.ActualAmount, "category": e.Category},
+	); err != nil {
+		return nil, fmt.Errorf("record pnl create audit: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit create pnl entry tx: %w", err)
 	}
 	return r.GetByID(ctx, e.FestID, id)
 }
@@ -184,7 +226,13 @@ func (r *Repository) insertEntry(ctx context.Context, q queryRower, e Entry) (st
 }
 
 func (r *Repository) Update(ctx context.Context, e Entry) (*Entry, error) {
-	ct, err := r.db.Exec(ctx, `
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin update pnl entry tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	ct, err := tx.Exec(ctx, `
 		UPDATE fest_pnl_entries
 		SET entry_type = $3,
 		    title = $4,
@@ -208,6 +256,15 @@ func (r *Repository) Update(ctx context.Context, e Entry) (*Entry, error) {
 	}
 	if ct.RowsAffected() == 0 {
 		return nil, ErrEntryNotFound
+	}
+	if err := r.recordAuditTx(ctx, tx, e.FestID, actorIDFromCtx(ctx), pkgAudit.ActionPnLEntryUpdated, e.ID,
+		fmt.Sprintf("Updated P&L entry %q (%.2f, reimbursement=%s)", e.Title, e.ActualAmount, e.ReimbursementStatus),
+		map[string]any{"entry_type": e.EntryType, "actual_amount": e.ActualAmount, "reimbursement_status": e.ReimbursementStatus},
+	); err != nil {
+		return nil, fmt.Errorf("record pnl update audit: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit update pnl entry tx: %w", err)
 	}
 	return r.GetByID(ctx, e.FestID, e.ID)
 }
@@ -248,7 +305,19 @@ func (r *Repository) Delete(ctx context.Context, festID, entryID string) error {
 	if _, err := tx.Exec(ctx, `DELETE FROM fest_pnl_entries WHERE fest_id = $1::uuid AND id = $2::uuid`, festID, entryID); err != nil {
 		return fmt.Errorf("delete pnl entry: %w", err)
 	}
+	if err := r.recordAuditTx(ctx, tx, festID, actorIDFromCtx(ctx), pkgAudit.ActionPnLEntryDeleted, entryID,
+		fmt.Sprintf("Deleted P&L entry %s", entryID), nil,
+	); err != nil {
+		return fmt.Errorf("record pnl delete audit: %w", err)
+	}
 	return tx.Commit(ctx)
+}
+
+func actorIDFromCtx(ctx context.Context) string {
+	if meta, ok := pkgAudit.RequestMetaFromContext(ctx); ok && meta.ActorID != nil {
+		return *meta.ActorID
+	}
+	return ""
 }
 
 // UpsertTaskEntry syncs a task's budget/actual amount into the central P&L sheet idempotently.

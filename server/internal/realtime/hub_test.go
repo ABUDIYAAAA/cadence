@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -64,8 +65,11 @@ func TestHubRevokeUserTopic_AndDisconnectUser(t *testing.T) {
 	hub.RevokeUserTopic(ctx, "user-a", topic)
 	hub.publishLocal(topic, []byte(`{"event":"secret"}`))
 
-	if len(cA.send) != 0 {
-		t.Fatalf("AUD-015: revoked user-a still received message on %s", topic)
+	if len(cA.send) != 1 {
+		t.Fatalf("expected 1 unsubscribed frame for revoked user-a, got %d", len(cA.send))
+	}
+	if frame := <-cA.send; !strings.Contains(string(frame), `"type":"unsubscribed"`) {
+		t.Fatalf("AUD-015: revoked user-a received unexpected frame on %s: %s", topic, string(frame))
 	}
 	if len(cB.send) != 1 {
 		t.Fatalf("expected user-b to receive message on %s, got %d", topic, len(cB.send))
@@ -265,11 +269,11 @@ func TestHubRevokeUserFest_IsolatesOtherFests(t *testing.T) {
 	hub.publishLocal("event:f2-ev", []byte(`{"e":2}`))
 	hub.publishLocal("user:user-a", []byte(`{"u":1}`))
 
-	// user-a must still receive fest-2 (3 topics) + user:user-a (1 topic) = 4 messages, and NONE from fest-1.
-	if len(cA.send) != 4 {
-		t.Fatalf("expected user-a to receive 4 messages (fest-2 + user topic), got %d", len(cA.send))
+	// user-a receives 3 MsgUnsubscribed frames (fest-1) + 4 live messages (fest-2 + user topic) = 7 total.
+	if len(cA.send) != 7 {
+		t.Fatalf("expected user-a to receive 3 unsubscribed + 4 live messages (7 total), got %d", len(cA.send))
 	}
-	// user-b must still receive fest-1 chat.
+	// user-b must still receive fest-1 chat (no unsubscribed frame for user-b).
 	if len(cB.send) != 1 {
 		t.Fatalf("expected user-b to still receive fest-1 chat (1 msg), got %d", len(cB.send))
 	}
@@ -284,7 +288,8 @@ func TestHubRevokeUserFest_IsolatesOtherFests(t *testing.T) {
 	}
 	hub.handleControlMessage(capBroker.payload)
 	hub.publishLocal("chat:f1-ch", []byte(`{"c":2}`))
-	if len(cB.send) != 1 {
-		t.Fatalf("expected user-b NOT to receive fest-1 chat after control message, got %d", len(cB.send))
+	// user-b now has 1 original message + 1 MsgUnsubscribed frame = 2 total (no {"c":2}).
+	if len(cB.send) != 2 {
+		t.Fatalf("expected user-b to receive 1 original + 1 unsubscribed frame (2 total), got %d", len(cB.send))
 	}
 }

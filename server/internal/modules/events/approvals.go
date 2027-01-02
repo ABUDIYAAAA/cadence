@@ -11,6 +11,7 @@ import (
 
 	"devclubxnst.com/cadence/internal/modules/auth"
 	"devclubxnst.com/cadence/internal/modules/fests"
+	pkgAudit "devclubxnst.com/cadence/pkg/audit"
 	"devclubxnst.com/cadence/pkg/utils"
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
@@ -238,6 +239,19 @@ func (s *Service) RequestPublish(ctx context.Context, festSlug, eventSlug, userI
 	if err != nil {
 		return "", err
 	}
+	if s.repo.auditor != nil {
+		action := pkgAudit.ActionFestEventPublishRequested
+		desc := fmt.Sprintf("Requested publish approval for event %s in fest %s", ev.Name, fest.Name)
+		if directPublish && status == StatusPublished {
+			action = pkgAudit.ActionFestEventPublishApproved
+			desc = fmt.Sprintf("Published event %s in fest %s", ev.Name, fest.Name)
+		}
+		if aev, aErr := pkgAudit.NewEvent(action, pkgAudit.TargetFestEvent, ev.ID, desc, pkgAudit.FestEventMetadata{
+			FestID: fest.ID, Slug: fest.Slug, EventID: ev.ID, EventSlug: ev.Slug, Name: ev.Name, Status: status,
+		}); aErr == nil {
+			_ = s.repo.auditor.Record(ctx, aev)
+		}
+	}
 	if status == StatusPendingApproval && s.approvalNotifier != nil {
 		s.approvalNotifier(ctx, fest, ev, "event_publish", ev.ID, ev.Name, userID)
 	}
@@ -253,7 +267,21 @@ func (s *Service) ApprovePublish(ctx context.Context, festSlug, eventSlug, userI
 	if err != nil {
 		return err
 	}
-	return s.repo.ApproveEventPublish(ctx, fest.ID, ev.ID, userID)
+	if err := s.repo.ApproveEventPublish(ctx, fest.ID, ev.ID, userID); err != nil {
+		return err
+	}
+	if s.repo.auditor != nil {
+		if aev, aErr := pkgAudit.NewEvent(
+			pkgAudit.ActionFestEventPublishApproved,
+			pkgAudit.TargetFestEvent,
+			ev.ID,
+			fmt.Sprintf("Approved publish for event %s in fest %s", ev.Name, fest.Name),
+			pkgAudit.FestEventMetadata{FestID: fest.ID, Slug: fest.Slug, EventID: ev.ID, EventSlug: ev.Slug, Name: ev.Name, Status: StatusPublished},
+		); aErr == nil {
+			_ = s.repo.auditor.Record(ctx, aev)
+		}
+	}
+	return nil
 }
 
 func (s *Service) RejectPublish(ctx context.Context, festSlug, eventSlug, userID, reason string) error {
@@ -265,7 +293,21 @@ func (s *Service) RejectPublish(ctx context.Context, festSlug, eventSlug, userID
 	if err != nil {
 		return err
 	}
-	return s.repo.RejectEventPublish(ctx, fest.ID, ev.ID, reason)
+	if err := s.repo.RejectEventPublish(ctx, fest.ID, ev.ID, reason); err != nil {
+		return err
+	}
+	if s.repo.auditor != nil {
+		if aev, aErr := pkgAudit.NewEvent(
+			pkgAudit.ActionFestEventPublishRejected,
+			pkgAudit.TargetFestEvent,
+			ev.ID,
+			fmt.Sprintf("Rejected publish for event %s in fest %s", ev.Name, fest.Name),
+			pkgAudit.FestEventMetadata{FestID: fest.ID, Slug: fest.Slug, EventID: ev.ID, EventSlug: ev.Slug, Name: ev.Name, Status: StatusDraft},
+		); aErr == nil {
+			_ = s.repo.auditor.Record(ctx, aev)
+		}
+	}
+	return nil
 }
 
 // --- Handlers ---

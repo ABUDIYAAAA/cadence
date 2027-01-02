@@ -3,6 +3,7 @@ package canvasflow
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -27,7 +28,17 @@ func NewSyncWorker(broker amqpqueue.Broker, svc *Service, concurrency int, logge
 		if job.RemoteFormID == "" || job.RemoteResponseID == "" {
 			return amqpqueue.Permanent(fmt.Errorf("canvasflow sync job missing remote_form_id or remote_response_id"))
 		}
-		return svc.SyncRemoteResponse(ctx, job)
+		if err := svc.SyncRemoteResponse(ctx, job); err != nil {
+			if errors.Is(err, ErrNeedsReconnect) || errors.Is(err, ErrFormInactive) || errors.Is(err, ErrFormClosed) {
+				return amqpqueue.Permanent(err)
+			}
+			var apiErr *APIError
+			if errors.As(err, &apiErr) && (apiErr.Status == 403 || apiErr.Status == 404) {
+				return amqpqueue.Permanent(err)
+			}
+			return err
+		}
+		return nil
 	}
 	return worker.NewQueueWorker(SyncWorkerName, broker, handler, concurrency, logger)
 }

@@ -280,7 +280,7 @@ func main() {
 		}
 	}
 
-	notifService := notifications.NewService(notifications.NewRepository(dbPool), notifPublisher, appLogger)
+	notifService := notifications.NewService(notifications.NewRepository(dbPool), notifPublisher, appLogger).WithMemberChecker(festsRepo.IsMemberUser)
 	notifService.StartDeadlineReminderWorker(ctx, 15*time.Minute)
 	if backupService, bErr := backup.New(cfg, appLogger, auditRecorder); bErr != nil {
 		appLogger.Warn("database backup disabled", slog.Any("error", bErr))

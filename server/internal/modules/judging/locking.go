@@ -57,6 +57,12 @@ func (r *Repository) CheckAndAutoLockPanelEntry(ctx context.Context, panelID, pa
 }
 
 func (r *Repository) SetPanelEntryLock(ctx context.Context, festID, eventID, roundID, panelID, entryID string, locked bool, actorID string) (int64, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
 	now := time.Now().UTC()
 	var lockedBy *string
 	var lockedAt *time.Time
@@ -66,7 +72,7 @@ func (r *Repository) SetPanelEntryLock(ctx context.Context, festID, eventID, rou
 		lockedAt = &now
 		reason = LockReasonManual
 	}
-	tag, err := r.db.Exec(ctx, `
+	tag, err := tx.Exec(ctx, `
 		UPDATE judging_panel_entries
 		SET scores_locked = $4,
 		    scores_locked_reason = $5,
@@ -89,10 +95,30 @@ func (r *Repository) SetPanelEntryLock(ctx context.Context, festID, eventID, rou
 	if tag.RowsAffected() == 0 {
 		return 0, ErrEntryNotFound
 	}
+	action := pkgAudit.ActionJudgingScoresUnlocked
+	desc := fmt.Sprintf("Unlocked entry %s on panel %s", entryID, panelID)
+	if locked {
+		action = pkgAudit.ActionJudgingScoresLocked
+		desc = fmt.Sprintf("Locked entry %s on panel %s", entryID, panelID)
+	}
+	if err := r.recordAuditTx(ctx, tx, festID, actorID, action, pkgAudit.TargetJudgingLock, entryID, desc,
+		pkgAudit.JudgingMetadata{EventID: eventID, RoundID: roundID, PanelID: panelID, EntityID: entryID, Scope: "entry"},
+	); err != nil {
+		return 0, fmt.Errorf("record panel entry lock audit: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("commit panel entry lock tx: %w", err)
+	}
 	return tag.RowsAffected(), nil
 }
 
 func (r *Repository) SetRoundLock(ctx context.Context, eventID, roundID string, locked, canOverrideFestLock bool, actorID string) (int64, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
 	now := time.Now().UTC()
 	var lockedBy *string
 	var lockedAt *time.Time
@@ -103,23 +129,23 @@ func (r *Repository) SetRoundLock(ctx context.Context, eventID, roundID string, 
 		sc := "event"
 		lockScope = &sc
 	}
-	if !locked && !canOverrideFestLock {
-		var curScope *string
-		err := r.db.QueryRow(ctx, `
-			SELECT scores_lock_scope FROM event_judging_rounds
-			WHERE event_id = $1::uuid AND id = $2::uuid
-		`, eventID, roundID).Scan(&curScope)
-		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return 0, ErrRoundNotFound
-			}
-			return 0, fmt.Errorf("check round lock scope: %w", err)
+	var festID string
+	var curScope *string
+	err = tx.QueryRow(ctx, `
+		SELECT fest_id::text, scores_lock_scope FROM event_judging_rounds
+		WHERE event_id = $1::uuid AND id = $2::uuid
+		FOR UPDATE
+	`, eventID, roundID).Scan(&festID, &curScope)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, ErrRoundNotFound
 		}
-		if curScope != nil && *curScope == "fest" {
-			return 0, ErrForbidden
-		}
+		return 0, fmt.Errorf("lock round for score lock update: %w", err)
 	}
-	tag, err := r.db.Exec(ctx, `
+	if !locked && !canOverrideFestLock && curScope != nil && *curScope == "fest" {
+		return 0, ErrForbidden
+	}
+	tag, err := tx.Exec(ctx, `
 		UPDATE event_judging_rounds
 		SET scores_locked = $3,
 		    scores_locked_by = $4::uuid,
@@ -135,8 +161,19 @@ func (r *Repository) SetRoundLock(ctx context.Context, eventID, roundID string, 
 	if err != nil {
 		return 0, fmt.Errorf("set round lock: %w", err)
 	}
-	if tag.RowsAffected() == 0 {
-		return 0, ErrRoundNotFound
+	action := pkgAudit.ActionJudgingScoresUnlocked
+	desc := fmt.Sprintf("Unlocked round %s", roundID)
+	if locked {
+		action = pkgAudit.ActionJudgingScoresLocked
+		desc = fmt.Sprintf("Locked round %s", roundID)
+	}
+	if err := r.recordAuditTx(ctx, tx, festID, actorID, action, pkgAudit.TargetJudgingLock, roundID, desc,
+		pkgAudit.JudgingMetadata{EventID: eventID, RoundID: roundID, Scope: "round"},
+	); err != nil {
+		return 0, fmt.Errorf("record round lock audit: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("commit round lock tx: %w", err)
 	}
 	return tag.RowsAffected(), nil
 }
@@ -244,22 +281,73 @@ func lockAction(locked bool) pkgAudit.Action {
 	return pkgAudit.ActionJudgingScoresUnlocked
 }
 
+func (r *Repository) ListJudgeUserIDsByPanel(ctx context.Context, panelID string) ([]string, error) {
+	rows, err := r.db.Query(ctx, `SELECT DISTINCT user_id::text FROM judging_panel_judges WHERE panel_id = $1::uuid`, panelID)
+	if err != nil {
+		return nil, fmt.Errorf("list panel judge user ids: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var uid string
+		if err := rows.Scan(&uid); err != nil {
+			return nil, fmt.Errorf("scan panel judge user id: %w", err)
+		}
+		out = append(out, uid)
+	}
+	return out, rows.Err()
+}
+
+func (r *Repository) ListJudgeUserIDsByRound(ctx context.Context, roundID string) ([]string, error) {
+	rows, err := r.db.Query(ctx, `
+		SELECT DISTINCT pj.user_id::text
+		FROM judging_panel_judges pj
+		JOIN judging_panels p ON p.id = pj.panel_id
+		WHERE p.round_id = $1::uuid
+	`, roundID)
+	if err != nil {
+		return nil, fmt.Errorf("list round judge user ids: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var uid string
+		if err := rows.Scan(&uid); err != nil {
+			return nil, fmt.Errorf("scan round judge user id: %w", err)
+		}
+		out = append(out, uid)
+	}
+	return out, rows.Err()
+}
+
 func (s *Service) SetPanelEntryLock(ctx context.Context, festSlug, eventSlug, roundID, panelID, entryID, actorID string, locked bool) (*LockResult, error) {
 	fest, ev, err := s.authorizeEventJudgingManage(ctx, festSlug, eventSlug, actorID)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.repo.GetRoundByID(ctx, ev.ID, roundID); err != nil {
+	round, err := s.repo.GetRoundByID(ctx, ev.ID, roundID)
+	if err != nil {
 		return nil, err
 	}
 	n, err := s.repo.SetPanelEntryLock(ctx, fest.ID, ev.ID, roundID, panelID, entryID, locked, actorID)
 	if err != nil {
 		return nil, err
 	}
-	s.recordAudit(ctx, fest.ID, actorID, lockAction(locked), pkgAudit.TargetJudgingLock, entryID,
-		fmt.Sprintf("Set score lock=%v on panel entry %s", locked, entryID),
-		pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, RoundID: roundID, PanelID: panelID, EntityID: entryID, Scope: "entry", Details: map[string]any{"locked": locked}},
-	)
+	if s.repo == nil || s.repo.auditor == nil {
+		s.recordAudit(ctx, fest.ID, actorID, lockAction(locked), pkgAudit.TargetJudgingLock, entryID,
+			fmt.Sprintf("Set score lock=%v on panel entry %s", locked, entryID),
+			pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, RoundID: roundID, PanelID: panelID, EntityID: entryID, Scope: "entry", Details: map[string]any{"locked": locked}},
+		)
+	}
+	if !locked && n > 0 && s.scoresUnlockedNotifier != nil {
+		if uids, qErr := s.repo.ListJudgeUserIDsByPanel(ctx, panelID); qErr == nil && len(uids) > 0 {
+			panelName := ""
+			if p, pErr := s.repo.GetPanelByID(ctx, roundID, panelID); pErr == nil && p != nil {
+				panelName = p.Name
+			}
+			s.scoresUnlockedNotifier(ctx, fest, ev, round, "entry", entryID, panelName, uids)
+		}
+	}
 	return &LockResult{Scope: "entry", TargetID: entryID, Locked: locked, AffectedCount: n}, nil
 }
 
@@ -277,10 +365,19 @@ func (s *Service) SetRoundLock(ctx context.Context, festSlug, eventSlug, roundID
 	if err != nil {
 		return nil, err
 	}
-	s.recordAudit(ctx, fest.ID, actorID, lockAction(locked), pkgAudit.TargetJudgingLock, roundID,
-		fmt.Sprintf("Set score lock=%v on round %s", locked, roundID),
-		pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, RoundID: roundID, Scope: "round", Details: map[string]any{"locked": locked}},
-	)
+	if s.repo == nil || s.repo.auditor == nil {
+		s.recordAudit(ctx, fest.ID, actorID, lockAction(locked), pkgAudit.TargetJudgingLock, roundID,
+			fmt.Sprintf("Set score lock=%v on round %s", locked, roundID),
+			pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, RoundID: roundID, Scope: "round", Details: map[string]any{"locked": locked}},
+		)
+	}
+	if !locked && n > 0 && s.scoresUnlockedNotifier != nil {
+		if round, rErr := s.repo.GetRoundByID(ctx, ev.ID, roundID); rErr == nil && round != nil {
+			if uids, qErr := s.repo.ListJudgeUserIDsByRound(ctx, roundID); qErr == nil && len(uids) > 0 {
+				s.scoresUnlockedNotifier(ctx, fest, ev, round, "round", roundID, "", uids)
+			}
+		}
+	}
 	return &LockResult{Scope: "round", TargetID: roundID, Locked: locked, AffectedCount: n}, nil
 }
 

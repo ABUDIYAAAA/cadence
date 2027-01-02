@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"devclubxnst.com/cadence/internal/modules/fests"
+	pkgAudit "devclubxnst.com/cadence/pkg/audit"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -30,10 +31,33 @@ type ExternalSeamReaders struct {
 type Repository struct {
 	db      *pgxpool.Pool
 	readers ExternalSeamReaders
+	auditor pkgAudit.Recorder
 }
 
 func NewRepository(db *pgxpool.Pool) *Repository {
 	return &Repository{db: db}
+}
+
+func (r *Repository) WithAuditor(rec pkgAudit.Recorder) *Repository {
+	r.auditor = rec
+	return r
+}
+
+func (r *Repository) recordAuditTx(ctx context.Context, tx pgx.Tx, festID, actorID string, action pkgAudit.Action, targetType pkgAudit.TargetType, targetID, desc string, meta pkgAudit.JudgingMetadata) error {
+	if r.auditor == nil {
+		return nil
+	}
+	ev, err := pkgAudit.NewEvent(action, targetType, targetID, desc, meta)
+	if err != nil {
+		return err
+	}
+	if festID != "" {
+		ev.FestID = &festID
+	}
+	if actorID != "" {
+		ev.Actor.ID = &actorID
+	}
+	return r.auditor.RecordTx(ctx, tx, ev)
 }
 
 func (r *Repository) WithExternalReaders(readers ExternalSeamReaders) *Repository {

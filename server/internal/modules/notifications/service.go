@@ -16,11 +16,20 @@ type Publisher interface {
 	Publish(ctx context.Context, topic string, env realtime.Envelope) error
 }
 
+// MemberChecker verifies whether userID is still an active member of festID at delivery time.
+type MemberChecker func(ctx context.Context, festID, userID string) (bool, error)
+
 type Service struct {
-	repo      *Repository
-	publisher Publisher
-	outbox    *outbox.Writer
-	logger    *slog.Logger
+	repo          *Repository
+	publisher     Publisher
+	outbox        *outbox.Writer
+	memberChecker MemberChecker
+	logger        *slog.Logger
+}
+
+func (s *Service) WithMemberChecker(fn MemberChecker) *Service {
+	s.memberChecker = fn
+	return s
 }
 
 func NewService(repo *Repository, publisher Publisher, logger *slog.Logger) *Service {
@@ -75,7 +84,13 @@ func (s *Service) Send(
 			},
 		)
 		if envErr == nil {
-			_ = s.publisher.Publish(ctx, realtime.UserTopic(userID), env)
+			if pubErr := s.publisher.Publish(ctx, realtime.UserTopic(userID), env); pubErr != nil {
+				s.logger.Warn("notification live WS publish failed",
+					slog.String("user_id", userID),
+					slog.String("notification_type", string(notifType)),
+					slog.Any("error", pubErr),
+				)
+			}
 		}
 	}
 	return n, nil
@@ -438,7 +453,10 @@ func (s *Service) RunDeadlineRemindersOnce(ctx context.Context) error {
 			Deadline:  item.Deadline,
 		})
 		if sendErr != nil {
-			s.logger.Warn("failed to send deadline reminder", slog.String("task_id", item.TaskID), slog.Any("error", sendErr))
+			s.logger.Warn("failed to send deadline reminder; releasing claim for retry", slog.String("task_id", item.TaskID), slog.Any("error", sendErr))
+			if relErr := s.repo.ReleaseTaskDeadlineReminderClaim(ctx, item.TaskID, item.UserID); relErr != nil {
+				s.logger.Warn("failed to release deadline reminder claim", slog.String("task_id", item.TaskID), slog.Any("error", relErr))
+			}
 		}
 	}
 	return nil

@@ -109,7 +109,14 @@ func (s *Service) LeaveTeam(ctx context.Context, festSlug, eventSlug, teamID, us
 	if err != nil {
 		return false, err
 	}
-	return s.repo.LeaveTeam(ctx, fest, ev, teamID, userID)
+	disbanded, err := s.repo.LeaveTeam(ctx, fest, ev, teamID, userID)
+	if err != nil {
+		return false, err
+	}
+	if s.onAccessChanged != nil && userID != "" {
+		s.onAccessChanged(ctx, ev.ID, userID)
+	}
+	return disbanded, nil
 }
 
 func (s *Service) KickTeamMember(ctx context.Context, festSlug, eventSlug, teamID, callerID, callerEmail, targetUserID string) error {
@@ -123,7 +130,13 @@ func (s *Service) KickTeamMember(ctx context.Context, festSlug, eventSlug, teamI
 			isOrganiser = true
 		}
 	}
-	return s.repo.KickTeamMember(ctx, fest, ev, teamID, callerID, isOrganiser, targetUserID)
+	if err := s.repo.KickTeamMember(ctx, fest, ev, teamID, callerID, isOrganiser, targetUserID); err != nil {
+		return err
+	}
+	if s.onAccessChanged != nil && targetUserID != "" {
+		s.onAccessChanged(ctx, ev.ID, targetUserID)
+	}
+	return nil
 }
 
 func (s *Service) TransferTeamLeadership(ctx context.Context, festSlug, eventSlug, teamID, callerID, callerEmail, newLeaderID string) (*Team, error) {
@@ -151,5 +164,14 @@ func (s *Service) DisbandTeam(ctx context.Context, festSlug, eventSlug, teamID, 
 			isOrganiser = true
 		}
 	}
-	return s.repo.DisbandTeam(ctx, fest, ev, teamID, callerID, isOrganiser)
+	affectedUserIDs, err := s.repo.DisbandTeam(ctx, fest, ev, teamID, callerID, isOrganiser)
+	if err != nil {
+		return err
+	}
+	if s.onAccessChanged != nil {
+		for _, uid := range affectedUserIDs {
+			s.onAccessChanged(ctx, ev.ID, uid)
+		}
+	}
+	return nil
 }

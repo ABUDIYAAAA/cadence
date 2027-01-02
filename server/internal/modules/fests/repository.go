@@ -612,12 +612,14 @@ func (r *Repository) deleteFestWithMembers(ctx context.Context, fest *Fest) ([]s
 
 	if r.outboxWriter != nil && len(deleteKeys) > 0 {
 		jobID := fest.ID // deterministic per deleted fest
-		_ = r.outboxWriter.EnqueueTx(ctx, tx, jobID, media.QueueName, "media.delete_objects", media.FestLogoJob{
+		if err := r.outboxWriter.EnqueueTx(ctx, tx, jobID, media.QueueName, "media.delete_objects", media.FestLogoJob{
 			JobID:      jobID,
 			Kind:       media.KindDeleteObjects,
 			FestID:     fest.ID,
 			DeleteKeys: dedupeStrings(deleteKeys),
-		})
+		}); err != nil {
+			return nil, fmt.Errorf("enqueue fest media cleanup job: %w", err)
+		}
 	}
 
 	if r.auditor != nil {

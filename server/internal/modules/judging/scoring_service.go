@@ -3,6 +3,7 @@ package judging
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"math"
 	"sort"
 	"strings"
@@ -1220,7 +1221,13 @@ func (s *Service) publishEventUpdate(ctx context.Context, eventID, eventName str
 	payload["event"] = eventName
 	env, err := realtime.NewEnvelope(realtime.MsgEvent, realtime.EventTopic(eventID), payload)
 	if err == nil {
-		_ = s.publisher.Publish(ctx, realtime.EventTopic(eventID), env)
+		if pubErr := s.publisher.Publish(ctx, realtime.EventTopic(eventID), env); pubErr != nil {
+			slog.Default().Warn("judging live WS publish failed",
+				slog.String("event_id", eventID),
+				slog.String("event_name", eventName),
+				slog.Any("error", pubErr),
+			)
+		}
 	}
 }
 

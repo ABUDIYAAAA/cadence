@@ -213,6 +213,19 @@ func (s *Service) CreateEvent(ctx context.Context, festSlug, userID string, req 
 		return nil, err
 	}
 
+	var departmentID *string
+	if req.DepartmentID != nil && strings.TrimSpace(*req.DepartmentID) != "" {
+		did := strings.TrimSpace(*req.DepartmentID)
+		ok, err := s.repo.ValidateDepartmentInFest(ctx, fest.ID, did)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, errors.New("department not found in fest")
+		}
+		departmentID = &did
+	}
+
 	eventID := uuid.NewString()
 	ev := Event{
 		ID:                   eventID,
@@ -220,6 +233,7 @@ func (s *Service) CreateEvent(ctx context.Context, festSlug, userID string, req 
 		Name:                 name,
 		Description:          req.Description,
 		EligibilityRules:     strings.TrimSpace(req.EligibilityRules),
+		DepartmentID:         departmentID,
 		Venue:                strings.TrimSpace(req.Venue),
 		StartTime:            req.StartTime,
 		EndTime:              req.EndTime,
@@ -333,6 +347,21 @@ func (s *Service) UpdateEvent(ctx context.Context, festSlug, eventSlug, userID s
 	}
 	if req.EligibilityRules != nil {
 		updated.EligibilityRules = strings.TrimSpace(*req.EligibilityRules)
+	}
+	if req.HasDepartment {
+		if req.DepartmentID == nil || strings.TrimSpace(*req.DepartmentID) == "" {
+			updated.DepartmentID = nil
+		} else {
+			did := strings.TrimSpace(*req.DepartmentID)
+			ok, err := s.repo.ValidateDepartmentInFest(ctx, fest.ID, did)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				return nil, errors.New("department not found in fest")
+			}
+			updated.DepartmentID = &did
+		}
 	}
 	if req.Venue != nil {
 		updated.Venue = strings.TrimSpace(*req.Venue)
@@ -459,7 +488,7 @@ func (s *Service) UpdateEvent(ctx context.Context, festSlug, eventSlug, userID s
 		}
 	}
 
-	saved, err := s.repo.UpdateEvent(
+	saved, archivedChannelIDs, err := s.repo.UpdateEvent(
 		ctx, fest, updated, req.Preferences,
 		req.HasPOCs, req.POCMemberIDs,
 		req.HasSponsors, req.SponsorIDs,
@@ -468,6 +497,11 @@ func (s *Service) UpdateEvent(ctx context.Context, festSlug, eventSlug, userID s
 	)
 	if err != nil {
 		return nil, err
+	}
+	if s.onChannelArchived != nil {
+		for _, chID := range archivedChannelIDs {
+			s.onChannelArchived(ctx, chID)
+		}
 	}
 	if enteredPendingApproval && s.approvalNotifier != nil {
 		s.approvalNotifier(ctx, fest, saved, "event_publish", saved.ID, saved.Name, userID)
@@ -484,7 +518,21 @@ func (s *Service) DeleteEvent(ctx context.Context, festSlug, eventSlug, userID s
 	if err != nil {
 		return err
 	}
-	return s.repo.DeleteEvent(ctx, fest, ev)
+	affectedUserIDs, deletedChannelIDs, err := s.repo.DeleteEvent(ctx, fest, ev)
+	if err != nil {
+		return err
+	}
+	if s.onChannelArchived != nil {
+		for _, chID := range deletedChannelIDs {
+			s.onChannelArchived(ctx, chID)
+		}
+	}
+	if s.onAccessChanged != nil {
+		for _, uid := range affectedUserIDs {
+			s.onAccessChanged(ctx, ev.ID, uid)
+		}
+	}
+	return nil
 }
 
 func (s *Service) QueueBannerUpload(ctx context.Context, festSlug, eventSlug, userID string, rawBytes []byte) (*BannerUploadResponse, error) {

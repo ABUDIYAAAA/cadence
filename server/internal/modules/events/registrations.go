@@ -545,6 +545,24 @@ func (r *Repository) cancelRegistrationTx(
 		return nil, nil, false, fmt.Errorf("mark registration cancelled: %w", err)
 	}
 
+	// Remove any unlocked judging panel entries for the cancelled registrant/team inside the same
+	// transaction while preserving locked entries and their historical scorecards.
+	if teamID != nil && *teamID != "" {
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM judging_panel_entries
+			WHERE event_id = $1::uuid AND team_id = $2::uuid AND scores_locked = FALSE
+		`, ev.ID, *teamID); err != nil {
+			return nil, nil, false, fmt.Errorf("remove unlocked judging entries for cancelled team: %w", err)
+		}
+	} else if userID != nil && *userID != "" {
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM judging_panel_entries
+			WHERE event_id = $1::uuid AND user_id = $2::uuid AND scores_locked = FALSE
+		`, ev.ID, *userID); err != nil {
+			return nil, nil, false, fmt.Errorf("remove unlocked judging entries for cancelled user: %w", err)
+		}
+	}
+
 	// Handle team disband per event_preferences.disband_team_on_cancel.
 	// ON DELETE SET NULL preserves the cancelled registration row and team_name_snapshot!
 	if teamID != nil && !skipTeamDisband && ev.Preferences.DisbandTeamOnCancel {

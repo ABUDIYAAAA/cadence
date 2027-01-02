@@ -32,12 +32,16 @@ type MemberResolver func(ctx context.Context, festID, memberID string) (*MemberS
 
 type Service struct {
 	repo             *Repository
-	festsSvc         *fests.Service
-	auditor          pkgAudit.Recorder
-	budgetPnLMerger  BudgetPnLMergerFunc
-	approvalNotifier ApprovalNotifier
-	memberResolver   MemberResolver
+	festsSvc               *fests.Service
+	auditor                pkgAudit.Recorder
+	budgetPnLMerger        BudgetPnLMergerFunc
+	approvalNotifier       ApprovalNotifier
+	budgetReviewedNotifier BudgetReviewedNotifier
+	memberResolver         MemberResolver
 }
+
+// BudgetReviewedNotifier is invoked when a hospitality budget item is approved, rejected, or sent back for revision.
+type BudgetReviewedNotifier func(ctx context.Context, fest *fests.Fest, item *BudgetItem, guestID, decision, comment, reviewerID string)
 
 func NewService(repo *Repository, festsSvc *fests.Service) *Service {
 	return &Service{
@@ -53,6 +57,9 @@ func (s *Service) WithMemberResolver(fn MemberResolver) *Service {
 
 func (s *Service) WithAuditor(rec pkgAudit.Recorder) *Service {
 	s.auditor = rec
+	if s.repo != nil {
+		s.repo.WithAuditor(rec)
+	}
 	return s
 }
 
@@ -63,6 +70,11 @@ func (s *Service) WithBudgetPnLMerger(fn BudgetPnLMergerFunc) *Service {
 
 func (s *Service) WithApprovalNotifier(fn ApprovalNotifier) *Service {
 	s.approvalNotifier = fn
+	return s
+}
+
+func (s *Service) WithBudgetReviewedNotifier(fn BudgetReviewedNotifier) *Service {
+	s.budgetReviewedNotifier = fn
 	return s
 }
 
@@ -239,9 +251,11 @@ func (s *Service) DeleteGuest(ctx context.Context, festSlug, guestID, userID str
 	if err := s.repo.DeleteGuest(ctx, fest.ID, guestID); err != nil {
 		return err
 	}
-	s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionHospitalityGuestDeleted, guestID,
-		fmt.Sprintf("Deleted hospitality guest %s", guestID), nil,
-	)
+	if s.repo == nil || s.repo.auditor == nil {
+		s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionHospitalityGuestDeleted, guestID,
+			fmt.Sprintf("Deleted hospitality guest %s", guestID), nil,
+		)
+	}
 	return nil
 }
 
@@ -652,8 +666,32 @@ func (s *Service) ReviewBudgetItem(ctx context.Context, festSlug, guestID, itemI
 			fmt.Sprintf("Reviewed guest budget item %q -> %s", updated.Title, decision),
 			map[string]any{"item_id": updated.ID, "status": decision, "pnl_entry_id": updated.PnLEntryID},
 		)
+		if s.budgetReviewedNotifier != nil && updated != nil && updated.CreatedBy != nil && *updated.CreatedBy != "" {
+			s.budgetReviewedNotifier(ctx, fest, updated, guestID, decision, comment, reviewerID)
+		}
 	}
 	return updated, err
+}
+
+// GenerateTasksResult reports operational tasks created from a guest's arrival/departure and timeline.
+type GenerateTasksResult struct {
+	CreatedCount int      `json:"created_count"`
+	TaskIDs      []string `json:"task_ids"`
+}
+
+func (s *Service) GenerateTasksFromGuest(ctx context.Context, festSlug, guestID, userID string) (*GenerateTasksResult, error) {
+	fest, _, guest, err := s.authorizeGuestAccess(ctx, festSlug, guestID, userID)
+	if err != nil {
+		return nil, err
+	}
+	ids, err := s.repo.GenerateTasksFromGuest(ctx, fest.ID, guest, userID)
+	if err != nil {
+		return nil, err
+	}
+	return &GenerateTasksResult{
+		CreatedCount: len(ids),
+		TaskIDs:      ids,
+	}, nil
 }
 
 func isValidGuestStatus(s string) bool {

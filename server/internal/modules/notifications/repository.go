@@ -231,3 +231,13 @@ func (r *Repository) ClaimDueTaskDeadlineReminders(ctx context.Context) ([]DueTa
 	}
 	return out, rows.Err()
 }
+
+// ReleaseTaskDeadlineReminderClaim deletes a claimed reminder row when delivery fails
+// so the next sweep retries instead of permanently dropping the reminder.
+func (r *Repository) ReleaseTaskDeadlineReminderClaim(ctx context.Context, taskID, userID string) error {
+	_, err := r.db.Exec(ctx, `
+		DELETE FROM task_deadline_reminders_sent
+		WHERE task_id = $1::uuid AND user_id = $2::uuid
+	`, taskID, userID)
+	return err
+}

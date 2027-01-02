@@ -20,6 +20,7 @@ type CreateEventRequest struct {
 	Slug                 *string                  `json:"slug,omitempty"`
 	Description          string                   `json:"description"`
 	EligibilityRules     string                   `json:"eligibility_rules,omitempty"`
+	DepartmentID         *string                  `json:"department_id,omitempty"`
 	Venue                string                   `json:"venue"`
 	StartTime            time.Time                `json:"start_time"`
 	EndTime              time.Time                `json:"end_time"`
@@ -51,6 +52,7 @@ type UpdateEventRequest struct {
 	Slug                 *string                  `json:"slug,omitempty"`
 	Description          *string                  `json:"description,omitempty"`
 	EligibilityRules     *string                  `json:"eligibility_rules,omitempty"`
+	DepartmentID         *string                  `json:"department_id,omitempty"`
 	Venue                *string                  `json:"venue,omitempty"`
 	StartTime            *time.Time               `json:"start_time,omitempty"`
 	EndTime              *time.Time               `json:"end_time,omitempty"`
@@ -86,6 +88,7 @@ type UpdateEventRequest struct {
 	HasSponsors      bool `json:"-"`
 	HasAllowedEmails bool `json:"-"`
 	HasAllowedRoles  bool `json:"-"`
+	HasDepartment    bool `json:"-"`
 }
 
 type POCResponse struct {
@@ -157,6 +160,7 @@ type EventResponse struct {
 	CompletedAt            *time.Time               `json:"completed_at,omitempty"`
 	CompletedBy            *string                  `json:"completed_by,omitempty"`
 	EligibilityRules       string                   `json:"eligibility_rules"`
+	DepartmentID           *string                  `json:"department_id,omitempty"`
 	PublishRequestedBy     *string                  `json:"publish_requested_by,omitempty"`
 	PublishRequestedAt     *time.Time               `json:"publish_requested_at,omitempty"`
 	PublishApprovedBy      *string                  `json:"publish_approved_by,omitempty"`

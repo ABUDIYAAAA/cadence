@@ -301,15 +301,20 @@ func (r *Repository) UpsertAllowlistUserFromImport(ctx context.Context, festID, 
 	return nil
 }
 
-func (r *Repository) RemoveEventUser(ctx context.Context, eventID, allowID string) error {
-	ct, err := r.db.Exec(ctx, `DELETE FROM event_allowed_users WHERE id = $1 AND event_id = $2`, allowID, eventID)
+func (r *Repository) RemoveEventUser(ctx context.Context, eventID, allowID string) (*string, error) {
+	var userID *string
+	err := r.db.QueryRow(ctx, `
+		DELETE FROM event_allowed_users
+		WHERE id = $1 AND event_id = $2
+		RETURNING user_id::text
+	`, allowID, eventID).Scan(&userID)
 	if err != nil {
-		return fmt.Errorf("remove event user: %w", err)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrEventUserNotFound
+		}
+		return nil, fmt.Errorf("remove event user: %w", err)
 	}
-	if ct.RowsAffected() == 0 {
-		return ErrEventUserNotFound
-	}
-	return nil
+	return userID, nil
 }
 
 // --- Service ---
@@ -416,11 +421,17 @@ func (s *Service) RemoveEventUser(ctx context.Context, festSlug, eventSlug, user
 	if err != nil {
 		return err
 	}
-	err = s.repo.RemoveEventUser(ctx, ev.ID, allowID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrEventUserNotFound
+	removedUID, err := s.repo.RemoveEventUser(ctx, ev.ID, allowID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrEventUserNotFound
+		}
+		return err
 	}
-	return err
+	if s.onAccessChanged != nil && removedUID != nil && *removedUID != "" {
+		s.onAccessChanged(ctx, ev.ID, *removedUID)
+	}
+	return nil
 }
 
 // --- Handlers ---

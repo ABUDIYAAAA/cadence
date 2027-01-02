@@ -68,6 +68,22 @@ func (r *Repository) UpsertRubric(ctx context.Context, rub Rubric) (*Rubric, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// Canonical lock order: lock parent round FOR UPDATE before checking lock flags or scorecards.
+	var roundLocked bool
+	if err := tx.QueryRow(ctx, `
+		SELECT scores_locked FROM event_judging_rounds
+		WHERE id = $1::uuid
+		FOR UPDATE
+	`, rub.RoundID).Scan(&roundLocked); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrRoundNotFound
+		}
+		return nil, fmt.Errorf("lock round for rubric upsert: %w", err)
+	}
+	if roundLocked {
+		return nil, ErrScoresLocked
+	}
+
 	// Block destructive criterion replacement (which cascades to judging_criterion_scores)
 	// whenever any submitted scorecard already exists for this round.
 	var hasSubmitted bool

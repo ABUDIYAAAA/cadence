@@ -159,6 +159,18 @@ func (r *Repository) HasMemberPermission(ctx context.Context, festID, userID, pe
 	return ok, nil
 }
 
+// RoleBelongsToFest reports whether groupID exists as a permission group in festID.
+func (r *Repository) RoleBelongsToFest(ctx context.Context, festID, groupID string) (bool, error) {
+	var ok bool
+	err := r.db.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM fest_permission_groups WHERE id = $1::uuid AND fest_id = $2::uuid)
+	`, groupID, festID).Scan(&ok)
+	if err != nil {
+		return false, fmt.Errorf("check role belongs to fest: %w", err)
+	}
+	return ok, nil
+}
+
 // ListMemberUserIDs returns all claimed user IDs belonging to festID.
 func (r *Repository) ListMemberUserIDs(ctx context.Context, festID string) ([]string, error) {
 	rows, err := r.db.Query(ctx, `

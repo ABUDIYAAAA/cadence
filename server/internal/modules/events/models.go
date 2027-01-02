@@ -73,6 +73,7 @@ type Event struct {
 	CompletedAt            *time.Time
 	CompletedBy            *string
 	EligibilityRules       string
+	DepartmentID           *string
 	PublishRequestedBy     *string
 	PublishRequestedAt     *time.Time
 	PublishApprovedBy      *string

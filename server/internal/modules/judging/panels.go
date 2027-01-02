@@ -185,7 +185,14 @@ func (s *Service) AssignPanelJudges(ctx context.Context, festSlug, eventSlug, ro
 		fmt.Sprintf("Assigned %d judge(s) to panel %s", len(cleaned), panelID),
 		pkgAudit.JudgingMetadata{EventID: ev.ID, EventSlug: ev.Slug, RoundID: roundID, PanelID: panelID, Details: map[string]any{"judge_user_ids": cleaned}},
 	)
-	return s.repo.GetPanelByID(ctx, roundID, panelID)
+	panel, err := s.repo.GetPanelByID(ctx, roundID, panelID)
+	if err != nil {
+		return nil, err
+	}
+	if s.panelJudgesNotifier != nil && len(cleaned) > 0 {
+		s.panelJudgesNotifier(ctx, fest, ev, round, panel, cleaned)
+	}
+	return panel, nil
 }
 
 func (s *Service) RemovePanelJudge(ctx context.Context, festSlug, eventSlug, roundID, panelID, judgeUserID, actorID string) error {

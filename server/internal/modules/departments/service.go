@@ -39,6 +39,9 @@ func NewService(repo *Repository, festsSvc *fests.Service) *Service {
 
 func (s *Service) WithAuditor(rec pkgAudit.Recorder) *Service {
 	s.auditor = rec
+	if s.repo != nil {
+		s.repo.WithAuditor(rec)
+	}
 	return s
 }
 
@@ -162,9 +165,11 @@ func (s *Service) Delete(ctx context.Context, festSlug, deptID, userID string) e
 	if err := s.repo.Delete(ctx, fest.ID, deptID); err != nil {
 		return err
 	}
-	s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionDepartmentDeleted, deptID,
-		fmt.Sprintf("Deleted department %s", deptID), nil,
-	)
+	if s.repo == nil || s.repo.auditor == nil {
+		s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionDepartmentDeleted, deptID,
+			fmt.Sprintf("Deleted department %s", deptID), nil,
+		)
+	}
 	return nil
 }
 

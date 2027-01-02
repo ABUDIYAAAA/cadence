@@ -291,10 +291,14 @@ func (s *Service) validateChannelRules(ctx context.Context, festID string, rules
 				return ErrForbidden
 			}
 		} else if rule.TargetType == RuleTargetRole {
-			var roleExists bool
-			if err := s.repo.db.QueryRow(ctx, `
-				SELECT EXISTS(SELECT 1 FROM fest_permission_groups WHERE id = $1::uuid AND fest_id = $2::uuid)
-			`, rule.TargetID, festID).Scan(&roleExists); err != nil {
+			roleChecker, ok := s.repo.festAudience.(interface {
+				RoleBelongsToFest(ctx context.Context, festID, groupID string) (bool, error)
+			})
+			if !ok {
+				return ErrAudienceUnavailable
+			}
+			roleExists, err := roleChecker.RoleBelongsToFest(ctx, festID, rule.TargetID)
+			if err != nil {
 				return err
 			}
 			if !roleExists {
@@ -697,5 +701,11 @@ func (s *Service) broadcast(ctx context.Context, channelID, event string, data a
 	if err != nil {
 		return
 	}
-	_ = s.publisher.Publish(ctx, realtime.ChatTopic(channelID), env)
+	if pubErr := s.publisher.Publish(ctx, realtime.ChatTopic(channelID), env); pubErr != nil {
+		s.logger.Warn("chat live WS publish failed",
+			slog.String("channel_id", channelID),
+			slog.String("event", event),
+			slog.Any("error", pubErr),
+		)
+	}
 }

@@ -5,17 +5,24 @@ import (
 	"errors"
 	"fmt"
 
+	pkgAudit "devclubxnst.com/cadence/pkg/audit"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type Repository struct {
-	db *pgxpool.Pool
+	db      *pgxpool.Pool
+	auditor pkgAudit.Recorder
 }
 
 func NewRepository(db *pgxpool.Pool) *Repository {
 	return &Repository{db: db}
+}
+
+func (r *Repository) WithAuditor(rec pkgAudit.Recorder) *Repository {
+	r.auditor = rec
+	return r
 }
 
 func (r *Repository) List(ctx context.Context, festID string) ([]Department, error) {
@@ -172,14 +179,35 @@ func (r *Repository) Update(ctx context.Context, d Department) (*Department, err
 }
 
 func (r *Repository) Delete(ctx context.Context, festID, deptID string) error {
-	tag, err := r.db.Exec(ctx, `DELETE FROM fest_departments WHERE fest_id = $1::uuid AND id = $2::uuid`, festID, deptID)
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	tag, err := tx.Exec(ctx, `DELETE FROM fest_departments WHERE fest_id = $1::uuid AND id = $2::uuid`, festID, deptID)
 	if err != nil {
 		return fmt.Errorf("delete department: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrDepartmentNotFound
 	}
-	return nil
+	if r.auditor != nil {
+		ev, evErr := pkgAudit.NewEvent(pkgAudit.ActionDepartmentDeleted, pkgAudit.TargetDepartment, deptID,
+			fmt.Sprintf("Deleted department %s", deptID),
+			pkgAudit.ModuleMutationMetadata{FestID: festID, Module: "departments", EntityID: deptID},
+		)
+		if evErr == nil {
+			ev.FestID = &festID
+			if meta, ok := pkgAudit.RequestMetaFromContext(ctx); ok && meta.ActorID != nil {
+				ev.Actor.ID = meta.ActorID
+			}
+			if err := r.auditor.RecordTx(ctx, tx, ev); err != nil {
+				return fmt.Errorf("record department delete audit: %w", err)
+			}
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 // IsEligibleHead returns true when memberID belongs to festID and holds an organiser-flagged

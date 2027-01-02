@@ -3,6 +3,7 @@ package realtime
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"sync"
 	"time"
@@ -206,6 +207,7 @@ func (c *Client) handleInbound(env Envelope) {
 			return
 		}
 		var festID string
+		expectedSeq := c.hub.UserRevokeSeq(c.userID)
 		if !already && c.authorizer != nil {
 			authCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			var err error
@@ -216,8 +218,12 @@ func (c *Client) handleInbound(env Envelope) {
 				return
 			}
 		}
-		onlineCount, err := c.hub.SubscribeWithFest(c, env.Topic, festID)
+		onlineCount, err := c.hub.SubscribeWithFestAndSeq(c, env.Topic, festID, expectedSeq)
 		if err != nil {
+			if errors.Is(err, ErrSubscriptionStale) {
+				c.sendError(env.ID, "forbidden", "subscription revoked; please retry")
+				return
+			}
 			c.sendError(env.ID, "topic_limit", "maximum topic subscriptions per connection reached")
 			return
 		}

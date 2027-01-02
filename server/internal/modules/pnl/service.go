@@ -27,6 +27,9 @@ func NewService(repo *Repository, festsSvc *fests.Service) *Service {
 
 func (s *Service) WithAuditor(rec pkgAudit.Recorder) *Service {
 	s.auditor = rec
+	if s.repo != nil {
+		s.repo.WithAuditor(rec)
+	}
 	return s
 }
 
@@ -146,7 +149,7 @@ func (s *Service) Create(ctx context.Context, festSlug, userID string, req Creat
 		ReimbursementStatus: reimbStatus,
 		CreatedBy:           &createdBy,
 	})
-	if err == nil {
+	if err == nil && (s.repo == nil || s.repo.auditor == nil) {
 		s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionPnLEntryCreated, entry.ID,
 			fmt.Sprintf("Created P&L %s entry %q (%.2f)", entry.EntryType, entry.Title, entry.ActualAmount),
 			map[string]any{"entry_type": entry.EntryType, "title": entry.Title, "actual_amount": entry.ActualAmount, "category": entry.Category},
@@ -252,7 +255,7 @@ func (s *Service) Update(ctx context.Context, festSlug, entryID, userID string, 
 	}
 
 	res, err := s.repo.Update(ctx, updated)
-	if err == nil {
+	if err == nil && (s.repo == nil || s.repo.auditor == nil) {
 		s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionPnLEntryUpdated, res.ID,
 			fmt.Sprintf("Updated P&L entry %q (%.2f, reimbursement=%s)", res.Title, res.ActualAmount, res.ReimbursementStatus),
 			map[string]any{"entry_type": res.EntryType, "actual_amount": res.ActualAmount, "reimbursement_status": res.ReimbursementStatus},
@@ -276,9 +279,11 @@ func (s *Service) Delete(ctx context.Context, festSlug, entryID, userID string) 
 	if err := s.repo.Delete(ctx, fest.ID, entryID); err != nil {
 		return err
 	}
-	s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionPnLEntryDeleted, entryID,
-		fmt.Sprintf("Deleted P&L entry %s", entryID), nil,
-	)
+	if s.repo == nil || s.repo.auditor == nil {
+		s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionPnLEntryDeleted, entryID,
+			fmt.Sprintf("Deleted P&L entry %s", entryID), nil,
+		)
+	}
 	return nil
 }
 

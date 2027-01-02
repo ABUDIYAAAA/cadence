@@ -348,7 +348,7 @@ func NewApplication(ctx context.Context) (*Application, error) {
 
 	// Notifications module (persists in Postgres + pushes live over WebSockets; bulk fan-out via transactional outbox)
 	notifRepo := notifications.NewRepository(dbPool)
-	notifService := notifications.NewService(notifRepo, wsHub, appLogger).WithOutbox(outboxWriter)
+	notifService := notifications.NewService(notifRepo, wsHub, appLogger).WithOutbox(outboxWriter).WithMemberChecker(festsRepo.IsMemberUser)
 	notifHandler := notifications.NewHandler(notifService)
 
 	// Profit & Loss sheet module (strictly scoped via fest.pnl.* permissions, owner-only by default)
@@ -393,7 +393,7 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	})
 
 	// CanvasFlow first-class forms integration (OAuth PKCE, AES-256-GCM tokens, fill links, webhooks)
-	cfRepo, cfHandler := wireCanvasFlow(cfg, dbPool, outboxWriter, redisClient, festsRepo, festsService, eventsRepo, appLogger)
+	cfRepo, cfHandler := wireCanvasFlow(cfg, dbPool, outboxWriter, redisClient, festsRepo, festsService, eventsRepo, notifService, appLogger)
 
 	// Fest departments, department heads & task/member analytics
 	deptRepo := departments.NewRepository(dbPool)
@@ -549,6 +549,31 @@ func NewApplication(ctx context.Context) (*Application, error) {
 				Amount:      amount,
 				RequestedBy: requestedBy,
 			})
+		},
+	).WithBudgetReviewedNotifier(
+		func(notifyCtx context.Context, fest *fests.Fest, item *hospitality.BudgetItem, guestID, decision, comment, reviewerID string) {
+			if item == nil || item.CreatedBy == nil || *item.CreatedBy == "" {
+				return
+			}
+			meta := notifications.BudgetItemReviewedMetadata{
+				Kind:       "hospitality_budget_item",
+				EntityID:   item.ID,
+				ParentID:   guestID,
+				Title:      item.Title,
+				FestSlug:   fest.Slug,
+				FestName:   fest.Name,
+				Amount:     item.Amount,
+				Status:     decision,
+				Comment:    comment,
+				ReviewedBy: reviewerID,
+			}
+			title, body := notifications.FormatBudgetItemReviewed(meta)
+			if err := notifService.EnqueueFanout(notifyCtx, fest.ID, notifications.TypeBudgetItemReviewed, []string{*item.CreatedBy}, title, body, meta); err != nil {
+				appLogger.Warn("failed to enqueue hospitality budget review notification",
+					slog.String("budget_item_id", item.ID),
+					slog.Any("error", err),
+				)
+			}
 		},
 	)
 	hospHandler := hospitality.NewHandler(hospService)

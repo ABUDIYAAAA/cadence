@@ -43,6 +43,7 @@ type Hub struct {
 	byUser          map[string][]*Client
 	topics          map[string]map[*Client]struct{}
 	topicFest       map[string]string
+	userRevokeSeq   map[string]uint64
 	presenceTimers  map[string]*time.Timer
 }
 
@@ -79,6 +80,7 @@ func NewHub(cfg HubConfig, broker Broker) *Hub {
 		byUser:         make(map[string][]*Client),
 		topics:         make(map[string]map[*Client]struct{}),
 		topicFest:      make(map[string]string),
+		userRevokeSeq:  make(map[string]uint64),
 		presenceTimers: make(map[string]*time.Timer),
 	}
 }
@@ -154,13 +156,16 @@ func (h *Hub) RevokeUserTopic(ctx context.Context, userID, topic string) {
 
 func (h *Hub) revokeUserTopicLocal(userID, topic string) {
 	var removed bool
+	var notified []*Client
 	h.mu.Lock()
+	h.userRevokeSeq[userID]++
 	if userConns := h.byUser[userID]; len(userConns) > 0 {
 		members := h.topics[topic]
 		for _, c := range userConns {
 			if _, ok := c.topics[topic]; ok {
 				delete(c.topics, topic)
 				removed = true
+				notified = append(notified, c)
 			}
 			if members != nil {
 				delete(members, c)
@@ -173,8 +178,27 @@ func (h *Hub) revokeUserTopicLocal(userID, topic string) {
 	}
 	h.mu.Unlock()
 
+	if len(notified) > 0 {
+		sendUnsubscribedFrames(notified, []string{topic})
+	}
 	if removed && strings.HasPrefix(topic, "fest:") {
 		h.schedulePresenceBroadcast(topic)
+	}
+}
+
+func sendUnsubscribedFrames(clients []*Client, topics []string) {
+	for _, topic := range topics {
+		env, err := NewEnvelope(MsgUnsubscribed, topic, nil)
+		if err != nil {
+			continue
+		}
+		data, err := json.Marshal(env)
+		if err != nil {
+			continue
+		}
+		for _, c := range clients {
+			c.TrySend(data)
+		}
 	}
 }
 
@@ -203,7 +227,13 @@ func (h *Hub) RevokeUserFest(ctx context.Context, userID, festID string) {
 
 func (h *Hub) revokeUserFestLocal(userID, festID string) {
 	var affectedFestTopics []string
+	type revokedItem struct {
+		c     *Client
+		topic string
+	}
+	var revoked []revokedItem
 	h.mu.Lock()
+	h.userRevokeSeq[userID]++
 	if userConns := h.byUser[userID]; len(userConns) > 0 {
 		for _, c := range userConns {
 			for topic := range c.topics {
@@ -211,6 +241,7 @@ func (h *Hub) revokeUserFestLocal(userID, festID string) {
 					continue
 				}
 				delete(c.topics, topic)
+				revoked = append(revoked, revokedItem{c: c, topic: topic})
 				if members := h.topics[topic]; members != nil {
 					delete(members, c)
 					if len(members) == 0 {
@@ -226,10 +257,25 @@ func (h *Hub) revokeUserFestLocal(userID, festID string) {
 	}
 	h.mu.Unlock()
 
+	for _, item := range revoked {
+		sendUnsubscribedFrames([]*Client{item.c}, []string{item.topic})
+	}
 	for _, t := range affectedFestTopics {
 		h.schedulePresenceBroadcast(t)
 	}
 }
+
+// UserRevokeSeq returns the user's current monotonic revocation sequence number.
+// Callers capture it before running an async authorizer and pass it to SubscribeWithFestAndSeq
+// to close the subscribe/revoke TOCTOU race.
+func (h *Hub) UserRevokeSeq(userID string) uint64 {
+	h.mu.RLock()
+	seq := h.userRevokeSeq[userID]
+	h.mu.RUnlock()
+	return seq
+}
+
+var ErrSubscriptionStale = errors.New("subscription superseded by concurrent revocation")
 
 // RevokeUserTopicsByPrefix immediately unsubscribes all of userID's active connections
 // from every topic matching prefix, locally and across peer nodes via the broker.
@@ -460,10 +506,20 @@ func (h *Hub) Subscribe(c *Client, topic string) (onlineCount int, err error) {
 // SubscribeWithFest adds a client to a topic tagged with its owning festID so
 // RevokeUserFest can precisely revoke only that fest's subscriptions.
 func (h *Hub) SubscribeWithFest(c *Client, topic, festID string) (onlineCount int, err error) {
+	return h.SubscribeWithFestAndSeq(c, topic, festID, h.UserRevokeSeq(c.userID))
+}
+
+// SubscribeWithFestAndSeq inserts the subscription only if no revocation occurred for
+// c.userID after expectedSeq was captured (closing the subscribe/revoke TOCTOU race).
+func (h *Hub) SubscribeWithFestAndSeq(c *Client, topic, festID string, expectedSeq uint64) (onlineCount int, err error) {
 	h.mu.Lock()
 	if _, exists := h.clients[c]; !exists {
 		h.mu.Unlock()
 		return 0, nil
+	}
+	if h.userRevokeSeq[c.userID] != expectedSeq {
+		h.mu.Unlock()
+		return 0, ErrSubscriptionStale
 	}
 	_, already := c.topics[topic]
 	if !already && len(c.topics) >= h.cfg.MaxTopicsPerClient {

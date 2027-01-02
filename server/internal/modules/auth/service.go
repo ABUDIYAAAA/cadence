@@ -86,6 +86,9 @@ func (s *Service) WithLogger(logger *slog.Logger) *Service {
 // WithAuditor attaches a strongly-typed audit recorder to the auth service.
 func (s *Service) WithAuditor(auditor pkgAudit.Recorder) *Service {
 	s.auditor = auditor
+	if s.repo != nil {
+		s.repo.WithAuditor(auditor)
+	}
 	return s
 }
 
@@ -293,7 +296,7 @@ func (s *Service) RevokeSession(ctx context.Context, userID, sessionID string) (
 	if err != nil {
 		return "", err
 	}
-	if s.auditor != nil {
+	if s.auditor != nil && (s.repo == nil || s.repo.auditor == nil) {
 		if ev, evErr := pkgAudit.NewEvent(
 			pkgAudit.ActionAuthSessionRevoked,
 			pkgAudit.TargetSession,

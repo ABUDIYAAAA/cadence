@@ -353,6 +353,25 @@ func (h *Handler) reviewBudget(w http.ResponseWriter, r *http.Request, decision 
 	utils.JSON(w, http.StatusOK, item)
 }
 
+func (h *Handler) HandleGenerateGuestTasks(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.GetUserID(r.Context())
+	if !ok || userID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	guestID := chi.URLParam(r, "guestId")
+	if _, err := uuid.Parse(guestID); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid guest id")
+		return
+	}
+	res, err := h.service.GenerateTasksFromGuest(r.Context(), chi.URLParam(r, "slug"), guestID, userID)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, res)
+}
+
 func writeError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, fests.ErrFestNotFound),

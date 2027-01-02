@@ -231,6 +231,43 @@ func wireJudging(
 				appLogger.Warn("failed to enqueue judging submission form released notification fan-out", slog.String("round_id", round.ID), slog.Any("error", err))
 			}
 		},
+	).WithPanelJudgesAssignedNotifier(
+		func(notifyCtx context.Context, fest *fests.Fest, ev *judging.EventInfo, round *judging.Round, panel *judging.Panel, judgeUserIDs []string) {
+			meta := notifications.JudgingReleaseMetadata{
+				FestSlug:  fest.Slug,
+				FestName:  fest.Name,
+				EventID:   ev.ID,
+				EventSlug: ev.Slug,
+				EventName: ev.Name,
+				RoundID:   round.ID,
+				RoundName: round.Name,
+				PanelName: panel.Name,
+				Venue:     panel.Venue,
+				Role:      "judge",
+			}
+			title, body := notifications.FormatJudgingPanelAssigned(meta)
+			if err := notifService.EnqueueFanout(notifyCtx, fest.ID, notifications.TypeJudgingPanelAssigned, judgeUserIDs, title, body, meta); err != nil {
+				appLogger.Warn("failed to enqueue judging panel assigned notification", slog.String("panel_id", panel.ID), slog.Any("error", err))
+			}
+		},
+	).WithScoresUnlockedNotifier(
+		func(notifyCtx context.Context, fest *fests.Fest, ev *judging.EventInfo, round *judging.Round, scope, targetID, panelName string, judgeUserIDs []string) {
+			meta := notifications.JudgingReleaseMetadata{
+				FestSlug:  fest.Slug,
+				FestName:  fest.Name,
+				EventID:   ev.ID,
+				EventSlug: ev.Slug,
+				EventName: ev.Name,
+				RoundID:   round.ID,
+				RoundName: round.Name,
+				PanelName: panelName,
+				Role:      "judge",
+			}
+			title, body := notifications.FormatJudgingScoresUnlocked(meta)
+			if err := notifService.EnqueueFanout(notifyCtx, fest.ID, notifications.TypeJudgingScoresUnlocked, judgeUserIDs, title, body, meta); err != nil {
+				appLogger.Warn("failed to enqueue judging scores unlocked notification", slog.String("target_id", targetID), slog.Any("error", err))
+			}
+		},
 	)
 
 	return judgingRepo, judging.NewHandler(judgingService)

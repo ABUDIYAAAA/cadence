@@ -595,17 +595,17 @@ func (r *Repository) TransferTeamLeadership(ctx context.Context, fest *fests.Fes
 // - Leaders are blocked with ErrTeamLocked (must cancel registration first).
 // - Organisers atomically cancel the registration via cancelRegistrationTx (firing audit + auto_fifo promotion)
 //   before deleting the team (ON DELETE SET NULL preserves registration history with team_name_snapshot).
-func (r *Repository) DisbandTeam(ctx context.Context, fest *fests.Fest, ev *Event, teamID, callerID string, isOrganiser bool) error {
+func (r *Repository) DisbandTeam(ctx context.Context, fest *fests.Fest, ev *Event, teamID, callerID string, isOrganiser bool) ([]string, error) {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("begin disband team tx: %w", err)
+		return nil, fmt.Errorf("begin disband team tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	// Canonical lock order: events -> event_teams -> event_registrations
 	liveEv, err := lockEventForWriteTx(ctx, tx, ev)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	var t Team
@@ -617,31 +617,87 @@ func (r *Repository) DisbandTeam(ctx context.Context, fest *fests.Fest, ev *Even
 	`, teamID, liveEv.ID).Scan(&t.ID, &t.EventID, &t.Name, &t.LeaderID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrTeamNotFound
+			return nil, ErrTeamNotFound
 		}
-		return fmt.Errorf("lock team for disband: %w", err)
+		return nil, fmt.Errorf("lock team for disband: %w", err)
 	}
 
 	if !isOrganiser && t.LeaderID != callerID {
-		return ErrOnlyLeaderOrOrganiser
+		return nil, ErrOnlyLeaderOrOrganiser
 	}
+
+	var affectedUserIDs []string
+	seen := make(map[string]struct{})
+	addAffected := func(uid string) {
+		if uid == "" {
+			return
+		}
+		if _, ok := seen[uid]; !ok {
+			seen[uid] = struct{}{}
+			affectedUserIDs = append(affectedUserIDs, uid)
+		}
+	}
+
+	mRows, err := tx.Query(ctx, `
+		SELECT user_id::text
+		FROM event_team_members
+		WHERE team_id = $1 AND user_id IS NOT NULL
+	`, t.ID)
+	if err != nil {
+		return nil, fmt.Errorf("collect team members before disband: %w", err)
+	}
+	for mRows.Next() {
+		var uid string
+		if err := mRows.Scan(&uid); err != nil {
+			mRows.Close()
+			return nil, fmt.Errorf("scan team member before disband: %w", err)
+		}
+		addAffected(uid)
+	}
+	mRows.Close()
+	if err := mRows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate team members before disband: %w", err)
+	}
+	addAffected(t.LeaderID)
 
 	activeRegID, _, err := findActiveTeamRegistrationTx(ctx, tx, t.ID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if activeRegID != "" {
 		if !isOrganiser {
-			return ErrTeamLocked
+			return nil, ErrTeamLocked
 		}
 		// Route through unified cancellation so audit + auto_fifo promotion always run!
-		if _, _, _, err := r.cancelRegistrationTx(ctx, tx, fest, liveEv, activeRegID, callerID, true, true); err != nil {
-			return err
+		_, autoPromoted, _, err := r.cancelRegistrationTx(ctx, tx, fest, liveEv, activeRegID, callerID, true, true)
+		if err != nil {
+			return nil, err
+		}
+		if autoPromoted != nil {
+			if autoPromoted.UserID != nil {
+				addAffected(*autoPromoted.UserID)
+			}
+			if autoPromoted.TeamID != nil {
+				pRows, pErr := tx.Query(ctx, `
+					SELECT user_id::text
+					FROM event_team_members
+					WHERE team_id = $1 AND user_id IS NOT NULL
+				`, *autoPromoted.TeamID)
+				if pErr == nil {
+					for pRows.Next() {
+						var uid string
+						if err := pRows.Scan(&uid); err == nil {
+							addAffected(uid)
+						}
+					}
+					pRows.Close()
+				}
+			}
 		}
 	}
 
 	if _, err := tx.Exec(ctx, `DELETE FROM event_teams WHERE id = $1`, t.ID); err != nil {
-		return fmt.Errorf("delete team: %w", err)
+		return nil, fmt.Errorf("delete team: %w", err)
 	}
 
 	if r.auditor != nil {
@@ -653,17 +709,17 @@ func (r *Repository) DisbandTeam(ctx context.Context, fest *fests.Fest, ev *Even
 			pkgAudit.FestTeamMetadata{FestID: fest.ID, Slug: fest.Slug, EventID: ev.ID, EventSlug: ev.Slug, TeamID: t.ID, TeamName: t.Name},
 		)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if err := r.auditor.RecordTx(ctx, tx, aev); err != nil {
-			return fmt.Errorf("record disband team audit: %w", err)
+			return nil, fmt.Errorf("record disband team audit: %w", err)
 		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit disband team tx: %w", err)
+		return nil, fmt.Errorf("commit disband team tx: %w", err)
 	}
-	return nil
+	return affectedUserIDs, nil
 }
 
 func findActiveTeamRegistrationTx(ctx context.Context, tx pgx.Tx, teamID string) (string, string, error) {

@@ -391,6 +391,10 @@ func (s *Service) CreateBudgetItem(ctx context.Context, festSlug, taskID, userID
 	if err != nil {
 		return nil, err
 	}
+	s.recordBudgetAudit(ctx, fest.ID, userID, pkgAudit.ActionTaskBudgetCreated, created.ID,
+		fmt.Sprintf("Created budget item %q on task %s", created.Title, taskID),
+		map[string]any{"task_id": taskID, "status": created.Status, "amount": created.Amount},
+	)
 	if created.Status == BudgetStatusPendingApproval && s.approvalNotifier != nil {
 		s.approvalNotifier(ctx, fest, taskID, created.ID, created.Title, created.Amount, userID)
 	}
@@ -458,6 +462,10 @@ func (s *Service) UpdateBudgetItem(ctx context.Context, festSlug, taskID, itemID
 	if err != nil {
 		return nil, err
 	}
+	s.recordBudgetAudit(ctx, fest.ID, userID, pkgAudit.ActionTaskBudgetUpdated, updated.ID,
+		fmt.Sprintf("Updated budget item %q on task %s", updated.Title, taskID),
+		map[string]any{"task_id": taskID, "status": updated.Status, "amount": updated.Amount},
+	)
 	if s.approvalNotifier != nil {
 		s.approvalNotifier(ctx, fest, taskID, updated.ID, updated.Title, updated.Amount, userID)
 	}
@@ -508,6 +516,9 @@ func (s *Service) ApproveBudgetItem(ctx context.Context, festSlug, taskID, itemI
 			fmt.Sprintf("Approved budget item %s on task %s", itemID, taskID),
 			map[string]any{"task_id": taskID, "status": BudgetStatusApproved},
 		)
+		if s.budgetReviewedNotifier != nil && item != nil && item.CreatedBy != nil && *item.CreatedBy != "" {
+			s.budgetReviewedNotifier(ctx, fest, item, taskID, BudgetStatusApproved, "", reviewerID)
+		}
 	}
 	return item, err
 }
@@ -523,6 +534,9 @@ func (s *Service) ReviewBudgetItem(ctx context.Context, festSlug, taskID, itemID
 			fmt.Sprintf("Reviewed budget item %s on task %s (status=%s)", itemID, taskID, status),
 			map[string]any{"task_id": taskID, "status": status},
 		)
+		if s.budgetReviewedNotifier != nil && item != nil && item.CreatedBy != nil && *item.CreatedBy != "" {
+			s.budgetReviewedNotifier(ctx, fest, item, taskID, status, comment, reviewerID)
+		}
 	}
 	return item, err
 }

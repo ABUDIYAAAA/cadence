@@ -41,15 +41,23 @@ type BudgetPnLMergerFunc func(ctx context.Context, tx pgx.Tx, festID, taskID, en
 // ApprovalNotifier is invoked when a task budget item enters pending_approval.
 type ApprovalNotifier func(ctx context.Context, fest *fests.Fest, taskID, itemID, title string, amount float64, requestedBy string)
 
+// BudgetReviewedNotifier is invoked when a task budget item is approved, rejected, or sent back for revision.
+type BudgetReviewedNotifier func(ctx context.Context, fest *fests.Fest, item *BudgetItem, taskID, decision, comment, reviewerID string)
+
+// TaskUnassignedNotifier is invoked when users are removed from a task's assignees.
+type TaskUnassignedNotifier func(ctx context.Context, fest *fests.Fest, task *Task, removedUserIDs []string, actorID string)
+
 type Service struct {
 	repo                   *Repository
 	festsSvc               *fests.Service
 	eventOrganiserChecker  EventOrganiserChecker
 	taskAssignedNotifier   TaskAssignedNotifier
+	taskUnassignedNotifier TaskUnassignedNotifier
 	commentMentionNotifier CommentMentionNotifier
 	taskFinanceSync        TaskFinanceSyncFunc
 	budgetPnLMerger        BudgetPnLMergerFunc
 	approvalNotifier       ApprovalNotifier
+	budgetReviewedNotifier BudgetReviewedNotifier
 }
 
 func NewService(repo *Repository, festsSvc *fests.Service) *Service {
@@ -72,9 +80,21 @@ func (s *Service) WithApprovalNotifier(fn ApprovalNotifier) *Service {
 	return s
 }
 
+// WithBudgetReviewedNotifier wires a callback invoked when a task budget item is reviewed.
+func (s *Service) WithBudgetReviewedNotifier(fn BudgetReviewedNotifier) *Service {
+	s.budgetReviewedNotifier = fn
+	return s
+}
+
 // WithTaskAssignedNotifier injects a callback invoked when users are assigned to a task.
 func (s *Service) WithTaskAssignedNotifier(fn TaskAssignedNotifier) *Service {
 	s.taskAssignedNotifier = fn
+	return s
+}
+
+// WithTaskUnassignedNotifier injects a callback invoked when users are removed from a task.
+func (s *Service) WithTaskUnassignedNotifier(fn TaskUnassignedNotifier) *Service {
+	s.taskUnassignedNotifier = fn
 	return s
 }
 
@@ -409,17 +429,30 @@ func (s *Service) UpdateTask(ctx context.Context, festSlug, taskID, userID strin
 			s.taskFinanceSync(ctx, fest, res, userID, nil, "")
 		}
 	}
-	if req.HasAssignees && s.taskAssignedNotifier != nil && len(res.Assignees) > 0 {
+	if req.HasAssignees && (s.taskAssignedNotifier != nil || s.taskUnassignedNotifier != nil) {
+		currentUsers := make(map[string]struct{}, len(res.Assignees))
 		added := make([]string, 0, len(res.Assignees))
 		for _, a := range res.Assignees {
 			if a.UserID != nil && *a.UserID != "" {
+				currentUsers[*a.UserID] = struct{}{}
 				if _, existed := prevUsers[*a.UserID]; !existed {
 					added = append(added, *a.UserID)
 				}
 			}
 		}
-		if len(added) > 0 {
+		if s.taskAssignedNotifier != nil && len(added) > 0 {
 			s.taskAssignedNotifier(ctx, fest, res, added, userID)
+		}
+		if s.taskUnassignedNotifier != nil && len(prevUsers) > 0 {
+			removed := make([]string, 0, len(prevUsers))
+			for uid := range prevUsers {
+				if _, stillAssigned := currentUsers[uid]; !stillAssigned {
+					removed = append(removed, uid)
+				}
+			}
+			if len(removed) > 0 {
+				s.taskUnassignedNotifier(ctx, fest, res, removed, userID)
+			}
 		}
 	}
 	return res, nil

@@ -35,6 +35,8 @@ type PanelsReleasedRecipient struct {
 type PanelsReleasedNotifier func(ctx context.Context, fest *fests.Fest, ev *EventInfo, round *Round, recipients []PanelsReleasedRecipient)
 type LeaderboardReleasedNotifier func(ctx context.Context, fest *fests.Fest, ev *EventInfo, round *Round, userIDs []string)
 type SubmissionFormReleasedNotifier func(ctx context.Context, fest *fests.Fest, ev *EventInfo, round *Round, userIDs []string)
+type PanelJudgesAssignedNotifier func(ctx context.Context, fest *fests.Fest, ev *EventInfo, round *Round, panel *Panel, judgeUserIDs []string)
+type ScoresUnlockedNotifier func(ctx context.Context, fest *fests.Fest, ev *EventInfo, round *Round, scope, targetID, panelName string, judgeUserIDs []string)
 
 type Service struct {
 	repo                    *Repository
@@ -46,6 +48,8 @@ type Service struct {
 	panelsReleasedNotifier  PanelsReleasedNotifier
 	leaderboardRelNotifier  LeaderboardReleasedNotifier
 	submissionFormNotifier  SubmissionFormReleasedNotifier
+	panelJudgesNotifier     PanelJudgesAssignedNotifier
+	scoresUnlockedNotifier  ScoresUnlockedNotifier
 }
 
 func NewService(repo *Repository, festsSvc *fests.Service) *Service {
@@ -67,6 +71,9 @@ func (s *Service) WithRealtimePublisher(pub RealtimePublisher) *Service {
 
 func (s *Service) WithAuditor(rec pkgAudit.Recorder) *Service {
 	s.auditor = rec
+	if s.repo != nil {
+		s.repo.WithAuditor(rec)
+	}
 	return s
 }
 
@@ -82,6 +89,16 @@ func (s *Service) WithLeaderboardReleasedNotifier(fn LeaderboardReleasedNotifier
 
 func (s *Service) WithSubmissionFormReleasedNotifier(fn SubmissionFormReleasedNotifier) *Service {
 	s.submissionFormNotifier = fn
+	return s
+}
+
+func (s *Service) WithPanelJudgesAssignedNotifier(fn PanelJudgesAssignedNotifier) *Service {
+	s.panelJudgesNotifier = fn
+	return s
+}
+
+func (s *Service) WithScoresUnlockedNotifier(fn ScoresUnlockedNotifier) *Service {
+	s.scoresUnlockedNotifier = fn
 	return s
 }
 

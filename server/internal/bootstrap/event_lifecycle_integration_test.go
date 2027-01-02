@@ -205,9 +205,19 @@ func TestSYSHIGH15_EventCancelAndCompleteLifecycle(t *testing.T) {
 	if regStatus != "cancelled" || gateActive || roundStatus != "closed" || regFormActive || fbFormActive || !chArchived {
 		t.Fatalf("cancel propagation mismatch: reg=%s gate=%v round=%s regForm=%v fbForm=%v chArchived=%v", regStatus, gateActive, roundStatus, regFormActive, fbFormActive, chArchived)
 	}
-	// Verify post-commit hooks fired.
-	if len(notifiedRegs) != 1 || len(archivedChannels) != 1 || archivedChannels[0] != chCancelID {
-		t.Fatalf("expected cancel hooks to fire, regs=%v channels=%v", notifiedRegs, archivedChannels)
+	// Verify transactional notification outbox row and channel archive hook fired.
+	var notifOutboxCount int
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM outbox_events
+		WHERE queue_name = 'notifications.fanout' AND payload::text LIKE '%' || $1 || '%'
+	`, evCancelID).Scan(&notifOutboxCount); err != nil {
+		t.Fatalf("query notification outbox: %v", err)
+	}
+	if notifOutboxCount != 1 {
+		t.Fatalf("expected 1 transactional notifications.fanout outbox row, got %d", notifOutboxCount)
+	}
+	if len(archivedChannels) != 1 || archivedChannels[0] != chCancelID {
+		t.Fatalf("expected cancel channel archive hook to fire, channels=%v", archivedChannels)
 	}
 	// Cancelled event cannot be reopened or completed.
 	if _, err := eventsSvc.CompleteEvent(ctx, "h15-fest", "cancel-me", ownerID); !errors.Is(err, events.ErrInvalidEventTransition) {

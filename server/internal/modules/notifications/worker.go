@@ -10,6 +10,7 @@ import (
 	"devclubxnst.com/cadence/internal/outbox"
 	"devclubxnst.com/cadence/internal/worker"
 	"devclubxnst.com/cadence/pkg/amqpqueue"
+	"github.com/jackc/pgx/v5"
 )
 
 const (
@@ -127,6 +128,68 @@ func (s *Service) EnqueueFanout(
 	return firstErr
 }
 
+// EnqueueFanoutTx inserts a notification fan-out job inside the caller's Postgres transaction
+// so the notification commits atomically with the business mutation (never lost on crash).
+func (s *Service) EnqueueFanoutTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	festID string,
+	notifType NotificationType,
+	userIDs []string,
+	title, body string,
+	meta any,
+) error {
+	cleanIDs := dedupeUserIDs(userIDs)
+	if len(cleanIDs) == 0 {
+		return nil
+	}
+	rawMeta, err := marshalMeta(meta)
+	if err != nil {
+		return err
+	}
+	if s.outbox == nil || tx == nil {
+		return s.EnqueueFanout(ctx, festID, notifType, cleanIDs, title, body, meta)
+	}
+	job := FanoutJob{
+		Type:    notifType,
+		FestID:  festID,
+		UserIDs: cleanIDs,
+		Title:   title,
+		Body:    body,
+		Meta:    rawMeta,
+	}
+	return s.outbox.EnqueueTx(ctx, tx, "", FanoutQueueName, FanoutEventType, job)
+}
+
+// EnqueueFanoutItemsTx inserts personalized per-recipient notifications inside tx.
+func (s *Service) EnqueueFanoutItemsTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	festID string,
+	notifType NotificationType,
+	items []FanoutItem,
+) error {
+	clean := make([]FanoutItem, 0, len(items))
+	for _, it := range items {
+		if strings.TrimSpace(it.UserID) == "" {
+			continue
+		}
+		clean = append(clean, it)
+	}
+	if len(clean) == 0 {
+		return nil
+	}
+	if s.outbox == nil || tx == nil {
+		return s.EnqueueFanoutItems(ctx, festID, notifType, clean)
+	}
+	job := FanoutJob{
+		Type:   notifType,
+		FestID: festID,
+		Items:  clean,
+	}
+	return s.outbox.EnqueueTx(ctx, tx, "", FanoutQueueName, FanoutEventType, job)
+}
+
 // EnqueueFanoutItems enqueues personalized per-recipient notifications as a single outbox_events row.
 // When no outbox writer is configured, it falls back to inline delivery.
 func (s *Service) EnqueueFanoutItems(
@@ -179,6 +242,20 @@ func (s *Service) deliverSingle(
 ) error {
 	if userID == "" {
 		return nil
+	}
+	// Delivery-time authz floor: skip removed fest members so queued notifications
+	// never leak after revocation. Cancellation/unassignment notices are exempt so
+	// removed users still see why their access changed.
+	if s.memberChecker != nil && festID != "" &&
+		notifType != TypeEventRegistrationStatus &&
+		notifType != TypeTaskUnassigned {
+		isMember, err := s.memberChecker(ctx, festID, userID)
+		if err != nil {
+			return fmt.Errorf("verify recipient fest membership: %w", err)
+		}
+		if !isMember {
+			return nil
+		}
 	}
 	if notifType == TypeTaskAssigned {
 		prefs, err := s.repo.GetPreferences(ctx, userID)
@@ -371,4 +448,70 @@ func FormatJudgingLeaderboardReleased(meta JudgingReleaseMetadata) (title, body 
 
 func FormatJudgingSubmissionFormReleased(meta JudgingReleaseMetadata) (title, body string) {
 	return fmt.Sprintf("Submission form open: %s", meta.RoundName), fmt.Sprintf("The submission form for %s — %s is now open.", meta.EventName, meta.RoundName)
+}
+
+func FormatJudgingPanelAssigned(meta JudgingReleaseMetadata) (title, body string) {
+	title = fmt.Sprintf("Assigned to judging panel: %s", meta.PanelName)
+	if meta.Venue != "" {
+		return title, fmt.Sprintf("You have been assigned to %s (%s) for %s — %s.", meta.PanelName, meta.Venue, meta.EventName, meta.RoundName)
+	}
+	return title, fmt.Sprintf("You have been assigned to %s for %s — %s.", meta.PanelName, meta.EventName, meta.RoundName)
+}
+
+func FormatJudgingScoresUnlocked(meta JudgingReleaseMetadata) (title, body string) {
+	title = fmt.Sprintf("Scores reopened: %s", meta.RoundName)
+	if meta.PanelName != "" {
+		return title, fmt.Sprintf("Scoring has been reopened for %s in %s — %s.", meta.PanelName, meta.EventName, meta.RoundName)
+	}
+	return title, fmt.Sprintf("Scoring has been reopened for %s — %s.", meta.EventName, meta.RoundName)
+}
+
+func FormatCanvasFlowAlert(meta CanvasFlowAlertMetadata) (title, body string) {
+	switch meta.Kind {
+	case "needs_reconnect":
+		return "CanvasFlow connection needs reconnect", fmt.Sprintf("Your CanvasFlow connection in %s expired or was revoked. Reconnect it to resume form syncing.", meta.FestName)
+	case "sync_failed":
+		msg := fmt.Sprintf("A CanvasFlow response failed to auto-sync for form %q.", meta.FormTitle)
+		if strings.TrimSpace(meta.Message) != "" {
+			msg = fmt.Sprintf("%s Reason: %s", msg, strings.TrimSpace(meta.Message))
+		}
+		return "CanvasFlow sync failed", msg
+	case "auto_registered":
+		return "Registration confirmed via form", fmt.Sprintf("Your submission to %q has been synced and registered.", meta.FormTitle)
+	default:
+		return "CanvasFlow update", strings.TrimSpace(meta.Message)
+	}
+}
+
+func FormatTaskUnassigned(meta TaskUnassignedMetadata) (title, body string) {
+	title = fmt.Sprintf("Removed from task: %s", meta.TaskTitle)
+	if meta.FestName != "" {
+		return title, fmt.Sprintf("You are no longer assigned to %q in %s.", meta.TaskTitle, meta.FestName)
+	}
+	return title, fmt.Sprintf("You are no longer assigned to %q.", meta.TaskTitle)
+}
+
+func FormatBudgetItemReviewed(meta BudgetItemReviewedMetadata) (title, body string) {
+	label := "Budget item"
+	if meta.Kind == "hospitality_budget_item" {
+		label = "Hospitality budget item"
+	}
+	switch meta.Status {
+	case "approved":
+		title = fmt.Sprintf("%s approved", label)
+		body = fmt.Sprintf("Your %s %q (%.2f) was approved.", strings.ToLower(label), meta.Title, meta.Amount)
+	case "rejected":
+		title = fmt.Sprintf("%s rejected", label)
+		body = fmt.Sprintf("Your %s %q (%.2f) was rejected.", strings.ToLower(label), meta.Title, meta.Amount)
+	case "needs_revision":
+		title = fmt.Sprintf("%s needs revision", label)
+		body = fmt.Sprintf("Your %s %q (%.2f) requires revision.", strings.ToLower(label), meta.Title, meta.Amount)
+	default:
+		title = fmt.Sprintf("%s updated", label)
+		body = fmt.Sprintf("Your %s %q (%.2f) status is now %s.", strings.ToLower(label), meta.Title, meta.Amount, meta.Status)
+	}
+	if strings.TrimSpace(meta.Comment) != "" {
+		body = fmt.Sprintf("%s Note: %s", body, strings.TrimSpace(meta.Comment))
+	}
+	return title, body
 }

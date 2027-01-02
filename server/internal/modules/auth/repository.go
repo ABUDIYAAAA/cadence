@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"time"
 
+	pkgAudit "devclubxnst.com/cadence/pkg/audit"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -23,11 +24,17 @@ var (
 
 // Repository persists the minimal Kael-backed user record and Cadence-owned refresh tokens.
 type Repository struct {
-	db *pgxpool.Pool
+	db      *pgxpool.Pool
+	auditor pkgAudit.Recorder
 }
 
 func NewRepository(db *pgxpool.Pool) *Repository {
 	return &Repository{db: db}
+}
+
+func (r *Repository) WithAuditor(rec pkgAudit.Recorder) *Repository {
+	r.auditor = rec
+	return r
 }
 
 // UpsertUser creates or updates a user keyed on Kael's immutable sub UUID.
@@ -420,6 +427,12 @@ func (r *Repository) ListActiveSessions(ctx context.Context, userID, currentDevi
 // RevokeSessionByFamily revokes an active session owned by userID and returns the revoked device ID.
 // Returns ErrSessionNotFound if no active session with that familyID belongs to userID.
 func (r *Repository) RevokeSessionByFamily(ctx context.Context, userID, familyID string) (string, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
 	const q = `
 		UPDATE refresh_tokens
 		SET is_revoked = TRUE, revoked_at = CURRENT_TIMESTAMP
@@ -430,12 +443,31 @@ func (r *Repository) RevokeSessionByFamily(ctx context.Context, userID, familyID
 		RETURNING device_id
 	`
 	var deviceID string
-	err := r.db.QueryRow(ctx, q, userID, familyID).Scan(&deviceID)
+	err = tx.QueryRow(ctx, q, userID, familyID).Scan(&deviceID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return "", ErrSessionNotFound
 		}
 		return "", fmt.Errorf("revoke session by family: %w", err)
+	}
+	if r.auditor != nil {
+		if ev, evErr := pkgAudit.NewEvent(
+			pkgAudit.ActionAuthSessionRevoked,
+			pkgAudit.TargetSession,
+			familyID,
+			"Revoked user session",
+			pkgAudit.SessionRevokedMetadata{SessionID: familyID},
+		); evErr == nil {
+			if userID != "" {
+				ev.Actor.ID = &userID
+			}
+			if err := r.auditor.RecordTx(ctx, tx, ev); err != nil {
+				return "", fmt.Errorf("record session revoke audit: %w", err)
+			}
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", fmt.Errorf("commit revoke session tx: %w", err)
 	}
 	return deviceID, nil
 }

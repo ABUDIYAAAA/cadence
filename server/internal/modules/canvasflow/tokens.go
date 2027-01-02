@@ -25,8 +25,16 @@ type TokenManager struct {
 	client *Client
 	cipher *TokenCipher
 
+	onNeedsReconnect func(ctx context.Context, connectionID string)
+
 	mu    sync.Mutex
 	locks map[string]*sync.Mutex
+}
+
+func (tm *TokenManager) WithOnNeedsReconnect(fn func(ctx context.Context, connectionID string)) {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	tm.onNeedsReconnect = fn
 }
 
 func NewTokenManager(db *pgxpool.Pool, client *Client, cipher *TokenCipher) *TokenManager {
@@ -141,6 +149,12 @@ func (tm *TokenManager) refreshWithLock(ctx context.Context, connectionID string
 			WHERE id = $1::uuid
 		`, connectionID)
 		_ = tx.Commit(ctx)
+		tm.mu.Lock()
+		cb := tm.onNeedsReconnect
+		tm.mu.Unlock()
+		if cb != nil {
+			cb(ctx, connectionID)
+		}
 		return "", ErrNeedsReconnect
 	}
 

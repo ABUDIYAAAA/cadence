@@ -208,6 +208,17 @@ var (
 		},
 	)
 
+	// AMQP Dead-Letter Queue visibility counter
+	AMQPDLQMessagesTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "cadence",
+			Subsystem: "amqp",
+			Name:      "dlq_messages_total",
+			Help:      "Total messages routed to an AMQP dead-letter queue or dropped after terminal failure",
+		},
+		[]string{"queue", "reason"},
+	)
+
 	BackupDuration = promauto.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: "cadence",

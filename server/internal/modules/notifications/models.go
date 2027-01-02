@@ -11,6 +11,7 @@ type NotificationType string
 
 const (
 	TypeTaskAssigned         NotificationType = "task.assigned"
+	TypeTaskUnassigned       NotificationType = "task.unassigned"
 	TypeTaskDeadlineReminder NotificationType = "task.deadline_reminder"
 	TypeTaskCommentMention   NotificationType = "task.comment_mention"
 	TypeChatMention          NotificationType = "chat.mention"
@@ -19,9 +20,13 @@ const (
 	TypeEventAccessGranted      NotificationType = "event.access_granted"
 	TypeFestAnnouncement        NotificationType = "fest.announcement"
 	TypeApprovalRequested           NotificationType = "approval.requested"
+	TypeBudgetItemReviewed          NotificationType = "budget.reviewed"
 	TypeJudgingPanelsReleased       NotificationType = "judging.panels_released"
 	TypeJudgingLeaderboardReleased  NotificationType = "judging.leaderboard_released"
 	TypeJudgingSubmissionFormOpen   NotificationType = "judging.submission_form_released"
+	TypeJudgingPanelAssigned        NotificationType = "judging.panel_assigned"
+	TypeJudgingScoresUnlocked       NotificationType = "judging.scores_unlocked"
+	TypeCanvasFlowAlert             NotificationType = "canvasflow.alert"
 )
 
 var (
@@ -37,6 +42,15 @@ type TaskAssignedMetadata struct {
 	Priority   string     `json:"priority,omitempty"`
 	Deadline   *time.Time `json:"deadline,omitempty"`
 	AssignedBy string     `json:"assigned_by,omitempty"`
+}
+
+// TaskUnassignedMetadata is the strongly-typed payload for TypeTaskUnassigned.
+type TaskUnassignedMetadata struct {
+	TaskID    string `json:"task_id"`
+	TaskTitle string `json:"task_title"`
+	FestSlug  string `json:"fest_slug"`
+	FestName  string `json:"fest_name,omitempty"`
+	RemovedBy string `json:"removed_by,omitempty"`
 }
 
 // TaskDeadlineReminderMetadata is the strongly-typed payload for TypeTaskDeadlineReminder.
@@ -130,6 +144,32 @@ type ApprovalRequestedMetadata struct {
 	TaskID      string  `json:"task_id,omitempty"`
 	Amount      float64 `json:"amount,omitempty"`
 	RequestedBy string  `json:"requested_by,omitempty"`
+}
+
+// BudgetItemReviewedMetadata is the strongly-typed payload for TypeBudgetItemReviewed.
+type BudgetItemReviewedMetadata struct {
+	Kind       string  `json:"kind"` // "budget_item" | "hospitality_budget_item"
+	EntityID   string  `json:"entity_id"`
+	ParentID   string  `json:"parent_id,omitempty"` // task_id or guest_id
+	Title      string  `json:"title"`
+	FestSlug   string  `json:"fest_slug"`
+	FestName   string  `json:"fest_name,omitempty"`
+	Amount     float64 `json:"amount,omitempty"`
+	Status     string  `json:"status"` // "approved" | "rejected" | "needs_revision"
+	Comment    string  `json:"comment,omitempty"`
+	ReviewedBy string  `json:"reviewed_by,omitempty"`
+}
+
+// CanvasFlowAlertMetadata is the strongly-typed payload for TypeCanvasFlowAlert.
+type CanvasFlowAlertMetadata struct {
+	Kind         string `json:"kind"` // "needs_reconnect" | "sync_failed" | "auto_registered"
+	FestSlug     string `json:"fest_slug,omitempty"`
+	FestName     string `json:"fest_name,omitempty"`
+	FormID       string `json:"form_id,omitempty"`
+	FormTitle    string `json:"form_title,omitempty"`
+	EventID      string `json:"event_id,omitempty"`
+	ConnectionID string `json:"connection_id,omitempty"`
+	Message      string `json:"message,omitempty"`
 }
 
 // JudgingReleaseMetadata is the strongly-typed payload for judging release notifications

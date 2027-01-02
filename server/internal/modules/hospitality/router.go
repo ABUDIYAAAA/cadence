@@ -32,6 +32,7 @@ func RegisterRoutes(r chi.Router, h *Handler, authMiddleware func(http.Handler) 
 				r.Post("/timeline", h.HandleCreateTimelineItem)
 				r.Patch("/timeline/{itemId}", h.HandleUpdateTimelineItem)
 				r.Delete("/timeline/{itemId}", h.HandleDeleteTimelineItem)
+				r.Post("/generate-tasks", h.HandleGenerateGuestTasks)
 
 				// Guest-linked budget items (merge into P&L on approval)
 				r.Get("/budget-items", h.HandleListGuestBudgetItems)

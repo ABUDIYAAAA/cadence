@@ -95,6 +95,9 @@ func (s *Service) getMemberID(ctx context.Context, festID, userID string) (strin
 
 func (s *Service) WithAuditor(rec pkgAudit.Recorder) *Service {
 	s.auditor = rec
+	if s.repo != nil {
+		s.repo.WithAuditor(rec)
+	}
 	return s
 }
 
@@ -353,9 +356,11 @@ func (s *Service) DeleteGate(ctx context.Context, festSlug, gateID, userID strin
 	if err := s.repo.DeleteGate(ctx, fest.ID, gateID); err != nil {
 		return err
 	}
-	s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionCheckinGateDeleted, pkgAudit.TargetCheckinGate, gateID,
-		fmt.Sprintf("Deleted check-in gate %s", gateID), nil,
-	)
+	if s.repo == nil || s.repo.auditor == nil {
+		s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionCheckinGateDeleted, pkgAudit.TargetCheckinGate, gateID,
+			fmt.Sprintf("Deleted check-in gate %s", gateID), nil,
+		)
+	}
 	return nil
 }
 
@@ -519,6 +524,9 @@ func (s *Service) ScanTicket(ctx context.Context, festSlug, gateID, scannerUserI
 			}
 		}
 		if res.NewlyCheckedIn > 0 {
+			if gate.EventID != nil && *gate.EventID != "" {
+				_ = s.repo.MarkEventRegistrationAttended(ctx, *gate.EventID, payload.UserID, &teamID)
+			}
 			s.recordAudit(ctx, fest.ID, scannerUserID, pkgAudit.ActionCheckinTicketScanned, pkgAudit.TargetCheckinRecord, gate.ID,
 				fmt.Sprintf("Scanned team %q at gate %q (%d newly checked in)", teamName, gate.Name, res.NewlyCheckedIn),
 				map[string]any{"gate_id": gate.ID, "team_id": teamID, "newly_checked_in": res.NewlyCheckedIn, "method": MethodTeamLeader},
@@ -542,6 +550,9 @@ func (s *Service) ScanTicket(ctx context.Context, festSlug, gateID, scannerUserI
 		res.AlreadyCheckedIn = 1
 	} else {
 		res.NewlyCheckedIn = 1
+		if gate.EventID != nil && *gate.EventID != "" {
+			_ = s.repo.MarkEventRegistrationAttended(ctx, *gate.EventID, payload.UserID, nil)
+		}
 		s.recordAudit(ctx, fest.ID, scannerUserID, pkgAudit.ActionCheckinTicketScanned, pkgAudit.TargetCheckinRecord, gate.ID,
 			fmt.Sprintf("Scanned user %s at gate %q", payload.UserID, gate.Name),
 			map[string]any{"gate_id": gate.ID, "target_user_id": payload.UserID, "method": MethodScan},
@@ -612,6 +623,9 @@ func (s *Service) SelfCheckin(ctx context.Context, festSlug, userID, gateID, sup
 		res.AlreadyCheckedIn = 1
 	} else {
 		res.NewlyCheckedIn = 1
+		if gate.EventID != nil && *gate.EventID != "" {
+			_ = s.repo.MarkEventRegistrationAttended(ctx, *gate.EventID, userID, nil)
+		}
 		s.recordAudit(ctx, fest.ID, userID, pkgAudit.ActionCheckinSelfCheckedIn, pkgAudit.TargetCheckinRecord, gate.ID,
 			fmt.Sprintf("User %s self checked in at gate %q", userID, gate.Name),
 			map[string]any{"gate_id": gate.ID, "method": MethodSelfCode},

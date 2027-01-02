@@ -8,17 +8,24 @@ import (
 	"time"
 
 	"devclubxnst.com/cadence/internal/modules/pnl"
+	pkgAudit "devclubxnst.com/cadence/pkg/audit"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type Repository struct {
-	db *pgxpool.Pool
+	db      *pgxpool.Pool
+	auditor pkgAudit.Recorder
 }
 
 func NewRepository(db *pgxpool.Pool) *Repository {
 	return &Repository{db: db}
+}
+
+func (r *Repository) WithAuditor(rec pkgAudit.Recorder) *Repository {
+	r.auditor = rec
+	return r
 }
 
 // --- POC Eligibility & Ownership Check ---
@@ -63,8 +70,10 @@ func (r *Repository) IsGuestPOC(ctx context.Context, guestID, userID string) (bo
 	var ok bool
 	err := r.db.QueryRow(ctx, `
 		SELECT EXISTS (
-			SELECT 1 FROM hospitality_guest_pocs
-			WHERE guest_id = $1::uuid AND user_id = $2::uuid
+			SELECT 1
+			FROM hospitality_guest_pocs p
+			JOIN fest_members fm ON fm.id = p.member_id
+			WHERE p.guest_id = $1::uuid AND fm.user_id = $2::uuid
 		)
 	`, guestID, userID).Scan(&ok)
 	return ok, err
@@ -84,7 +93,7 @@ func (r *Repository) ListGuests(ctx context.Context, festID string, onlyForUserI
 	`
 	args := []any{festID}
 	if onlyForUserID != "" {
-		q += ` AND EXISTS (SELECT 1 FROM hospitality_guest_pocs p WHERE p.guest_id = g.id AND p.user_id = $2::uuid)`
+		q += ` AND EXISTS (SELECT 1 FROM hospitality_guest_pocs p JOIN fest_members fm ON fm.id = p.member_id WHERE p.guest_id = g.id AND fm.user_id = $2::uuid)`
 		args = append(args, onlyForUserID)
 	}
 	q += ` ORDER BY g.arriving_at ASC NULLS LAST, g.created_at DESC`
@@ -220,8 +229,25 @@ func (r *Repository) UpdateGuest(ctx context.Context, g Guest) (*Guest, error) {
 }
 
 func (r *Repository) DeleteGuest(ctx context.Context, festID, guestID string) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var exists string
+	if err := tx.QueryRow(ctx, `
+		SELECT id::text FROM hospitality_guests
+		WHERE fest_id = $1::uuid AND id = $2::uuid
+		FOR UPDATE
+	`, festID, guestID).Scan(&exists); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrGuestNotFound
+		}
+		return fmt.Errorf("lock guest for delete: %w", err)
+	}
 	var hasApproved bool
-	if err := r.db.QueryRow(ctx, `
+	if err := tx.QueryRow(ctx, `
 		SELECT EXISTS(
 			SELECT 1 FROM hospitality_budget_items
 			WHERE fest_id = $1::uuid AND guest_id = $2::uuid AND status = 'approved'
@@ -232,14 +258,25 @@ func (r *Repository) DeleteGuest(ctx context.Context, festID, guestID string) er
 	if hasApproved {
 		return ErrBudgetAlreadyApproved
 	}
-	tag, err := r.db.Exec(ctx, `DELETE FROM hospitality_guests WHERE fest_id = $1::uuid AND id = $2::uuid`, festID, guestID)
-	if err != nil {
+	if _, err := tx.Exec(ctx, `DELETE FROM hospitality_guests WHERE fest_id = $1::uuid AND id = $2::uuid`, festID, guestID); err != nil {
 		return fmt.Errorf("delete guest: %w", err)
 	}
-	if tag.RowsAffected() == 0 {
-		return ErrGuestNotFound
+	if r.auditor != nil {
+		ev, evErr := pkgAudit.NewEvent(pkgAudit.ActionHospitalityGuestDeleted, pkgAudit.TargetHospitalityGuest, guestID,
+			fmt.Sprintf("Deleted hospitality guest %s", guestID),
+			pkgAudit.ModuleMutationMetadata{FestID: festID, Module: "hospitality", EntityID: guestID},
+		)
+		if evErr == nil {
+			ev.FestID = &festID
+			if meta, ok := pkgAudit.RequestMetaFromContext(ctx); ok && meta.ActorID != nil {
+				ev.Actor.ID = meta.ActorID
+			}
+			if err := r.auditor.RecordTx(ctx, tx, ev); err != nil {
+				return fmt.Errorf("record hospitality guest delete audit: %w", err)
+			}
+		}
 	}
-	return nil
+	return tx.Commit(ctx)
 }
 
 // --- POCs ---
@@ -699,7 +736,7 @@ func (r *Repository) ListItemsForFestTimeline(ctx context.Context, festID, onlyF
 	args := []any{festID}
 	idx := 2
 	if onlyForUserID != "" {
-		where = append(where, fmt.Sprintf("EXISTS (SELECT 1 FROM hospitality_guest_pocs p WHERE p.guest_id = g.id AND p.user_id = $%d::uuid)", idx))
+		where = append(where, fmt.Sprintf("EXISTS (SELECT 1 FROM hospitality_guest_pocs p JOIN fest_members fm ON fm.id = p.member_id WHERE p.guest_id = g.id AND fm.user_id = $%d::uuid)", idx))
 		args = append(args, onlyForUserID)
 		idx++
 	}
@@ -745,7 +782,7 @@ func (r *Repository) ListItemsForFestTimeline(ctx context.Context, festID, onlyF
 	gWhere := []string{"fest_id = $1::uuid", "(arriving_at IS NOT NULL OR departing_at IS NOT NULL)"}
 	gArgs := []any{festID}
 	if onlyForUserID != "" {
-		gWhere = append(gWhere, "EXISTS (SELECT 1 FROM hospitality_guest_pocs p WHERE p.guest_id = hospitality_guests.id AND p.user_id = $2::uuid)")
+		gWhere = append(gWhere, "EXISTS (SELECT 1 FROM hospitality_guest_pocs p JOIN fest_members fm ON fm.id = p.member_id WHERE p.guest_id = hospitality_guests.id AND fm.user_id = $2::uuid)")
 		gArgs = append(gArgs, onlyForUserID)
 	}
 	gRows, err := r.db.Query(ctx, fmt.Sprintf(`
@@ -799,6 +836,161 @@ func (r *Repository) ListItemsForFestTimeline(ctx context.Context, festID, onlyF
 		}
 	}
 	return out, gRows.Err()
+}
+
+func (r *Repository) GenerateTasksFromGuest(ctx context.Context, festID string, guest *Guest, actorID string) ([]string, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin generate hospitality tasks tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Collect guest POC member IDs so newly generated tasks are auto-assigned.
+	var pocMemberIDs []string
+	pocRows, err := tx.Query(ctx, `
+		SELECT member_id::text
+		FROM hospitality_guest_pocs
+		WHERE fest_id = $1::uuid AND guest_id = $2::uuid
+		ORDER BY is_primary DESC, created_at ASC
+	`, festID, guest.ID)
+	if err != nil {
+		return nil, fmt.Errorf("list guest pocs for task generation: %w", err)
+	}
+	for pocRows.Next() {
+		var mid string
+		if err := pocRows.Scan(&mid); err != nil {
+			pocRows.Close()
+			return nil, err
+		}
+		pocMemberIDs = append(pocMemberIDs, mid)
+	}
+	pocRows.Close()
+	if err := pocRows.Err(); err != nil {
+		return nil, err
+	}
+
+	type candidate struct {
+		title       string
+		description string
+		priority    string
+		deadline    *time.Time
+		linkedType  string
+		linkedID    string
+	}
+	candidates := make([]candidate, 0, 4)
+
+	if guest.ArrivingAt != nil {
+		desc := strings.TrimSpace(fmt.Sprintf("Pickup for guest %s. %s", guest.Name, guest.TravelDetails))
+		candidates = append(candidates, candidate{
+			title:       truncateStr(fmt.Sprintf("Guest pickup: %s", guest.Name), 200),
+			description: desc,
+			priority:    "high",
+			deadline:    guest.ArrivingAt,
+			linkedType:  "hospitality_guest",
+			linkedID:    guest.ID,
+		})
+	}
+	if guest.DepartingAt != nil {
+		desc := strings.TrimSpace(fmt.Sprintf("Drop-off for guest %s. %s", guest.Name, guest.TravelDetails))
+		candidates = append(candidates, candidate{
+			title:       truncateStr(fmt.Sprintf("Guest drop-off: %s", guest.Name), 200),
+			description: desc,
+			priority:    "medium",
+			deadline:    guest.DepartingAt,
+			linkedType:  "hospitality_guest",
+			linkedID:    guest.ID,
+		})
+	}
+
+	tlRows, err := tx.Query(ctx, `
+		SELECT id::text, title, description, location, scheduled_at
+		FROM hospitality_guest_timeline
+		WHERE fest_id = $1::uuid AND guest_id = $2::uuid AND status <> 'cancelled'
+		ORDER BY scheduled_at ASC
+	`, festID, guest.ID)
+	if err != nil {
+		return nil, fmt.Errorf("list guest timeline for task generation: %w", err)
+	}
+	for tlRows.Next() {
+		var id, title, desc, loc string
+		var scheduledAt time.Time
+		if err := tlRows.Scan(&id, &title, &desc, &loc, &scheduledAt); err != nil {
+			tlRows.Close()
+			return nil, err
+		}
+		if loc != "" {
+			if desc != "" {
+				desc += "\n"
+			}
+			desc += "Location: " + loc
+		}
+		tCopy := scheduledAt
+		candidates = append(candidates, candidate{
+			title:       truncateStr(fmt.Sprintf("%s: %s", guest.Name, title), 200),
+			description: desc,
+			priority:    "medium",
+			deadline:    &tCopy,
+			linkedType:  "hospitality_timeline_item",
+			linkedID:    id,
+		})
+	}
+	tlRows.Close()
+	if err := tlRows.Err(); err != nil {
+		return nil, err
+	}
+
+	createdIDs := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		// Idempotent guard: never duplicate a task with the same link + title.
+		var exists bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM fest_tasks
+				WHERE fest_id = $1::uuid
+				  AND linked_type = $2
+				  AND linked_id = $3::uuid
+				  AND title = $4
+			)
+		`, festID, c.linkedType, c.linkedID, c.title).Scan(&exists); err != nil {
+			return nil, fmt.Errorf("check existing hospitality task: %w", err)
+		}
+		if exists {
+			continue
+		}
+
+		var taskID string
+		if err := tx.QueryRow(ctx, `
+			INSERT INTO fest_tasks (
+				fest_id, title, description, status, priority, deadline,
+				linked_type, linked_id, created_by
+			)
+			VALUES ($1::uuid, $2, $3, 'todo', $4, $5, $6, $7::uuid, NULLIF($8, '')::uuid)
+			RETURNING id::text
+		`, festID, c.title, c.description, c.priority, c.deadline, c.linkedType, c.linkedID, actorID).Scan(&taskID); err != nil {
+			return nil, fmt.Errorf("insert hospitality task: %w", err)
+		}
+		for _, mid := range pocMemberIDs {
+			_, _ = tx.Exec(ctx, `
+				INSERT INTO fest_task_assignees (task_id, member_id)
+				VALUES ($1::uuid, $2::uuid)
+				ON CONFLICT DO NOTHING
+			`, taskID, mid)
+		}
+		createdIDs = append(createdIDs, taskID)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit generate hospitality tasks tx: %w", err)
+	}
+	return createdIDs, nil
+}
+
+func truncateStr(s string, max int) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= max {
+		return s
+	}
+	return strings.TrimSpace(s[:max])
 }
 
 func isUniqueViolation(err error) bool {

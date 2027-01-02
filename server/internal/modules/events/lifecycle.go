@@ -87,7 +87,7 @@ func (s *Service) CancelEvent(ctx context.Context, festSlug, eventSlug, userID s
 			if s.onAccessChanged != nil {
 				s.notifyAccessChangedForReg(ctx, res.Event.ID, reg)
 			}
-			if s.regStatusNotifier != nil {
+			if s.regStatusNotifier != nil && s.repo.outboxWriter == nil {
 				if uids, uErr := s.repo.ResolveRegistrationRecipientUserIDs(ctx, reg); uErr == nil && len(uids) > 0 {
 					s.regStatusNotifier(ctx, fest, res.Event, reg, RegStatusCancelled, &sysReason, uids)
 				}
@@ -243,6 +243,60 @@ func (r *Repository) CancelEventTx(ctx context.Context, festID, festSlug, eventS
 		}
 		if err := r.auditor.RecordTx(ctx, tx, evAudit); err != nil {
 			return nil, fmt.Errorf("record event cancelled audit: %w", err)
+		}
+	}
+
+	if r.outboxWriter != nil && len(cancelledRegs) > 0 {
+		// Enqueue cancellation notifications atomically inside the same DB transaction so a crash
+		// between commit and enqueue can never lose notifications.
+		seenUID := make(map[string]struct{}, len(cancelledRegs))
+		uids := make([]string, 0, len(cancelledRegs))
+		for _, reg := range cancelledRegs {
+			if reg.UserID != nil && *reg.UserID != "" {
+				if _, ok := seenUID[*reg.UserID]; !ok {
+					seenUID[*reg.UserID] = struct{}{}
+					uids = append(uids, *reg.UserID)
+				}
+			}
+			if reg.TeamID != nil && *reg.TeamID != "" {
+				mRows, mErr := tx.Query(ctx, `
+					SELECT DISTINCT user_id::text FROM event_team_members
+					WHERE team_id = $1::uuid AND user_id IS NOT NULL
+				`, *reg.TeamID)
+				if mErr == nil {
+					for mRows.Next() {
+						var uid string
+						if sErr := mRows.Scan(&uid); sErr == nil && uid != "" {
+							if _, ok := seenUID[uid]; !ok {
+								seenUID[uid] = struct{}{}
+								uids = append(uids, uid)
+							}
+						}
+					}
+					mRows.Close()
+				}
+			}
+		}
+		if len(uids) > 0 {
+			metaRaw, _ := json.Marshal(map[string]any{
+				"event_id":   eventID,
+				"event_slug": eventSlug,
+				"event_name": eventName,
+				"fest_slug":  festSlug,
+				"status":     RegStatusCancelled,
+				"reason":     sysReason,
+			})
+			job := map[string]any{
+				"type":     "event_registration_status",
+				"fest_id":  festID,
+				"user_ids": uids,
+				"title":    fmt.Sprintf("%s has been cancelled", eventName),
+				"body":     sysReason,
+				"meta":     json.RawMessage(metaRaw),
+			}
+			if err := r.outboxWriter.EnqueueTx(ctx, tx, "", "notifications.fanout", "notification.fanout", job); err != nil {
+				return nil, fmt.Errorf("enqueue event cancel notifications: %w", err)
+			}
 		}
 	}
 

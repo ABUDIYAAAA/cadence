@@ -318,9 +318,15 @@ func (s *Service) runAutoSyncWithActor(ctx context.Context, form *Form, rec *Res
 	if syncErr != nil {
 		errMsg := syncErr.Error()
 		_ = s.repo.UpdateResponseSyncStatus(ctx, rec.ID, SyncStatusFailed, &errMsg, nil)
+		if s.hooks.NotifySyncOutcome != nil {
+			s.hooks.NotifySyncOutcome(ctx, form.FestID, form.EventID, form.ID, form.Title, actorID, nil, SyncStatusFailed, errMsg)
+		}
 		return
 	}
 	_ = s.repo.UpdateResponseSyncStatus(ctx, rec.ID, SyncStatusSynced, nil, resolvedUserID)
+	if s.hooks.NotifySyncOutcome != nil && form.AutoSyncAction == AutoSyncRegisterEvent && resolvedUserID != nil && *resolvedUserID != "" {
+		s.hooks.NotifySyncOutcome(ctx, form.FestID, form.EventID, form.ID, form.Title, actorID, resolvedUserID, SyncStatusSynced, "")
+	}
 }
 
 func (s *Service) executeAutoSyncHook(ctx context.Context, form *Form, actorID, email, name string) (*string, error) {

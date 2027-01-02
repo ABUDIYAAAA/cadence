@@ -197,6 +197,51 @@ func wireNotificationsAndFinance(
 		})
 	})
 
+	tasksService.WithBudgetReviewedNotifier(func(notifyCtx context.Context, fest *fests.Fest, item *tasks.BudgetItem, taskID, decision, comment, reviewerID string) {
+		if item == nil || item.CreatedBy == nil || *item.CreatedBy == "" {
+			return
+		}
+		meta := notifications.BudgetItemReviewedMetadata{
+			Kind:       "budget_item",
+			EntityID:   item.ID,
+			ParentID:   taskID,
+			Title:      item.Title,
+			FestSlug:   fest.Slug,
+			FestName:   fest.Name,
+			Amount:     item.Amount,
+			Status:     decision,
+			Comment:    comment,
+			ReviewedBy: reviewerID,
+		}
+		title, body := notifications.FormatBudgetItemReviewed(meta)
+		if err := notifService.EnqueueFanout(notifyCtx, fest.ID, notifications.TypeBudgetItemReviewed, []string{*item.CreatedBy}, title, body, meta); err != nil {
+			appLogger.Warn("failed to enqueue task budget review notification",
+				slog.String("budget_item_id", item.ID),
+				slog.Any("error", err),
+			)
+		}
+	})
+
+	tasksService.WithTaskUnassignedNotifier(func(notifyCtx context.Context, fest *fests.Fest, task *tasks.Task, removedUserIDs []string, actorID string) {
+		if len(removedUserIDs) == 0 {
+			return
+		}
+		meta := notifications.TaskUnassignedMetadata{
+			TaskID:    task.ID,
+			TaskTitle: task.Title,
+			FestSlug:  fest.Slug,
+			FestName:  fest.Name,
+			RemovedBy: actorID,
+		}
+		title, body := notifications.FormatTaskUnassigned(meta)
+		if err := notifService.EnqueueFanout(notifyCtx, fest.ID, notifications.TypeTaskUnassigned, removedUserIDs, title, body, meta); err != nil {
+			appLogger.Warn("failed to enqueue task unassigned notification",
+				slog.String("task_id", task.ID),
+				slog.Any("error", err),
+			)
+		}
+	})
+
 	eventsService.WithEventAccessNotifier(func(
 		notifyCtx context.Context,
 		fest *fests.Fest,

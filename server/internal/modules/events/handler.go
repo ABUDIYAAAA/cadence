@@ -127,6 +127,7 @@ func (h *Handler) HandleUpdateEvent(w http.ResponseWriter, r *http.Request) {
 		_, req.HasSponsors = raw["sponsor_ids"]
 		_, req.HasAllowedEmails = raw["allowed_emails"]
 		_, req.HasAllowedRoles = raw["allowed_role_ids"]
+		_, req.HasDepartment = raw["department_id"]
 	}
 	ev, err := h.service.UpdateEvent(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "eventSlug"), claims.UserID, req)
 	if err != nil {
@@ -339,6 +340,7 @@ func toEventResponse(ev Event) EventResponse {
 		CompletedAt:            ev.CompletedAt,
 		CompletedBy:            ev.CompletedBy,
 		EligibilityRules:       ev.EligibilityRules,
+		DepartmentID:           ev.DepartmentID,
 		PublishRequestedBy:     ev.PublishRequestedBy,
 		PublishRequestedAt:     ev.PublishRequestedAt,
 		PublishApprovedBy:      ev.PublishApprovedBy,

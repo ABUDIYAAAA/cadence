@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"devclubxnst.com/cadence/pkg/metrics"
 	amqp "github.com/rabbitmq/amqp091-go"
 )
 
@@ -376,11 +377,21 @@ func (b *AMQPBroker) handleDelivery(ctx context.Context, ch *amqp.Channel, deliv
 				_ = delivery.Nack(false, true)
 				return
 			}
+			reason := "max_retries"
+			if permanent {
+				reason = "permanent"
+			}
+			metrics.AMQPDLQMessagesTotal.WithLabelValues(b.cfg.QueueName, reason).Inc()
 			b.invokeTerminalFailure(msg, err, permanent)
 			_ = delivery.Ack(false)
 			return
 		}
 
+		reason := "max_retries"
+		if permanent {
+			reason = "permanent"
+		}
+		metrics.AMQPDLQMessagesTotal.WithLabelValues(b.cfg.QueueName, reason).Inc()
 		b.cfg.Logger.Warn("Dropping message after terminal failure",
 			slog.String("queue", b.cfg.QueueName),
 			slog.Int("attempt", attempt),

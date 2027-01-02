@@ -41,6 +41,8 @@ type AutoSyncHooks struct {
 	GetEventCapacity     func(ctx context.Context, festID, eventID string) (*EventCapacitySnapshot, error)
 	RegisterSoloWithMode func(ctx context.Context, festID, eventID, actorUserID, email, name, status string) (resolvedUserID *string, err error)
 	SyncEventRegEnd      func(ctx context.Context, festID, eventID string, regEnd *time.Time) error
+	NotifyNeedsReconnect func(ctx context.Context, connectionID string)
+	NotifySyncOutcome    func(ctx context.Context, festID string, eventID *string, formID, formTitle, actorID string, respondentUserID *string, status, detail string)
 }
 
 type Service struct {
@@ -116,6 +118,21 @@ func NewService(
 
 func (s *Service) WithAutoSyncHooks(hooks AutoSyncHooks) *Service {
 	s.hooks = hooks
+	if s.tokens != nil && hooks.NotifyNeedsReconnect != nil {
+		s.tokens.WithOnNeedsReconnect(hooks.NotifyNeedsReconnect)
+	}
+	return s
+}
+
+func (s *Service) WithNotificationHooks(
+	onNeedsReconnect func(ctx context.Context, connectionID string),
+	onSyncOutcome func(ctx context.Context, festID string, eventID *string, formID, formTitle, actorID string, respondentUserID *string, status, detail string),
+) *Service {
+	s.hooks.NotifyNeedsReconnect = onNeedsReconnect
+	s.hooks.NotifySyncOutcome = onSyncOutcome
+	if s.tokens != nil && onNeedsReconnect != nil {
+		s.tokens.WithOnNeedsReconnect(onNeedsReconnect)
+	}
 	return s
 }
 

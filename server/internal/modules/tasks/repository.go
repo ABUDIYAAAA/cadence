@@ -824,6 +824,28 @@ func (r *Repository) ValidateLinkInFest(ctx context.Context, festID, linkedType,
 			return false, fmt.Errorf("validate timeline item link in fest: %w", err)
 		}
 		return ok, nil
+	case "hospitality_guest":
+		var ok bool
+		err := r.db.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM hospitality_guests WHERE id = $1::uuid AND fest_id = $2::uuid
+			)
+		`, linkedID, festID).Scan(&ok)
+		if err != nil {
+			return false, fmt.Errorf("validate hospitality guest link in fest: %w", err)
+		}
+		return ok, nil
+	case "hospitality_timeline_item":
+		var ok bool
+		err := r.db.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM hospitality_guest_timeline WHERE id = $1::uuid AND fest_id = $2::uuid
+			)
+		`, linkedID, festID).Scan(&ok)
+		if err != nil {
+			return false, fmt.Errorf("validate hospitality timeline link in fest: %w", err)
+		}
+		return ok, nil
 	default:
 		return false, nil
 	}

@@ -21,6 +21,7 @@ var (
 	ErrInvalidTitle         = errors.New("title must be between 2 and 200 characters")
 	ErrInvalidAmount        = errors.New("amount must be >= 0")
 	ErrInvalidReimbursement = errors.New("reimbursement_status must be not_applicable, pending, or reimbursed")
+	ErrLinkedBudgetItem     = errors.New("cannot delete a P&L entry linked to an approved budget item")
 )
 
 type Entry struct {

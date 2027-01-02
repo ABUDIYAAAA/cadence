@@ -55,6 +55,9 @@ func main() {
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutdownCancel()
 
+	// Stop background workers tied to ctx before closing DB/Redis pools (SYS-HIGH-11).
+	cancel()
+
 	if app.Realtime != nil {
 		app.Realtime.Shutdown(shutdownCtx)
 	}

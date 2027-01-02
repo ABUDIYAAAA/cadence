@@ -9,6 +9,7 @@ import (
 
 	"devclubxnst.com/cadence/internal/modules/fests"
 	pkgAudit "devclubxnst.com/cadence/pkg/audit"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -58,20 +59,20 @@ func (r *Repository) CreateTask(
 	err = tx.QueryRow(ctx, `
 		INSERT INTO fest_tasks (
 			fest_id, title, description, status, priority, deadline,
-			linked_type, linked_id, budget_type, budget_amount, actual_amount,
+			linked_type, linked_id, department_id, budget_type, budget_amount, actual_amount,
 			completed_at, completed_by, created_by
 		)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
 		RETURNING id, fest_id, title, description, status, priority, deadline,
-		          linked_type, linked_id, budget_type, budget_amount, actual_amount,
+		          linked_type, linked_id, department_id::text, budget_type, budget_amount, actual_amount,
 		          completed_at, completed_by, created_by, created_at, updated_at
 	`,
 		fest.ID, t.Title, t.Description, t.Status, t.Priority, t.Deadline,
-		t.LinkedType, t.LinkedID, t.BudgetType, t.BudgetAmount, t.ActualAmount,
+		t.LinkedType, t.LinkedID, t.DepartmentID, t.BudgetType, t.BudgetAmount, t.ActualAmount,
 		completedAt, completedBy, t.CreatedBy,
 	).Scan(
 		&out.ID, &out.FestID, &out.Title, &out.Description, &out.Status, &out.Priority, &out.Deadline,
-		&out.LinkedType, &out.LinkedID, &out.BudgetType, &out.BudgetAmount, &out.ActualAmount,
+		&out.LinkedType, &out.LinkedID, &out.DepartmentID, &out.BudgetType, &out.BudgetAmount, &out.ActualAmount,
 		&out.CompletedAt, &out.CompletedBy, &out.CreatedBy, &out.CreatedAt, &out.UpdatedAt,
 	)
 	if err != nil {
@@ -132,13 +133,13 @@ func (r *Repository) GetTaskByID(ctx context.Context, festID, taskID string) (*T
 	var out Task
 	err = tx.QueryRow(ctx, `
 		SELECT id, fest_id, title, description, status, priority, deadline,
-		       linked_type, linked_id, budget_type, budget_amount, actual_amount,
+		       linked_type, linked_id, department_id::text, budget_type, budget_amount, actual_amount,
 		       completed_at, completed_by, created_by, created_at, updated_at
 		FROM fest_tasks
 		WHERE id = $1 AND fest_id = $2
 	`, taskID, festID).Scan(
 		&out.ID, &out.FestID, &out.Title, &out.Description, &out.Status, &out.Priority, &out.Deadline,
-		&out.LinkedType, &out.LinkedID, &out.BudgetType, &out.BudgetAmount, &out.ActualAmount,
+		&out.LinkedType, &out.LinkedID, &out.DepartmentID, &out.BudgetType, &out.BudgetAmount, &out.ActualAmount,
 		&out.CompletedAt, &out.CompletedBy, &out.CreatedBy, &out.CreatedAt, &out.UpdatedAt,
 	)
 	if err != nil {
@@ -197,6 +198,11 @@ func (r *Repository) ListTasks(ctx context.Context, festID string, f ListFilter)
 		args = append(args, f.LinkedID)
 		idx++
 	}
+	if f.DepartmentID != "" {
+		where = append(where, fmt.Sprintf("t.department_id = $%d::uuid", idx))
+		args = append(args, f.DepartmentID)
+		idx++
+	}
 	if f.AssigneeMemberID != "" {
 		where = append(where, fmt.Sprintf("EXISTS(SELECT 1 FROM fest_task_assignees ta WHERE ta.task_id = t.id AND ta.member_id = $%d::uuid)", idx))
 		args = append(args, f.AssigneeMemberID)
@@ -210,7 +216,7 @@ func (r *Repository) ListTasks(ctx context.Context, festID string, f ListFilter)
 
 	q := fmt.Sprintf(`
 		SELECT t.id, t.fest_id, t.title, t.description, t.status, t.priority, t.deadline,
-		       t.linked_type, t.linked_id, t.budget_type, t.budget_amount, t.actual_amount,
+		       t.linked_type, t.linked_id, t.department_id::text, t.budget_type, t.budget_amount, t.actual_amount,
 		       t.completed_at, t.completed_by, t.created_by, t.created_at, t.updated_at
 		FROM fest_tasks t
 		WHERE %s
@@ -230,7 +236,7 @@ func (r *Repository) ListTasks(ctx context.Context, festID string, f ListFilter)
 		var t Task
 		if err := rows.Scan(
 			&t.ID, &t.FestID, &t.Title, &t.Description, &t.Status, &t.Priority, &t.Deadline,
-			&t.LinkedType, &t.LinkedID, &t.BudgetType, &t.BudgetAmount, &t.ActualAmount,
+			&t.LinkedType, &t.LinkedID, &t.DepartmentID, &t.BudgetType, &t.BudgetAmount, &t.ActualAmount,
 			&t.CompletedAt, &t.CompletedBy, &t.CreatedBy, &t.CreatedAt, &t.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan fest task: %w", err)
@@ -304,23 +310,24 @@ func (r *Repository) UpdateTask(
 		    deadline = $7,
 		    linked_type = $8,
 		    linked_id = $9,
-		    budget_type = $10,
-		    budget_amount = $11,
-		    actual_amount = $12,
-		    completed_at = $13,
-		    completed_by = $14,
+		    department_id = $10,
+		    budget_type = $11,
+		    budget_amount = $12,
+		    actual_amount = $13,
+		    completed_at = $14,
+		    completed_by = $15,
 		    updated_at = CURRENT_TIMESTAMP
 		WHERE id = $1 AND fest_id = $2
 		RETURNING id, fest_id, title, description, status, priority, deadline,
-		          linked_type, linked_id, budget_type, budget_amount, actual_amount,
+		          linked_type, linked_id, department_id::text, budget_type, budget_amount, actual_amount,
 		          completed_at, completed_by, created_by, created_at, updated_at
 	`,
 		t.ID, fest.ID, t.Title, t.Description, t.Status, t.Priority, t.Deadline,
-		t.LinkedType, t.LinkedID, t.BudgetType, t.BudgetAmount, t.ActualAmount,
+		t.LinkedType, t.LinkedID, t.DepartmentID, t.BudgetType, t.BudgetAmount, t.ActualAmount,
 		completedAt, completedBy,
 	).Scan(
 		&out.ID, &out.FestID, &out.Title, &out.Description, &out.Status, &out.Priority, &out.Deadline,
-		&out.LinkedType, &out.LinkedID, &out.BudgetType, &out.BudgetAmount, &out.ActualAmount,
+		&out.LinkedType, &out.LinkedID, &out.DepartmentID, &out.BudgetType, &out.BudgetAmount, &out.ActualAmount,
 		&out.CompletedAt, &out.CompletedBy, &out.CreatedBy, &out.CreatedAt, &out.UpdatedAt,
 	)
 	if err != nil {
@@ -390,10 +397,10 @@ func (r *Repository) ToggleTask(ctx context.Context, fest *fests.Fest, taskID, a
 		SET status = $3, completed_at = $4, completed_by = $5, updated_at = CURRENT_TIMESTAMP
 		WHERE id = $1 AND fest_id = $2
 		RETURNING id, fest_id, title, description, status, priority, deadline,
-		          linked_type, linked_id, completed_at, completed_by, created_by, created_at, updated_at
+		          linked_type, linked_id, department_id::text, completed_at, completed_by, created_by, created_at, updated_at
 	`, taskID, fest.ID, newStatus, completedAt, completedBy).Scan(
 		&out.ID, &out.FestID, &out.Title, &out.Description, &out.Status, &out.Priority, &out.Deadline,
-		&out.LinkedType, &out.LinkedID, &out.CompletedAt, &out.CompletedBy, &out.CreatedBy, &out.CreatedAt, &out.UpdatedAt,
+		&out.LinkedType, &out.LinkedID, &out.DepartmentID, &out.CompletedAt, &out.CompletedBy, &out.CreatedBy, &out.CreatedAt, &out.UpdatedAt,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("toggle task: %w", err)
@@ -687,11 +694,11 @@ func (r *Repository) UpdateTaskFinance(ctx context.Context, festID, taskID strin
 		    updated_at = CURRENT_TIMESTAMP
 		WHERE id = $1 AND fest_id = $2
 		RETURNING id, fest_id, title, description, status, priority, deadline,
-		          linked_type, linked_id, budget_type, budget_amount, actual_amount,
+		          linked_type, linked_id, department_id::text, budget_type, budget_amount, actual_amount,
 		          completed_at, completed_by, created_by, created_at, updated_at
 	`, taskID, festID, actualAmount).Scan(
 		&out.ID, &out.FestID, &out.Title, &out.Description, &out.Status, &out.Priority, &out.Deadline,
-		&out.LinkedType, &out.LinkedID, &out.BudgetType, &out.BudgetAmount, &out.ActualAmount,
+		&out.LinkedType, &out.LinkedID, &out.DepartmentID, &out.BudgetType, &out.BudgetAmount, &out.ActualAmount,
 		&out.CompletedAt, &out.CompletedBy, &out.CreatedBy, &out.CreatedAt, &out.UpdatedAt,
 	)
 	if err != nil {
@@ -707,6 +714,20 @@ func (r *Repository) UpdateTaskFinance(ctx context.Context, festID, taskID strin
 		return nil, fmt.Errorf("commit update task finance tx: %w", err)
 	}
 	return &out, nil
+}
+
+func (r *Repository) ValidateDepartmentInFest(ctx context.Context, festID, departmentID string) (bool, error) {
+	if _, err := uuid.Parse(departmentID); err != nil {
+		return false, nil
+	}
+	var ok bool
+	err := r.db.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM fest_departments WHERE id = $1::uuid AND fest_id = $2::uuid)
+	`, departmentID, festID).Scan(&ok)
+	if err != nil {
+		return false, fmt.Errorf("validate department in fest: %w", err)
+	}
+	return ok, nil
 }
 
 func (r *Repository) AddComment(ctx context.Context, fest *fests.Fest, taskID, authorID, body string, mentionedUserIDs []string) (*Comment, string, error) {

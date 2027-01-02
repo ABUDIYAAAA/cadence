@@ -213,14 +213,42 @@ func (r *Repository) Update(ctx context.Context, e Entry) (*Entry, error) {
 }
 
 func (r *Repository) Delete(ctx context.Context, festID, entryID string) error {
-	ct, err := r.db.Exec(ctx, `DELETE FROM fest_pnl_entries WHERE fest_id = $1 AND id = $2`, festID, entryID)
+	tx, err := r.db.Begin(ctx)
 	if err != nil {
+		return fmt.Errorf("begin delete pnl entry tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var exists string
+	if err := tx.QueryRow(ctx, `
+		SELECT id::text FROM fest_pnl_entries
+		WHERE fest_id = $1::uuid AND id = $2::uuid
+		FOR UPDATE
+	`, festID, entryID).Scan(&exists); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrEntryNotFound
+		}
+		return fmt.Errorf("lock pnl entry for delete: %w", err)
+	}
+
+	var linked bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM task_budget_items WHERE pnl_entry_id = $1::uuid
+		) OR EXISTS (
+			SELECT 1 FROM hospitality_budget_items WHERE pnl_entry_id = $1::uuid
+		)
+	`, entryID).Scan(&linked); err != nil {
+		return fmt.Errorf("check linked budget items for pnl delete: %w", err)
+	}
+	if linked {
+		return ErrLinkedBudgetItem
+	}
+
+	if _, err := tx.Exec(ctx, `DELETE FROM fest_pnl_entries WHERE fest_id = $1::uuid AND id = $2::uuid`, festID, entryID); err != nil {
 		return fmt.Errorf("delete pnl entry: %w", err)
 	}
-	if ct.RowsAffected() == 0 {
-		return ErrEntryNotFound
-	}
-	return nil
+	return tx.Commit(ctx)
 }
 
 // UpsertTaskEntry syncs a task's budget/actual amount into the central P&L sheet idempotently.

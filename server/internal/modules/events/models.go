@@ -5,6 +5,8 @@ import "time"
 const (
 	StatusDraft     = "draft"
 	StatusPublished = "published"
+	StatusCompleted = "completed"
+	StatusCancelled = "cancelled"
 	StatusArchived  = "archived"
 
 	VisibilityPublic     = "public"
@@ -65,6 +67,11 @@ type Event struct {
 	TeamsRequireApproval bool
 	AllowMultipleTeams   bool
 	CreatedBy            string
+	CancelledAt          *time.Time
+	CancelledBy          *string
+	CancellationReason   *string
+	CompletedAt          *time.Time
+	CompletedBy          *string
 	Preferences          EventPreferences
 	POCs                 []POC
 	Sponsors             []LinkedSponsor

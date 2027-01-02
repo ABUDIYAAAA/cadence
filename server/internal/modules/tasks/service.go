@@ -141,6 +141,18 @@ func (s *Service) CreateTask(ctx context.Context, festSlug, userID string, req C
 			return nil, ErrInvalidLink
 		}
 	}
+	var departmentID *string
+	if req.DepartmentID != nil && strings.TrimSpace(*req.DepartmentID) != "" {
+		did := strings.TrimSpace(*req.DepartmentID)
+		ok, err := s.repo.ValidateDepartmentInFest(ctx, fest.ID, did)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, ErrInvalidLink
+		}
+		departmentID = &did
+	}
 
 	title := strings.TrimSpace(req.Title)
 	if len(title) < 2 || len(title) > 200 {
@@ -191,6 +203,7 @@ func (s *Service) CreateTask(ctx context.Context, festSlug, userID string, req C
 		Deadline:     req.Deadline,
 		LinkedType:   linkedType,
 		LinkedID:     linkedID,
+		DepartmentID: departmentID,
 		BudgetType:   budgetType,
 		BudgetAmount: req.BudgetAmount,
 		ActualAmount: req.ActualAmount,
@@ -339,6 +352,21 @@ func (s *Service) UpdateTask(ctx context.Context, festSlug, taskID, userID strin
 		}
 		updated.LinkedType = lt
 		updated.LinkedID = lid
+	}
+	if req.HasDepartment {
+		if req.DepartmentID == nil || strings.TrimSpace(*req.DepartmentID) == "" {
+			updated.DepartmentID = nil
+		} else {
+			did := strings.TrimSpace(*req.DepartmentID)
+			ok, err := s.repo.ValidateDepartmentInFest(ctx, fest.ID, did)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				return nil, ErrInvalidLink
+			}
+			updated.DepartmentID = &did
+		}
 	}
 
 	prevUsers := make(map[string]struct{}, len(existing.Assignees))

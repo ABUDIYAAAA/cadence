@@ -858,6 +858,12 @@ func (r *Repository) ClaimPendingMemberships(ctx context.Context, userID, email 
 	if userID == "" || email == "" {
 		return 0, nil
 	}
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("begin claim pending memberships tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
 	const q = `
 		UPDATE fest_members
 		SET user_id = $1
@@ -870,9 +876,26 @@ func (r *Repository) ClaimPendingMemberships(ctx context.Context, userID, email 
 		        AND existing.user_id = $1
 		  )
 	`
-	tag, err := r.db.Exec(ctx, q, userID, email)
+	tag, err := tx.Exec(ctx, q, userID, email)
 	if err != nil {
 		return 0, fmt.Errorf("claim pending fest memberships: %w", err)
+	}
+
+	// Propagate claimed user_id into denormalized hospitality_guest_pocs rows so pending-invite
+	// POCs are not locked out with 403 after login (SYS-HIGH-06).
+	if _, err := tx.Exec(ctx, `
+		UPDATE hospitality_guest_pocs p
+		SET user_id = $1
+		FROM fest_members fm
+		WHERE p.member_id = fm.id
+		  AND fm.user_id = $1
+		  AND p.user_id IS NULL
+	`, userID); err != nil {
+		return 0, fmt.Errorf("claim pending hospitality pocs: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("commit claim pending memberships tx: %w", err)
 	}
 	return tag.RowsAffected(), nil
 }

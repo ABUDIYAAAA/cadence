@@ -195,6 +195,7 @@ func (r *Repository) ClaimDueTaskDeadlineReminders(ctx context.Context) ([]DueTa
 			LEFT JOIN user_notification_preferences p ON p.user_id = fm.user_id
 			LEFT JOIN task_deadline_reminders_sent s ON s.task_id = t.id AND s.user_id = fm.user_id
 			WHERE t.status NOT IN ('done', 'cancelled')
+			  AND f.status <> 'archived'
 			  AND t.deadline IS NOT NULL
 			  AND t.deadline > CURRENT_TIMESTAMP
 			  AND t.deadline <= CURRENT_TIMESTAMP + INTERVAL '24 hours'

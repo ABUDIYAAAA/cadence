@@ -40,9 +40,16 @@ func (h *Handler) HandleListTasks(w http.ResponseWriter, r *http.Request) {
 		Priority:         strings.ToLower(strings.TrimSpace(q.Get("priority"))),
 		LinkedType:       strings.ToLower(strings.TrimSpace(q.Get("linked_type"))),
 		LinkedID:         strings.TrimSpace(q.Get("linked_id")),
+		DepartmentID:     strings.TrimSpace(q.Get("department_id")),
 		AssigneeMemberID: strings.TrimSpace(q.Get("assignee_member_id")),
 		Limit:            limit,
 		Offset:           offset,
+	}
+	if filter.DepartmentID != "" {
+		if _, err := uuid.Parse(filter.DepartmentID); err != nil {
+			utils.ErrorJSON(w, http.StatusBadRequest, "invalid department_id")
+			return
+		}
 	}
 	if filter.LinkedID != "" {
 		if _, err := uuid.Parse(filter.LinkedID); err != nil {
@@ -135,6 +142,7 @@ func (h *Handler) HandleUpdateTask(w http.ResponseWriter, r *http.Request) {
 		_, hasLT := raw["linked_type"]
 		_, hasLID := raw["linked_id"]
 		req.HasLink = hasLT || hasLID
+		_, req.HasDepartment = raw["department_id"]
 		_, req.HasAssignees = raw["assignee_member_ids"]
 	}
 
@@ -455,6 +463,7 @@ func toTaskResponse(t Task) TaskResponse {
 		Deadline:     t.Deadline,
 		LinkedType:   t.LinkedType,
 		LinkedID:     t.LinkedID,
+		DepartmentID: t.DepartmentID,
 		BudgetType:   t.BudgetType,
 		BudgetAmount: t.BudgetAmount,
 		ActualAmount: t.ActualAmount,

@@ -236,8 +236,8 @@ func (s *Service) DeliverFanoutJob(ctx context.Context, job FanoutJob) error {
 		}
 	}
 
-	if attempted > 0 && failed == attempted {
-		return fmt.Errorf("all %d notification deliveries failed for type=%s: %w", failed, job.Type, firstErr)
+	if failed > 0 {
+		return fmt.Errorf("%d/%d notification deliveries failed for type=%s: %w", failed, attempted, job.Type, firstErr)
 	}
 	return nil
 }

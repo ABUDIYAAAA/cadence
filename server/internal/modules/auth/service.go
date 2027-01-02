@@ -236,7 +236,13 @@ func (s *Service) Logout(ctx context.Context, rawRefreshToken string) error {
 			userID = uid
 		}
 	}
-	s.recordAudit(ctx, pkgAudit.NewSimpleEvent(
+	auditCtx := ctx
+	if userID != "" {
+		if existing, ok := GetUserID(ctx); !ok || existing == "" {
+			auditCtx = WithUserClaims(ctx, &utils.AccessTokenClaims{UserID: userID})
+		}
+	}
+	s.recordAudit(auditCtx, pkgAudit.NewSimpleEvent(
 		pkgAudit.ActionAuthLogout,
 		pkgAudit.TargetSession,
 		familyID,
@@ -269,6 +275,9 @@ func (s *Service) RevokeSession(ctx context.Context, userID, sessionID string) (
 		); evErr == nil {
 			s.recordAudit(ctx, ev)
 		}
+	}
+	if s.onUserDisconnected != nil && userID != "" {
+		s.onUserDisconnected(ctx, userID)
 	}
 	return devID, nil
 }

@@ -150,6 +150,12 @@ func (b *AMQPBroker) Publish(ctx context.Context, body []byte, opts ...PublishOp
 		headers = amqp.Table(cloneHeaders(po.Headers))
 	}
 
+	if b.cfg.PublishTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, b.cfg.PublishTimeout)
+		defer cancel()
+	}
+
 	b.pubMu.Lock()
 	defer b.pubMu.Unlock()
 

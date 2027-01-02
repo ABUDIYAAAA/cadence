@@ -107,13 +107,24 @@ func NewMultiWorker(
 
 		// Handle asynchronous R2 object cleanup on entity delete.
 		if kind == KindDeleteObjects {
+			var (
+				failed   int
+				firstErr error
+			)
 			for _, key := range job.DeleteKeys {
 				if key == "" {
 					continue
 				}
 				if err := store.Delete(ctx, key); err != nil {
+					failed++
+					if firstErr == nil {
+						firstErr = err
+					}
 					log.Warn("failed to delete orphaned R2 object", slog.String("key", key), slog.Any("error", err))
 				}
+			}
+			if failed > 0 {
+				return fmt.Errorf("media: failed to delete %d R2 object(s): %w", failed, firstErr)
 			}
 			return nil
 		}

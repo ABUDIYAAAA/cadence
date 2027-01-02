@@ -220,14 +220,48 @@ func (r *Repository) UpdateTrack(ctx context.Context, tr Track) (*Track, error) 
 }
 
 func (r *Repository) DeleteTrack(ctx context.Context, eventID, trackID string) error {
-	tag, err := r.db.Exec(ctx, `DELETE FROM event_tracks WHERE event_id = $1::uuid AND id = $2::uuid`, eventID, trackID)
+	tx, err := r.db.Begin(ctx)
 	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var exists string
+	if err := tx.QueryRow(ctx, `
+		SELECT id::text FROM event_tracks
+		WHERE event_id = $1::uuid AND id = $2::uuid
+		FOR UPDATE
+	`, eventID, trackID).Scan(&exists); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrTrackNotFound
+		}
+		return fmt.Errorf("lock track for delete: %w", err)
+	}
+
+	var hasLockedRound bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM event_judging_rounds rd
+			WHERE rd.track_id = $1::uuid
+			  AND (
+			      rd.scores_locked = TRUE
+			      OR EXISTS (
+			          SELECT 1 FROM judging_panel_entries pe
+			          WHERE pe.round_id = rd.id AND pe.scores_locked = TRUE
+			      )
+			  )
+		)
+	`, trackID).Scan(&hasLockedRound); err != nil {
+		return fmt.Errorf("check locked rounds for track delete: %w", err)
+	}
+	if hasLockedRound {
+		return ErrScoresLocked
+	}
+
+	if _, err := tx.Exec(ctx, `DELETE FROM event_tracks WHERE event_id = $1::uuid AND id = $2::uuid`, eventID, trackID); err != nil {
 		return fmt.Errorf("delete track: %w", err)
 	}
-	if tag.RowsAffected() == 0 {
-		return ErrTrackNotFound
-	}
-	return nil
+	return tx.Commit(ctx)
 }
 
 func (r *Repository) ListTrackEntries(ctx context.Context, eventID, trackID string) ([]TrackEntry, error) {
@@ -534,14 +568,45 @@ func (r *Repository) UpdateRound(ctx context.Context, rd Round) (*Round, error) 
 }
 
 func (r *Repository) DeleteRound(ctx context.Context, eventID, roundID string) error {
-	tag, err := r.db.Exec(ctx, `DELETE FROM event_judging_rounds WHERE event_id = $1::uuid AND id = $2::uuid`, eventID, roundID)
+	tx, err := r.db.Begin(ctx)
 	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var roundLocked bool
+	if err := tx.QueryRow(ctx, `
+		SELECT scores_locked FROM event_judging_rounds
+		WHERE event_id = $1::uuid AND id = $2::uuid
+		FOR UPDATE
+	`, eventID, roundID).Scan(&roundLocked); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrRoundNotFound
+		}
+		return fmt.Errorf("lock round for delete: %w", err)
+	}
+	if roundLocked {
+		return ErrScoresLocked
+	}
+
+	var hasLockedOrScored bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM judging_panel_entries WHERE round_id = $1::uuid AND scores_locked = TRUE
+		) OR EXISTS (
+			SELECT 1 FROM judging_scorecards WHERE round_id = $1::uuid
+		)
+	`, roundID).Scan(&hasLockedOrScored); err != nil {
+		return fmt.Errorf("check round lock/scorecards for delete: %w", err)
+	}
+	if hasLockedOrScored {
+		return ErrScoresLocked
+	}
+
+	if _, err := tx.Exec(ctx, `DELETE FROM event_judging_rounds WHERE event_id = $1::uuid AND id = $2::uuid`, eventID, roundID); err != nil {
 		return fmt.Errorf("delete round: %w", err)
 	}
-	if tag.RowsAffected() == 0 {
-		return ErrRoundNotFound
-	}
-	return nil
+	return tx.Commit(ctx)
 }
 
 // --- Panels & Judges ---
@@ -846,6 +911,21 @@ func (r *Repository) UpsertPanelEntries(ctx context.Context, festID, eventID, ro
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	var roundLocked bool
+	if err := tx.QueryRow(ctx, `
+		SELECT scores_locked FROM event_judging_rounds
+		WHERE id = $1::uuid
+		FOR SHARE
+	`, roundID).Scan(&roundLocked); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrRoundNotFound
+		}
+		return fmt.Errorf("lock round for panel entry upsert: %w", err)
+	}
+	if roundLocked {
+		return ErrScoresLocked
+	}
+
 	for _, subj := range subjects {
 		if err := upsertPanelEntryTx(ctx, tx, festID, eventID, roundID, panelID, subj, via, actorID); err != nil {
 			return err
@@ -855,17 +935,49 @@ func (r *Repository) UpsertPanelEntries(ctx context.Context, festID, eventID, ro
 }
 
 func (r *Repository) DeletePanelEntry(ctx context.Context, roundID, panelID, entryID string) error {
-	tag, err := r.db.Exec(ctx, `
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var roundLocked bool
+	if err := tx.QueryRow(ctx, `
+		SELECT scores_locked FROM event_judging_rounds
+		WHERE id = $1::uuid
+		FOR SHARE
+	`, roundID).Scan(&roundLocked); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrRoundNotFound
+		}
+		return fmt.Errorf("lock round for panel entry delete: %w", err)
+	}
+	if roundLocked {
+		return ErrScoresLocked
+	}
+
+	var entryLocked bool
+	if err := tx.QueryRow(ctx, `
+		SELECT scores_locked FROM judging_panel_entries
+		WHERE round_id = $1::uuid AND panel_id = $2::uuid AND id = $3::uuid
+		FOR UPDATE
+	`, roundID, panelID, entryID).Scan(&entryLocked); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrEntryNotFound
+		}
+		return fmt.Errorf("lock panel entry for delete: %w", err)
+	}
+	if entryLocked {
+		return ErrScoresLocked
+	}
+
+	if _, err := tx.Exec(ctx, `
 		DELETE FROM judging_panel_entries
 		WHERE round_id = $1::uuid AND panel_id = $2::uuid AND id = $3::uuid
-	`, roundID, panelID, entryID)
-	if err != nil {
+	`, roundID, panelID, entryID); err != nil {
 		return fmt.Errorf("delete panel entry: %w", err)
 	}
-	if tag.RowsAffected() == 0 {
-		return ErrEntryNotFound
-	}
-	return nil
+	return tx.Commit(ctx)
 }
 
 // ApplyDistributionPlan writes a computed panel->subjects map inside one transaction (optionally clearing first).
@@ -882,7 +994,35 @@ func (r *Repository) ApplyDistributionPlan(
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	var roundLocked bool
+	if err := tx.QueryRow(ctx, `
+		SELECT scores_locked FROM event_judging_rounds
+		WHERE id = $1::uuid
+		FOR UPDATE
+	`, roundID).Scan(&roundLocked); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrRoundNotFound
+		}
+		return fmt.Errorf("lock round for distribution: %w", err)
+	}
+	if roundLocked {
+		return ErrScoresLocked
+	}
+
 	if reset {
+		var hasLockedOrScored bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM judging_panel_entries WHERE round_id = $1::uuid AND scores_locked = TRUE
+			) OR EXISTS (
+				SELECT 1 FROM judging_scorecards WHERE round_id = $1::uuid
+			)
+		`, roundID).Scan(&hasLockedOrScored); err != nil {
+			return fmt.Errorf("check round lock/scorecards for reset: %w", err)
+		}
+		if hasLockedOrScored {
+			return ErrScoresLocked
+		}
 		if _, err := tx.Exec(ctx, `DELETE FROM judging_panel_entries WHERE round_id = $1::uuid`, roundID); err != nil {
 			return fmt.Errorf("clear round panel entries: %w", err)
 		}
@@ -899,24 +1039,38 @@ func (r *Repository) ApplyDistributionPlan(
 
 func upsertPanelEntryTx(ctx context.Context, tx pgx.Tx, festID, eventID, roundID, panelID string, subj EntrySubject, via, actorID string) error {
 	if subj.TeamID != nil && *subj.TeamID != "" {
-		_, err := tx.Exec(ctx, `
+		tag, err := tx.Exec(ctx, `
 			INSERT INTO judging_panel_entries (fest_id, event_id, round_id, panel_id, team_id, assigned_via, assigned_by)
 			VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5::uuid, $6, $7::uuid)
 			ON CONFLICT (round_id, team_id) WHERE team_id IS NOT NULL
 			DO UPDATE SET panel_id = EXCLUDED.panel_id, assigned_via = EXCLUDED.assigned_via,
 			              assigned_by = EXCLUDED.assigned_by, updated_at = CURRENT_TIMESTAMP
+			WHERE judging_panel_entries.scores_locked = FALSE
 		`, festID, eventID, roundID, panelID, *subj.TeamID, via, actorID)
-		return err
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrScoresLocked
+		}
+		return nil
 	}
 	if subj.UserID != nil && *subj.UserID != "" {
-		_, err := tx.Exec(ctx, `
+		tag, err := tx.Exec(ctx, `
 			INSERT INTO judging_panel_entries (fest_id, event_id, round_id, panel_id, user_id, assigned_via, assigned_by)
 			VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5::uuid, $6, $7::uuid)
 			ON CONFLICT (round_id, user_id) WHERE user_id IS NOT NULL
 			DO UPDATE SET panel_id = EXCLUDED.panel_id, assigned_via = EXCLUDED.assigned_via,
 			              assigned_by = EXCLUDED.assigned_by, updated_at = CURRENT_TIMESTAMP
+			WHERE judging_panel_entries.scores_locked = FALSE
 		`, festID, eventID, roundID, panelID, *subj.UserID, via, actorID)
-		return err
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrScoresLocked
+		}
+		return nil
 	}
 	return ErrInvalidSubject
 }

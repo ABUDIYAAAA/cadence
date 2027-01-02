@@ -26,8 +26,72 @@ func NewRepository(db *pgxpool.Pool, outboxWriter *outbox.Writer) *Repository {
 // --- Connections ---
 
 func (r *Repository) CreateConnection(ctx context.Context, conn Connection) (*Connection, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin create canvasflow connection tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// If a connection for this scope is in needs_reconnect, update it in place so all
+	// bound canvasflow_forms.connection_id references remain intact (SYS-HIGH-08).
+	var existingID, existingStatus string
+	var lookupErr error
+	if conn.Scope == ConnectionScopeFest && conn.FestID != nil {
+		lookupErr = tx.QueryRow(ctx, `
+			SELECT id::text, status FROM canvasflow_connections
+			WHERE scope = 'fest' AND fest_id = $1::uuid AND status <> 'disconnected'
+			FOR UPDATE
+		`, *conn.FestID).Scan(&existingID, &existingStatus)
+	} else {
+		lookupErr = tx.QueryRow(ctx, `
+			SELECT id::text, status FROM canvasflow_connections
+			WHERE scope = 'user' AND owner_user_id = $1::uuid AND status <> 'disconnected'
+			FOR UPDATE
+		`, conn.OwnerUserID).Scan(&existingID, &existingStatus)
+	}
+
 	var out Connection
-	err := r.db.QueryRow(ctx, `
+	if lookupErr == nil {
+		if existingStatus != ConnectionStatusNeedsReconnect {
+			return nil, ErrAlreadyConnected
+		}
+		err = tx.QueryRow(ctx, `
+			UPDATE canvasflow_connections
+			SET owner_user_id = $2::uuid,
+			    canvasflow_user_id = $3,
+			    canvasflow_kael_id = $4,
+			    kael_mismatch = $5,
+			    scopes = $6,
+			    access_token_enc = $7,
+			    refresh_token_enc = $8,
+			    expires_at = $9,
+			    last_refreshed_at = CURRENT_TIMESTAMP,
+			    status = 'active',
+			    updated_at = CURRENT_TIMESTAMP
+			WHERE id = $1::uuid
+			RETURNING id, scope, fest_id, owner_user_id, canvasflow_user_id, canvasflow_kael_id,
+			          kael_mismatch, scopes, access_token_enc, refresh_token_enc,
+			          expires_at, last_refreshed_at, status, created_at, updated_at
+		`, existingID, conn.OwnerUserID, conn.CanvasFlowUserID, conn.CanvasFlowKaelID,
+			conn.KaelMismatch, conn.Scopes, conn.AccessTokenEnc, conn.RefreshTokenEnc, conn.ExpiresAt,
+		).Scan(
+			&out.ID, &out.Scope, &out.FestID, &out.OwnerUserID, &out.CanvasFlowUserID, &out.CanvasFlowKaelID,
+			&out.KaelMismatch, &out.Scopes, &out.AccessTokenEnc, &out.RefreshTokenEnc,
+			&out.ExpiresAt, &out.LastRefreshedAt, &out.Status, &out.CreatedAt, &out.UpdatedAt,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("reconnect canvasflow connection: %w", err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return nil, fmt.Errorf("commit reconnect canvasflow connection tx: %w", err)
+		}
+		return &out, nil
+	}
+	if !errors.Is(lookupErr, pgx.ErrNoRows) {
+		return nil, fmt.Errorf("lookup existing canvasflow connection: %w", lookupErr)
+	}
+
+	err = tx.QueryRow(ctx, `
 		INSERT INTO canvasflow_connections (
 			scope, fest_id, owner_user_id, canvasflow_user_id, canvasflow_kael_id,
 			kael_mismatch, scopes, access_token_enc, refresh_token_enc,
@@ -50,6 +114,9 @@ func (r *Repository) CreateConnection(ctx context.Context, conn Connection) (*Co
 			return nil, ErrAlreadyConnected
 		}
 		return nil, fmt.Errorf("insert canvasflow connection: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit create canvasflow connection tx: %w", err)
 	}
 	return &out, nil
 }
@@ -321,13 +388,13 @@ func (r *Repository) UpdateForm(ctx context.Context, f Form) (*Form, error) {
 	var outMappings []byte
 	err = r.db.QueryRow(ctx, `
 		UPDATE canvasflow_forms
-		SET title = $3, event_id = $4, purpose = $5, access_mode = $6, is_active = $7,
-		    deadline = $8, auto_sync_action = $9, field_mappings_json = $10, created_by = $11, updated_at = CURRENT_TIMESTAMP
+		SET title = $3, event_id = $4, connection_id = $5::uuid, purpose = $6, access_mode = $7, is_active = $8,
+		    deadline = $9, auto_sync_action = $10, field_mappings_json = $11, created_by = $12, updated_at = CURRENT_TIMESTAMP
 		WHERE fest_id = $1::uuid AND id = $2::uuid
 		RETURNING id, fest_id, event_id, connection_id, remote_form_id, title, builder_url,
 		          purpose, access_mode, is_active, deadline, schema_json, schema_synced_at,
 		          auto_sync_action, field_mappings_json, created_by, created_at, updated_at
-	`, f.FestID, f.ID, f.Title, f.EventID, f.Purpose, f.AccessMode, f.IsActive,
+	`, f.FestID, f.ID, f.Title, f.EventID, f.ConnectionID, f.Purpose, f.AccessMode, f.IsActive,
 		f.Deadline, f.AutoSyncAction, mappingsRaw, f.CreatedBy,
 	).Scan(
 		&out.ID, &out.FestID, &out.EventID, &out.ConnectionID, &out.RemoteFormID, &out.Title, &out.BuilderURL,

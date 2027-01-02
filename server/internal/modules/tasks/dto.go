@@ -15,6 +15,7 @@ type CreateTaskRequest struct {
 	Deadline          *time.Time          `json:"deadline,omitempty"`
 	LinkedType        *string             `json:"linked_type,omitempty"`
 	LinkedID          *string             `json:"linked_id,omitempty"`
+	DepartmentID      *string             `json:"department_id,omitempty"`
 	BudgetType        *string             `json:"budget_type,omitempty"`
 	BudgetAmount      *float64            `json:"budget_amount,omitempty"`
 	ActualAmount      *float64            `json:"actual_amount,omitempty"`
@@ -30,14 +31,16 @@ type UpdateTaskRequest struct {
 	Deadline          *time.Time `json:"deadline,omitempty"`
 	LinkedType        *string    `json:"linked_type,omitempty"`
 	LinkedID          *string    `json:"linked_id,omitempty"`
+	DepartmentID      *string    `json:"department_id,omitempty"`
 	BudgetType        *string    `json:"budget_type,omitempty"`
 	BudgetAmount      *float64   `json:"budget_amount,omitempty"`
 	ActualAmount      *float64   `json:"actual_amount,omitempty"`
 	AssigneeMemberIDs []string   `json:"assignee_member_ids,omitempty"`
 
-	HasDeadline bool `json:"-"`
-	HasLink     bool `json:"-"`
-	HasAssignees bool `json:"-"`
+	HasDeadline   bool `json:"-"`
+	HasLink       bool `json:"-"`
+	HasDepartment bool `json:"-"`
+	HasAssignees  bool `json:"-"`
 }
 
 // UpdateTaskFinanceRequest lets task assignees or organisers report spent/received amounts
@@ -101,6 +104,7 @@ type TaskResponse struct {
 	Deadline     *time.Time         `json:"deadline"`
 	LinkedType   *string            `json:"linked_type,omitempty"`
 	LinkedID     *string            `json:"linked_id,omitempty"`
+	DepartmentID *string            `json:"department_id,omitempty"`
 	BudgetType   *string            `json:"budget_type,omitempty"`
 	BudgetAmount *float64           `json:"budget_amount,omitempty"`
 	ActualAmount *float64           `json:"actual_amount,omitempty"`

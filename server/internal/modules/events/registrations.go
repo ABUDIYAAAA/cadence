@@ -526,11 +526,11 @@ func (r *Repository) cancelRegistrationTx(
 			return nil, nil, false, ErrForbidden
 		}
 		if teamID != nil {
-			var leaderID string
+			var leaderID *string
 			if err := tx.QueryRow(ctx, `SELECT leader_id FROM event_teams WHERE id = $1`, *teamID).Scan(&leaderID); err != nil {
 				return nil, nil, false, fmt.Errorf("lookup team leader for cancel: %w", err)
 			}
-			if leaderID != callerID {
+			if leaderID == nil || *leaderID != callerID {
 				return nil, nil, false, ErrOnlyLeaderOrOrganiser
 			}
 		}
@@ -1036,6 +1036,11 @@ func (s *Service) CancelRegistration(ctx context.Context, festSlug, eventSlug, r
 		}
 		if promoted != nil {
 			s.notifyAccessChangedForReg(ctx, ev.ID, promoted)
+		}
+	}
+	if promoted != nil && s.regStatusNotifier != nil {
+		if userIDs, nErr := s.repo.ResolveRegistrationRecipientUserIDs(ctx, promoted); nErr == nil && len(userIDs) > 0 {
+			s.regStatusNotifier(ctx, fest, ev, promoted, "promoted", nil, userIDs)
 		}
 	}
 	return cancelled, promoted, teamDisbanded, nil

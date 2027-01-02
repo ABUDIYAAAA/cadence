@@ -167,6 +167,7 @@ type CreateOrAttachFormRequest struct {
 type UpdateFormRequest struct {
 	Title          *string        `json:"title,omitempty"`
 	EventID        *string        `json:"event_id,omitempty"`
+	ConnectionID   *string        `json:"connection_id,omitempty"`
 	Purpose        *string        `json:"purpose,omitempty"`
 	AccessMode     *string        `json:"access_mode,omitempty"`
 	IsActive       *bool          `json:"is_active,omitempty"`

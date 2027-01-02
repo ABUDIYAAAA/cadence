@@ -26,6 +26,7 @@ type Task struct {
 	Deadline     *time.Time
 	LinkedType   *string
 	LinkedID     *string
+	DepartmentID *string
 	BudgetType   *string
 	BudgetAmount *float64
 	ActualAmount *float64
@@ -77,6 +78,7 @@ type ListFilter struct {
 	AssigneeMemberID string
 	LinkedType       string
 	LinkedID         string
+	DepartmentID     string
 	OnlyUserID       string
 	Limit            int
 	Offset           int

@@ -358,6 +358,7 @@ func DecodeMetadata(event Event) (Metadata, error) {
 		}
 		return m, nil
 	case ActionFestEventCreated, ActionFestEventUpdated, ActionFestEventDeleted,
+		ActionFestEventCancelled, ActionFestEventCompleted,
 		ActionFestEventBannerQueued, ActionFestEventFileUploaded, ActionFestEventFileDeleted,
 		ActionFestEventTimelineChanged, ActionFestEventOrganiserAdded, ActionFestEventOrganiserRemoved,
 		ActionFestTeamsImported, ActionFestRegsImported:

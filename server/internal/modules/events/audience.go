@@ -79,6 +79,10 @@ func (r *Repository) FindUserTeamRoster(ctx context.Context, festID, eventID, us
 		JOIN events e ON e.id = t.event_id AND e.fest_id = $3::uuid
 		JOIN event_team_members tm ON tm.team_id = t.id
 		WHERE t.event_id = $1::uuid AND tm.user_id = $2::uuid AND t.leader_id = $2::uuid
+		  AND EXISTS (
+		      SELECT 1 FROM event_registrations r
+		      WHERE r.event_id = t.event_id AND r.team_id = t.id AND r.status = 'confirmed'
+		  )
 		LIMIT 1
 	`, eventID, userID, festID).Scan(&teamID, &teamName)
 	if err != nil {

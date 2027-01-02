@@ -16,6 +16,9 @@ func (s *Service) AutoDistributeEntries(ctx context.Context, festSlug, eventSlug
 	if err != nil {
 		return nil, err
 	}
+	if round.ScoresLocked {
+		return nil, ErrScoresLocked
+	}
 	panels, err := s.repo.ListPanels(ctx, round.ID)
 	if err != nil {
 		return nil, err

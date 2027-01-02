@@ -447,6 +447,15 @@ func (s *Service) ScanTicket(ctx context.Context, festSlug, gateID, scannerUserI
 	if err := checkGateOpen(gate, time.Now().UTC()); err != nil {
 		return nil, err
 	}
+	if gate.EventID != nil && *gate.EventID != "" && gate.ScanMode != ScanModeTeamLeader {
+		registered, regErr := s.repo.HasConfirmedEventRegistration(ctx, *gate.EventID, payload.UserID)
+		if regErr != nil {
+			return nil, regErr
+		}
+		if !registered {
+			return nil, ErrForbidden
+		}
+	}
 	if err := s.checkPrerequisite(ctx, gate, payload.UserID); err != nil {
 		return nil, err
 	}
@@ -474,6 +483,19 @@ func (s *Service) ScanTicket(ctx context.Context, festSlug, gateID, scannerUserI
 		if !found {
 			return nil, ErrNotInTeam
 		}
+		resolved := make([]TeamCheckinMember, 0, len(memberUserIDs))
+		for _, uid := range memberUserIDs {
+			mID, mErr := s.getMemberID(ctx, fest.ID, uid)
+			if mErr != nil || mID == "" {
+				continue
+			}
+			mCopy := mID
+			resolved = append(resolved, TeamCheckinMember{UserID: uid, MemberID: &mCopy})
+		}
+		outcomes, err := s.repo.RecordTeamCheckinTx(ctx, fest.ID, gate, resolved, teamID, scannerUserID, MethodTeamLeader)
+		if err != nil {
+			return nil, err
+		}
 		res := &ScanResult{
 			GateID:   gate.ID,
 			GateName: gate.Name,
@@ -481,23 +503,9 @@ func (s *Service) ScanTicket(ctx context.Context, festSlug, gateID, scannerUserI
 			Method:   MethodTeamLeader,
 			TeamID:   &teamID,
 			TeamName: teamName,
-			Members:  make([]ScanMemberOutcome, 0, len(memberUserIDs)),
+			Members:  outcomes,
 		}
-		for _, uid := range memberUserIDs {
-			mID, mErr := s.getMemberID(ctx, fest.ID, uid)
-			if mErr != nil || mID == "" {
-				continue
-			}
-			if err := s.checkPrerequisite(ctx, gate, uid); err != nil {
-				return nil, err
-			}
-			mCopy := mID
-			mPtr := &mCopy
-			outcome, err := s.repo.RecordSingleCheckin(ctx, fest.ID, gate.ID, uid, mPtr, &teamID, &scannerPtr, MethodTeamLeader)
-			if err != nil {
-				return nil, err
-			}
-			res.Members = append(res.Members, *outcome)
+		for _, outcome := range outcomes {
 			if outcome.AlreadyCheckedIn {
 				res.AlreadyCheckedIn++
 			} else {

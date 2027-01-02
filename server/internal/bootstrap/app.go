@@ -386,6 +386,9 @@ func NewApplication(ctx context.Context) (*Application, error) {
 		chatRepo.InvalidateAllUserPermCache(revokeCtx, userID)
 		wsHub.RevokeUserTopicsByPrefix(revokeCtx, userID, "chat:")
 	})
+	eventsService.WithChannelArchivedHook(func(revokeCtx context.Context, channelID string) {
+		wsHub.RevokeTopicAll(revokeCtx, "chat:"+channelID)
+	})
 
 	// CanvasFlow first-class forms integration (OAuth PKCE, AES-256-GCM tokens, fill links, webhooks)
 	cfRepo, cfHandler := wireCanvasFlow(cfg, dbPool, outboxWriter, redisClient, festsRepo, festsService, eventsRepo, appLogger)

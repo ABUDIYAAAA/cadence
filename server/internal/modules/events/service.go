@@ -62,12 +62,20 @@ type Service struct {
 	eventAccessNotifier  EventAccessNotifier
 	approvalNotifier     ApprovalNotifier
 	onAccessChanged      func(ctx context.Context, eventID, userID string)
+	onChannelArchived    func(ctx context.Context, channelID string)
 }
 
 // WithAccessChangedHook registers a callback invoked when a user's event registration
 // or organiser status changes (used to invalidate cached chat permissions).
 func (s *Service) WithAccessChangedHook(fn func(ctx context.Context, eventID, userID string)) *Service {
 	s.onAccessChanged = fn
+	return s
+}
+
+// WithChannelArchivedHook registers a callback invoked when event chat channels are frozen
+// during event cancellation or completion so active WebSocket subscriptions are revoked.
+func (s *Service) WithChannelArchivedHook(fn func(ctx context.Context, channelID string)) *Service {
+	s.onChannelArchived = fn
 	return s
 }
 
@@ -298,9 +306,9 @@ func (s *Service) UpdateEvent(ctx context.Context, festSlug, eventSlug, userID s
 	_, _, festPermErr := s.festsSvc.Authorize(ctx, festSlug, userID, fests.PermFestEventsUpdate)
 	hasFestEventsUpdate := festPermErr == nil
 
-	// Event-only organisers cannot edit published or archived events without fest.events.update
+	// Event-only organisers cannot edit published, completed, cancelled, or archived events without fest.events.update
 	// (prevents post-approval tampering with visibility/content/capacity and unilateral unarchiving).
-	if !hasFestEventsUpdate && (existing.Status == StatusPublished || existing.Status == StatusArchived) {
+	if !hasFestEventsUpdate && (existing.Status == StatusPublished || existing.Status == StatusCompleted || existing.Status == StatusCancelled || existing.Status == StatusArchived) {
 		return nil, ErrForbidden
 	}
 
@@ -363,8 +371,17 @@ func (s *Service) UpdateEvent(ctx context.Context, festSlug, eventSlug, userID s
 	}
 	if req.Status != nil {
 		st := strings.ToLower(strings.TrimSpace(*req.Status))
-		if st != StatusDraft && st != StatusPendingApproval && st != StatusPublished && st != StatusArchived {
+		if st == StatusCancelled || st == StatusCompleted {
+			// Cancel and complete must use dedicated owner-only endpoints so cross-module propagation runs.
+			if st != existing.Status {
+				return nil, ErrInvalidEventTransition
+			}
+		} else if st != StatusDraft && st != StatusPendingApproval && st != StatusPublished && st != StatusArchived {
 			return nil, ErrInvalidStatus
+		}
+		if (existing.Status == StatusCancelled || existing.Status == StatusCompleted) && st != existing.Status && st != StatusArchived {
+			// Cancelled and completed events cannot be reopened; they may only transition to archived.
+			return nil, ErrInvalidEventTransition
 		}
 		if !hasFestEventsUpdate {
 			// Event-only organisers cannot archive, unarchive, or change status away from approved/live.

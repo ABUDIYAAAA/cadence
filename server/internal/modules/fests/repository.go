@@ -850,9 +850,14 @@ func (r *Repository) ListMyFests(ctx context.Context, userID string) ([]MyFestIt
 	out := make([]MyFestItem, 0, len(order))
 	for _, id := range order {
 		entry := byFest[id]
+		perms := make(map[string]bool, len(entry.permSet))
+		for p := range entry.permSet {
+			perms[p] = true
+		}
 		if !CanViewFest(&entry.item.Fest, &MemberAccess{
 			IsOwner:     entry.item.IsOwner,
 			IsOrganiser: entry.item.IsOrganiser,
+			Permissions: perms,
 		}) {
 			continue
 		}

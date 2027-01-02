@@ -46,11 +46,21 @@ func NewWorker(
 		if notifier == nil {
 			return nil
 		}
+		var (
+			attempted int
+			failed    int
+			firstErr  error
+		)
 		for _, rec := range recipients {
 			if rec.UserID == "" || rec.UserID == job.AuthorID {
 				continue
 			}
+			attempted++
 			if err := notifier(ctx, job, rec.UserID, rec.Kind); err != nil {
+				failed++
+				if firstErr == nil {
+					firstErr = err
+				}
 				wLog.Warn("failed to deliver chat mention notification",
 					slog.String("channel_id", job.ChannelID),
 					slog.String("message_id", job.MessageID),
@@ -58,6 +68,9 @@ func NewWorker(
 					slog.Any("error", err),
 				)
 			}
+		}
+		if failed > 0 {
+			return fmt.Errorf("%d/%d chat mention deliveries failed for message=%s: %w", failed, attempted, job.MessageID, firstErr)
 		}
 		return nil
 	}

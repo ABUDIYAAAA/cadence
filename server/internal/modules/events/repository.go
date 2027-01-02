@@ -184,7 +184,9 @@ func (r *Repository) GetEventBySlug(ctx context.Context, festID, eventSlug strin
 		       e.first_prize, e.second_prize, e.third_prize, e.timeline_public,
 		       e.status, e.visibility,
 		       e.participation_mode, e.can_form_teams, e.min_team_size, e.max_team_size,
-		       e.teams_require_approval, e.allow_multiple_teams, e.created_by, e.created_at, e.updated_at,
+		       e.teams_require_approval, e.allow_multiple_teams, e.created_by,
+		       e.cancelled_at, e.cancelled_by::text, e.cancellation_reason, e.completed_at, e.completed_by::text,
+		       e.created_at, e.updated_at,
 		       COALESCE(ep.waitlist_promotion_mode, 'manual'),
 		       COALESCE(ep.allow_reregister, TRUE),
 		       COALESCE(ep.disband_team_on_cancel, FALSE),
@@ -199,7 +201,9 @@ func (r *Repository) GetEventBySlug(ctx context.Context, festID, eventSlug strin
 		&out.FirstPrize, &out.SecondPrize, &out.ThirdPrize, &out.TimelinePublic,
 		&out.Status, &out.Visibility,
 		&out.ParticipationMode, &out.CanFormTeams, &out.MinTeamSize, &out.MaxTeamSize,
-		&out.TeamsRequireApproval, &out.AllowMultipleTeams, &out.CreatedBy, &out.CreatedAt, &out.UpdatedAt,
+		&out.TeamsRequireApproval, &out.AllowMultipleTeams, &out.CreatedBy,
+		&out.CancelledAt, &out.CancelledBy, &out.CancellationReason, &out.CompletedAt, &out.CompletedBy,
+		&out.CreatedAt, &out.UpdatedAt,
 		&out.Preferences.WaitlistPromotionMode, &out.Preferences.AllowReregister, &out.Preferences.DisbandTeamOnCancel, &out.Preferences.UpdatedAt,
 	)
 	if err != nil {
@@ -231,7 +235,9 @@ func (r *Repository) ListEvents(ctx context.Context, festID, statusFilter string
 				       e.first_prize, e.second_prize, e.third_prize, e.timeline_public,
 				       e.status, e.visibility,
 				       e.participation_mode, e.can_form_teams, e.min_team_size, e.max_team_size,
-				       e.teams_require_approval, e.allow_multiple_teams, e.created_by, e.created_at, e.updated_at,
+				       e.teams_require_approval, e.allow_multiple_teams, e.created_by,
+			       e.cancelled_at, e.cancelled_by::text, e.cancellation_reason, e.completed_at, e.completed_by::text,
+			       e.created_at, e.updated_at,
 				       COALESCE(ep.waitlist_promotion_mode, 'manual'),
 				       COALESCE(ep.allow_reregister, TRUE),
 				       COALESCE(ep.disband_team_on_cancel, FALSE),
@@ -250,7 +256,9 @@ func (r *Repository) ListEvents(ctx context.Context, festID, statusFilter string
 				       e.first_prize, e.second_prize, e.third_prize, e.timeline_public,
 				       e.status, e.visibility,
 				       e.participation_mode, e.can_form_teams, e.min_team_size, e.max_team_size,
-				       e.teams_require_approval, e.allow_multiple_teams, e.created_by, e.created_at, e.updated_at,
+				       e.teams_require_approval, e.allow_multiple_teams, e.created_by,
+			       e.cancelled_at, e.cancelled_by::text, e.cancellation_reason, e.completed_at, e.completed_by::text,
+			       e.created_at, e.updated_at,
 				       COALESCE(ep.waitlist_promotion_mode, 'manual'),
 				       COALESCE(ep.allow_reregister, TRUE),
 				       COALESCE(ep.disband_team_on_cancel, FALSE),
@@ -270,7 +278,9 @@ func (r *Repository) ListEvents(ctx context.Context, festID, statusFilter string
 			       e.first_prize, e.second_prize, e.third_prize, e.timeline_public,
 			       e.status, e.visibility,
 			       e.participation_mode, e.can_form_teams, e.min_team_size, e.max_team_size,
-			       e.teams_require_approval, e.allow_multiple_teams, e.created_by, e.created_at, e.updated_at,
+			       e.teams_require_approval, e.allow_multiple_teams, e.created_by,
+			       e.cancelled_at, e.cancelled_by::text, e.cancellation_reason, e.completed_at, e.completed_by::text,
+			       e.created_at, e.updated_at,
 			       COALESCE(ep.waitlist_promotion_mode, 'manual'),
 			       COALESCE(ep.allow_reregister, TRUE),
 			       COALESCE(ep.disband_team_on_cancel, FALSE),
@@ -327,7 +337,9 @@ func (r *Repository) ListEvents(ctx context.Context, festID, statusFilter string
 			&ev.FirstPrize, &ev.SecondPrize, &ev.ThirdPrize, &ev.TimelinePublic,
 			&ev.Status, &ev.Visibility,
 			&ev.ParticipationMode, &ev.CanFormTeams, &ev.MinTeamSize, &ev.MaxTeamSize,
-			&ev.TeamsRequireApproval, &ev.AllowMultipleTeams, &ev.CreatedBy, &ev.CreatedAt, &ev.UpdatedAt,
+			&ev.TeamsRequireApproval, &ev.AllowMultipleTeams, &ev.CreatedBy,
+			&ev.CancelledAt, &ev.CancelledBy, &ev.CancellationReason, &ev.CompletedAt, &ev.CompletedBy,
+			&ev.CreatedAt, &ev.UpdatedAt,
 			&ev.Preferences.WaitlistPromotionMode, &ev.Preferences.AllowReregister, &ev.Preferences.DisbandTeamOnCancel, &ev.Preferences.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan event: %w", err)
@@ -642,7 +654,9 @@ func (r *Repository) UpdateEvent(
 		          first_prize, second_prize, third_prize, timeline_public,
 		          status, visibility,
 		          participation_mode, can_form_teams, min_team_size, max_team_size,
-		          teams_require_approval, allow_multiple_teams, created_by, created_at, updated_at
+		          teams_require_approval, allow_multiple_teams, created_by,
+		          cancelled_at, cancelled_by::text, cancellation_reason, completed_at, completed_by::text,
+		          created_at, updated_at
 	`,
 		ev.ID, fest.ID, ev.Slug, ev.Name, ev.Description, ev.Venue, ev.StartTime, ev.EndTime,
 		ev.RegStart, ev.RegEnd, ev.MaxCapacity, ev.WaitlistEnabled,
@@ -656,7 +670,9 @@ func (r *Repository) UpdateEvent(
 		&out.FirstPrize, &out.SecondPrize, &out.ThirdPrize, &out.TimelinePublic,
 		&out.Status, &out.Visibility,
 		&out.ParticipationMode, &out.CanFormTeams, &out.MinTeamSize, &out.MaxTeamSize,
-		&out.TeamsRequireApproval, &out.AllowMultipleTeams, &out.CreatedBy, &out.CreatedAt, &out.UpdatedAt,
+		&out.TeamsRequireApproval, &out.AllowMultipleTeams, &out.CreatedBy,
+		&out.CancelledAt, &out.CancelledBy, &out.CancellationReason, &out.CompletedAt, &out.CompletedBy,
+		&out.CreatedAt, &out.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

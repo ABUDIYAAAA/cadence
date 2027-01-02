@@ -254,32 +254,121 @@ func (r *Repository) HasCheckedIn(ctx context.Context, gateID, userID string) (b
 	return ok, err
 }
 
+// TeamCheckinMember holds one resolved team member ready for atomic check-in.
+type TeamCheckinMember struct {
+	UserID   string
+	MemberID *string
+}
+
 func (r *Repository) RecordSingleCheckin(ctx context.Context, festID, gateID, userID string, memberID, teamID, scannedBy *string, method string) (*ScanMemberOutcome, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin checkin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	outcome, err := recordSingleCheckinTx(ctx, tx, festID, gateID, userID, memberID, teamID, scannedBy, method)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit checkin tx: %w", err)
+	}
+	return outcome, nil
+}
+
+// RecordTeamCheckinTx checks prerequisite gates and inserts check-in records for every member
+// inside a single database transaction so a failing prerequisite never leaves partial check-ins.
+func (r *Repository) RecordTeamCheckinTx(
+	ctx context.Context,
+	festID string,
+	gate *Gate,
+	members []TeamCheckinMember,
+	teamID, scannedBy, method string,
+) ([]ScanMemberOutcome, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin team checkin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	for _, m := range members {
+		if gate.RequiresGateID != nil && *gate.RequiresGateID != "" {
+			var ok bool
+			if err := tx.QueryRow(ctx, `
+				SELECT EXISTS(SELECT 1 FROM checkin_records WHERE gate_id = $1::uuid AND user_id = $2::uuid)
+			`, *gate.RequiresGateID, m.UserID).Scan(&ok); err != nil {
+				return nil, fmt.Errorf("check team prerequisite gate: %w", err)
+			}
+			if !ok {
+				return nil, &PrerequisiteNotMetError{
+					RequiredGateID:   *gate.RequiresGateID,
+					RequiredGateName: gate.RequiresGateName,
+				}
+			}
+		}
+	}
+
+	teamPtr := teamID
+	scannerPtr := scannedBy
+	outcomes := make([]ScanMemberOutcome, 0, len(members))
+	for _, m := range members {
+		outcome, err := recordSingleCheckinTx(ctx, tx, festID, gate.ID, m.UserID, m.MemberID, &teamPtr, &scannerPtr, method)
+		if err != nil {
+			return nil, err
+		}
+		outcomes = append(outcomes, *outcome)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit team checkin tx: %w", err)
+	}
+	return outcomes, nil
+}
+
+func recordSingleCheckinTx(ctx context.Context, tx pgx.Tx, festID, gateID, userID string, memberID, teamID, scannedBy *string, method string) (*ScanMemberOutcome, error) {
 	var (
 		outcome   ScanMemberOutcome
 		inserted  bool
 		checkedAt time.Time
 	)
-	err := r.db.QueryRow(ctx, `
-		WITH ins AS (
-			INSERT INTO checkin_records (fest_id, gate_id, user_id, member_id, team_id, method, scanned_by)
-			VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7)
-			ON CONFLICT (gate_id, user_id) DO NOTHING
-			RETURNING user_id, checked_in_at, TRUE AS inserted
-		)
-		SELECT COALESCE(u.id::text, $3::text), COALESCE(u.name, ''), COALESCE(u.email, ''),
-		       COALESCE(ins.checked_in_at, cr.checked_in_at),
-		       COALESCE(ins.inserted, FALSE)
-		FROM users u
-		LEFT JOIN ins ON ins.user_id = u.id
-		LEFT JOIN checkin_records cr ON cr.gate_id = $2::uuid AND cr.user_id = u.id
-		WHERE u.id = $3::uuid
-	`, festID, gateID, userID, memberID, teamID, method, scannedBy).Scan(
-		&outcome.UserID, &outcome.UserName, &outcome.UserEmail, &checkedAt, &inserted,
-	)
-	if err != nil {
+
+	// Step 1: Attempt insert. On conflict under READ COMMITTED, DO NOTHING yields ErrNoRows
+	// without exposing uncommitted concurrent rows.
+	err := tx.QueryRow(ctx, `
+		INSERT INTO checkin_records (fest_id, gate_id, user_id, member_id, team_id, method, scanned_by)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7)
+		ON CONFLICT (gate_id, user_id) DO NOTHING
+		RETURNING checked_in_at
+	`, festID, gateID, userID, memberID, teamID, method, scannedBy).Scan(&checkedAt)
+	if err == nil {
+		inserted = true
+	} else if errors.Is(err, pgx.ErrNoRows) {
+		// Step 2: Separate SELECT sees the committed winning row cleanly under READ COMMITTED.
+		if err := tx.QueryRow(ctx, `
+			SELECT checked_in_at
+			FROM checkin_records
+			WHERE gate_id = $1::uuid AND user_id = $2::uuid
+		`, gateID, userID).Scan(&checkedAt); err != nil {
+			return nil, fmt.Errorf("load existing checkin: %w", err)
+		}
+		inserted = false
+	} else {
 		return nil, fmt.Errorf("record checkin: %w", err)
 	}
+
+	var name, email string
+	if err := tx.QueryRow(ctx, `
+		SELECT COALESCE(name, ''), COALESCE(email, '')
+		FROM users
+		WHERE id = $1::uuid
+	`, userID).Scan(&name, &email); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return nil, fmt.Errorf("load checkin user: %w", err)
+	}
+
+	outcome.UserID = userID
+	outcome.UserName = name
+	outcome.UserEmail = email
 	outcome.CheckedInAt = checkedAt
 	outcome.AlreadyCheckedIn = !inserted
 	return &outcome, nil

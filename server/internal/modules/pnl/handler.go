@@ -153,6 +153,8 @@ func writeError(w http.ResponseWriter, err error) {
 		utils.ErrorJSON(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, fests.ErrForbidden), errors.Is(err, ErrForbidden):
 		utils.ErrorJSON(w, http.StatusForbidden, err.Error())
+	case errors.Is(err, ErrLinkedBudgetItem):
+		utils.ErrorJSON(w, http.StatusConflict, err.Error())
 	case errors.Is(err, ErrInvalidEntryType),
 		errors.Is(err, ErrInvalidTitle),
 		errors.Is(err, ErrInvalidAmount),

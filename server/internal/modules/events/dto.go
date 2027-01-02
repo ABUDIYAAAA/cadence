@@ -149,8 +149,13 @@ type EventResponse struct {
 	Files                []EventFileResponse      `json:"files"`
 	AllowedUsers         []AllowedUserResponse    `json:"allowed_users,omitempty"`
 	AllowedRoles         []AllowedRoleResponse    `json:"allowed_roles,omitempty"`
-	CreatedAt            time.Time               `json:"created_at"`
-	UpdatedAt            time.Time               `json:"updated_at"`
+	CancelledAt          *time.Time               `json:"cancelled_at,omitempty"`
+	CancelledBy          *string                  `json:"cancelled_by,omitempty"`
+	CancellationReason   *string                  `json:"cancellation_reason,omitempty"`
+	CompletedAt          *time.Time               `json:"completed_at,omitempty"`
+	CompletedBy          *string                  `json:"completed_by,omitempty"`
+	CreatedAt            time.Time                `json:"created_at"`
+	UpdatedAt            time.Time                `json:"updated_at"`
 }
 
 type EventsResponse struct {
@@ -243,4 +248,17 @@ type CancelRegistrationResponse struct {
 	Registration       RegistrationResponse  `json:"registration"`
 	AutoPromoted       *RegistrationResponse `json:"auto_promoted,omitempty"`
 	TeamDisbanded      bool                  `json:"team_disbanded,omitempty"`
+}
+
+type CancelEventRequest struct {
+	Reason *string `json:"reason,omitempty"`
+}
+
+type EventLifecycleResponse struct {
+	Event                  EventResponse `json:"event"`
+	CancelledRegistrations int           `json:"cancelled_registrations,omitempty"`
+	DeactivatedGates       int           `json:"deactivated_gates"`
+	ClosedRounds           int           `json:"closed_rounds"`
+	DeactivatedForms       int           `json:"deactivated_forms"`
+	ArchivedChannels       int           `json:"archived_channels"`
 }

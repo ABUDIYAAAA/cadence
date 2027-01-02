@@ -156,8 +156,8 @@ func CanViewFest(fest *Fest, access *MemberAccess) bool {
 		// Draft fests are visible to all organising-flag users (volunteers and up).
 		return access.IsOrganiser || fest.Preferences.ShowInDraftToNonOrganisers
 	case StatusArchived:
-		// Archived fests are visible only to fest-level organisers and up (not volunteers/participants).
-		return access.HasPermission(PermFestUpdate) || access.HasPermission(PermFestEventsUpdate)
+		// Archived fests are visible to fest-level organisers and up, or to everyone when opted in via preferences.
+		return access.HasPermission(PermFestUpdate) || access.HasPermission(PermFestEventsUpdate) || fest.Preferences.ShowInArchivedToNonOrganisers
 	default:
 		// Published/active fests are visible to all added fest members.
 		return true

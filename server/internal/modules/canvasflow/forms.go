@@ -324,6 +324,13 @@ func (s *Service) UpdateForm(ctx context.Context, festSlug, formID, userID strin
 			existing.EventID = req.EventID
 		}
 	}
+	if req.ConnectionID != nil && strings.TrimSpace(*req.ConnectionID) != "" {
+		conn, err := s.resolveConnectionForFest(ctx, fest.ID, userID, strings.TrimSpace(*req.ConnectionID))
+		if err != nil {
+			return nil, err
+		}
+		existing.ConnectionID = conn.ID
+	}
 	if req.Purpose != nil {
 		if err := validateFormConfig(*req.Purpose, "", ""); err != nil {
 			return nil, err

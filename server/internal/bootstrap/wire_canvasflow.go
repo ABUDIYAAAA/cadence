@@ -144,6 +144,9 @@ func NewCanvasFlowService(
 			if capErr != nil || info == nil {
 				return nil, fmt.Errorf("resolve event capacity: %w", capErr)
 			}
+			if info.ParticipationMode == "team" {
+				return nil, fmt.Errorf("cannot auto-register solo CanvasFlow submission into team-mode event %s", info.EventSlug)
+			}
 			status := "confirmed"
 			if info.MaxCapacity != nil && info.ConfirmedCount >= *info.MaxCapacity {
 				status = "waitlisted"

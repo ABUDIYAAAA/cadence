@@ -615,7 +615,7 @@ func (r *Repository) GetRoundByPublicToken(ctx context.Context, token string) (*
 		WHERE rd.public_leaderboard_token = $1
 		  AND rd.status <> 'draft'
 		  AND f.status <> 'draft'
-		  AND e.status = 'published'
+		  AND e.status IN ('published', 'completed', 'cancelled')
 	`, token).Scan(
 		&rd.ID, &rd.FestID, &rd.EventID,
 		&rd.TrackID, &rd.TrackName, &rd.TrackWaitingRoom,

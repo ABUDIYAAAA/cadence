@@ -207,6 +207,7 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		errors.Is(err, ErrNotWaitlisted),
 		errors.Is(err, ErrCannotCancelStatus),
 		errors.Is(err, ErrCannotReviewStatus),
+		errors.Is(err, ErrInvalidEventTransition),
 		errors.Is(err, ErrTimelineOutsideEventTimes):
 		utils.ErrorJSON(w, http.StatusConflict, err.Error())
 	case errors.Is(err, ErrImageTooLarge), errors.Is(err, media.ErrImageTooLarge), errors.Is(err, ErrFileTooLarge):
@@ -332,6 +333,11 @@ func toEventResponse(ev Event) EventResponse {
 		Files:                toEventFileResponses(ev.Files),
 		AllowedUsers:         allowedUsers,
 		AllowedRoles:         allowedRoles,
+		CancelledAt:          ev.CancelledAt,
+		CancelledBy:          ev.CancelledBy,
+		CancellationReason:   ev.CancellationReason,
+		CompletedAt:          ev.CompletedAt,
+		CompletedBy:          ev.CompletedBy,
 		CreatedAt:            ev.CreatedAt,
 		UpdatedAt:            ev.UpdatedAt,
 	}

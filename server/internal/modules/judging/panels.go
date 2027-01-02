@@ -144,8 +144,12 @@ func (s *Service) AssignPanelJudges(ctx context.Context, festSlug, eventSlug, ro
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.repo.GetRoundByID(ctx, ev.ID, roundID); err != nil {
+	round, err := s.repo.GetRoundByID(ctx, ev.ID, roundID)
+	if err != nil {
 		return nil, err
+	}
+	if round.ScoresLocked {
+		return nil, ErrScoresLocked
 	}
 	if _, err := s.repo.GetPanelByID(ctx, roundID, panelID); err != nil {
 		return nil, err
@@ -220,8 +224,12 @@ func (s *Service) AssignPanelEntries(ctx context.Context, festSlug, eventSlug, r
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.repo.GetRoundByID(ctx, ev.ID, roundID); err != nil {
+	round, err := s.repo.GetRoundByID(ctx, ev.ID, roundID)
+	if err != nil {
 		return nil, err
+	}
+	if round.ScoresLocked {
+		return nil, ErrScoresLocked
 	}
 	if _, err := s.repo.GetPanelByID(ctx, roundID, panelID); err != nil {
 		return nil, err

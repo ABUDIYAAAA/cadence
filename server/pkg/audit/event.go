@@ -46,6 +46,7 @@ const (
 	ActionFestCreate         Action = "fest.create"
 	ActionFestUpdate         Action = "fest.update"
 	ActionFestDelete         Action = "fest.delete"
+	ActionFestAutoArchived   Action = "fest.auto_archived"
 	ActionFestLogoQueued     Action = "fest.logo_queued"
 	ActionFestMemberAdded    Action = "fest.member_added"
 	ActionFestMemberUpdated  Action = "fest.member_updated"

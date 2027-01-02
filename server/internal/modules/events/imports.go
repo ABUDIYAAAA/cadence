@@ -293,8 +293,13 @@ func (r *Repository) importSingleTeam(
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// Lock parent event FOR SHARE (canonical lock order: events -> event_teams -> event_registrations).
-	if _, err := tx.Exec(ctx, `SELECT id FROM events WHERE id = $1 FOR SHARE`, ev.ID); err != nil {
+	// Lock parent event FOR UPDATE (canonical lock order: events -> event_teams -> event_registrations)
+	// so concurrent imports/registrations cannot overshoot max_capacity (SYS-HIGH-17).
+	var (
+		maxCapacity     *int
+		waitlistEnabled bool
+	)
+	if err := tx.QueryRow(ctx, `SELECT max_capacity, waitlist_enabled FROM events WHERE id = $1 FOR UPDATE`, ev.ID).Scan(&maxCapacity, &waitlistEnabled); err != nil {
 		return ImportTeamResult{TeamName: teamName, Status: "error", Error: "event not found"}
 	}
 
@@ -404,11 +409,15 @@ func (r *Repository) importSingleTeam(
 
 	var regID string
 	if autoRegister {
+		regStatus, err := resolveImportRegistrationStatusTx(ctx, tx, ev.ID, maxCapacity, waitlistEnabled)
+		if err != nil {
+			return ImportTeamResult{TeamName: teamName, Status: "error", Error: err.Error()}
+		}
 		if err := tx.QueryRow(ctx, `
 			INSERT INTO event_registrations (event_id, team_id, team_name_snapshot, registered_by, status)
 			VALUES ($1, $2, $3, $4, $5)
 			RETURNING id
-		`, ev.ID, teamID, teamName, callerID, RegStatusConfirmed).Scan(&regID); err != nil {
+		`, ev.ID, teamID, teamName, callerID, regStatus).Scan(&regID); err != nil {
 			return ImportTeamResult{TeamName: teamName, Status: "error", Error: fmt.Sprintf("auto-register team: %v", err)}
 		}
 	}
@@ -535,7 +544,11 @@ func (r *Repository) importSingleSoloRegistration(
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := tx.Exec(ctx, `SELECT id FROM events WHERE id = $1 FOR SHARE`, ev.ID); err != nil {
+	var (
+		maxCapacity     *int
+		waitlistEnabled bool
+	)
+	if err := tx.QueryRow(ctx, `SELECT max_capacity, waitlist_enabled FROM events WHERE id = $1 FOR UPDATE`, ev.ID).Scan(&maxCapacity, &waitlistEnabled); err != nil {
 		return ImportSoloResult{Email: email, Status: "error", Error: "event not found"}
 	}
 
@@ -579,12 +592,17 @@ func (r *Repository) importSingleSoloRegistration(
 		return ImportSoloResult{Email: email, Status: "error", Error: fmt.Sprintf("ensure fest member: %v", err)}
 	}
 
+	regStatus, err := resolveImportRegistrationStatusTx(ctx, tx, ev.ID, maxCapacity, waitlistEnabled)
+	if err != nil {
+		return ImportSoloResult{Email: email, Status: "error", Error: err.Error()}
+	}
+
 	var regID string
 	err = tx.QueryRow(ctx, `
 		INSERT INTO event_registrations (event_id, user_id, participant_email, participant_name, registered_by, status)
 		VALUES ($1, $2, $3, $4, $5, $6)
 		RETURNING id
-	`, ev.ID, uid, email, invName, callerID, RegStatusConfirmed).Scan(&regID)
+	`, ev.ID, uid, email, invName, callerID, regStatus).Scan(&regID)
 	if err != nil {
 		return ImportSoloResult{Email: email, Status: "error", Error: mapPgError(err, "import solo registration").Error()}
 	}
@@ -598,6 +616,29 @@ func (r *Repository) importSingleSoloRegistration(
 		RegistrationID: regID,
 		Pending:        uid == nil,
 	}
+}
+
+// resolveImportRegistrationStatusTx returns 'confirmed' when capacity allows,
+// 'waitlisted' when full and waitlist_enabled is true, or ErrEventFull otherwise.
+// Caller must hold FOR UPDATE on the parent event row inside tx.
+func resolveImportRegistrationStatusTx(ctx context.Context, tx pgx.Tx, eventID string, maxCapacity *int, waitlistEnabled bool) (string, error) {
+	if maxCapacity == nil {
+		return RegStatusConfirmed, nil
+	}
+	var confirmed int
+	if err := tx.QueryRow(ctx, `
+		SELECT COUNT(*)::int FROM event_registrations
+		WHERE event_id = $1::uuid AND status = 'confirmed'
+	`, eventID).Scan(&confirmed); err != nil {
+		return "", fmt.Errorf("count confirmed registrations: %w", err)
+	}
+	if confirmed < *maxCapacity {
+		return RegStatusConfirmed, nil
+	}
+	if waitlistEnabled {
+		return RegStatusWaitlisted, nil
+	}
+	return "", ErrEventFull
 }
 
 // ensureFestParticipantTx lazily adds email to fest_members with the default participant role if not already a member.

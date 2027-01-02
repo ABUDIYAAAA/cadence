@@ -177,6 +177,9 @@ func (s *Service) Disconnect(ctx context.Context, userID, festSlug, connectionID
 		if conn.FestID == nil || *conn.FestID != fest.ID {
 			return ErrForbidden
 		}
+		if fest.Status == fests.StatusArchived {
+			return ErrFestArchived
+		}
 	}
 
 	if len(conn.RefreshTokenEnc) > 0 {

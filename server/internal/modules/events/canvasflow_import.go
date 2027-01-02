@@ -56,13 +56,16 @@ func (r *Repository) UpsertSoloRegistrationFromImport(ctx context.Context, festI
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var maxCapacity *int
+	var (
+		maxCapacity     *int
+		waitlistEnabled bool
+	)
 	if err := tx.QueryRow(ctx, `
-		SELECT max_capacity
+		SELECT max_capacity, waitlist_enabled
 		FROM events
 		WHERE fest_id = $1::uuid AND id = $2::uuid
 		FOR UPDATE
-	`, festID, eventID).Scan(&maxCapacity); err != nil {
+	`, festID, eventID).Scan(&maxCapacity, &waitlistEnabled); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrEventNotFound
 		}
@@ -87,17 +90,12 @@ func (r *Repository) UpsertSoloRegistrationFromImport(ctx context.Context, festI
 		return nil
 	}
 
-	if status == "confirmed" && maxCapacity != nil {
-		var confirmed int
-		if err := tx.QueryRow(ctx, `
-			SELECT COUNT(*)::int FROM event_registrations
-			WHERE event_id = $1::uuid AND status = 'confirmed'
-		`, eventID).Scan(&confirmed); err != nil {
-			return fmt.Errorf("count confirmed registrations for import: %w", err)
+	if status == "confirmed" {
+		resolved, err := resolveImportRegistrationStatusTx(ctx, tx, eventID, maxCapacity, waitlistEnabled)
+		if err != nil {
+			return err
 		}
-		if confirmed >= *maxCapacity {
-			status = "waitlisted"
-		}
+		status = resolved
 	}
 
 	var regBy *string

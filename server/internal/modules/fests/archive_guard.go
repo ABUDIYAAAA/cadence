@@ -10,33 +10,119 @@ import (
 
 	"devclubxnst.com/cadence/internal/modules/auth"
 	"devclubxnst.com/cadence/internal/worker"
+	pkgAudit "devclubxnst.com/cadence/pkg/audit"
 	"devclubxnst.com/cadence/pkg/utils"
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// ArchiveExpiredFests transitions active fests to 'archived' 48 hours after their end_date.
-func (r *Repository) ArchiveExpiredFests(ctx context.Context) (int64, error) {
-	tag, err := r.db.Exec(ctx, `
+// ArchivedFestInfo carries identity and affected member IDs for an auto-archived fest.
+type ArchivedFestInfo struct {
+	ID            string
+	Slug          string
+	Name          string
+	OwnerID       string
+	MemberUserIDs []string
+}
+
+// ArchiveExpiredFestsDetailed atomically archives active fests 48 hours after their end_date,
+// emits a transactional audit record per fest, and returns the archived fests with affected user IDs.
+func (r *Repository) ArchiveExpiredFestsDetailed(ctx context.Context) ([]ArchivedFestInfo, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	rows, err := tx.Query(ctx, `
 		UPDATE fests
 		SET status = 'archived', updated_at = CURRENT_TIMESTAMP
 		WHERE status = 'active'
 		  AND end_date IS NOT NULL
 		  AND end_date <= CURRENT_TIMESTAMP - INTERVAL '48 hours'
+		RETURNING id::text, slug, name, owner_id::text
 	`)
+	if err != nil {
+		return nil, err
+	}
+	archived := make([]ArchivedFestInfo, 0)
+	for rows.Next() {
+		var f ArchivedFestInfo
+		if err := rows.Scan(&f.ID, &f.Slug, &f.Name, &f.OwnerID); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		archived = append(archived, f)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	for i := range archived {
+		f := &archived[i]
+		mRows, err := tx.Query(ctx, `
+			SELECT DISTINCT user_id::text
+			FROM fest_members
+			WHERE fest_id = $1::uuid AND user_id IS NOT NULL
+		`, f.ID)
+		if err != nil {
+			return nil, err
+		}
+		seen := map[string]struct{}{f.OwnerID: {}}
+		f.MemberUserIDs = append(f.MemberUserIDs, f.OwnerID)
+		for mRows.Next() {
+			var uid string
+			if err := mRows.Scan(&uid); err == nil && uid != "" {
+				if _, ok := seen[uid]; !ok {
+					seen[uid] = struct{}{}
+					f.MemberUserIDs = append(f.MemberUserIDs, uid)
+				}
+			}
+		}
+		mRows.Close()
+
+		if r.auditor != nil {
+			ev, aErr := pkgAudit.NewEvent(
+				pkgAudit.ActionFestAutoArchived,
+				pkgAudit.TargetFest,
+				f.ID,
+				"Auto-archived expired fest "+f.Name,
+				pkgAudit.FestMetadata{FestID: f.ID, Slug: f.Slug, Name: f.Name},
+			)
+			if aErr != nil {
+				return nil, aErr
+			}
+			if err := r.auditor.RecordTx(ctx, tx, ev); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return archived, nil
+}
+
+// ArchiveExpiredFests transitions active fests to 'archived' 48 hours after their end_date.
+func (r *Repository) ArchiveExpiredFests(ctx context.Context) (int64, error) {
+	archived, err := r.ArchiveExpiredFestsDetailed(ctx)
 	if err != nil {
 		return 0, err
 	}
-	return tag.RowsAffected(), nil
+	return int64(len(archived)), nil
 }
 
 // AutoArchiveWorker periodically checks for active fests that ended more than 48 hours ago
 // and archives them automatically.
 type AutoArchiveWorker struct {
-	repo     *Repository
-	interval time.Duration
-	logger   *slog.Logger
+	repo       *Repository
+	interval   time.Duration
+	logger     *slog.Logger
+	onArchived func(ctx context.Context, archived []ArchivedFestInfo)
 }
 
 func NewAutoArchiveWorker(repo *Repository, interval time.Duration, logger *slog.Logger) worker.Worker {
@@ -53,28 +139,44 @@ func NewAutoArchiveWorker(repo *Repository, interval time.Duration, logger *slog
 	}
 }
 
+// WithOnArchived attaches a post-commit hook invoked with every auto-archived fest
+// (used to invalidate caches and broadcast/revoke WebSocket topics).
+func (w *AutoArchiveWorker) WithOnArchived(fn func(ctx context.Context, archived []ArchivedFestInfo)) *AutoArchiveWorker {
+	w.onArchived = fn
+	return w
+}
+
 func (w *AutoArchiveWorker) Name() string { return "fest_auto_archive" }
+
+func (w *AutoArchiveWorker) runOnce(ctx context.Context) {
+	archived, err := w.repo.ArchiveExpiredFestsDetailed(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			w.logger.Warn("fest auto-archive sweep failed", slog.Any("error", err))
+		}
+		return
+	}
+	if len(archived) > 0 {
+		w.logger.Info("auto-archived expired fests", slog.Int("count", len(archived)))
+		if w.onArchived != nil {
+			w.onArchived(ctx, archived)
+		}
+	}
+}
 
 func (w *AutoArchiveWorker) Run(ctx context.Context) error {
 	w.logger.Info("fest auto-archive worker started", slog.Duration("interval", w.interval))
 	ticker := time.NewTicker(w.interval)
 	defer ticker.Stop()
 
-	if n, err := w.repo.ArchiveExpiredFests(ctx); err == nil && n > 0 {
-		w.logger.Info("auto-archived expired fests", slog.Int64("count", n))
-	}
+	w.runOnce(ctx)
 
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
-			n, err := w.repo.ArchiveExpiredFests(ctx)
-			if err != nil && ctx.Err() == nil {
-				w.logger.Warn("fest auto-archive sweep failed", slog.Any("error", err))
-			} else if n > 0 {
-				w.logger.Info("auto-archived expired fests", slog.Int64("count", n))
-			}
+			w.runOnce(ctx)
 		}
 	}
 }
@@ -173,7 +275,8 @@ func ArchivedFreezeMiddleware(db *pgxpool.Pool, cfg ArchivedFreezeConfig) func(h
 				return
 			}
 			// Must run after auth/optionalAuth middleware: never query Postgres or return 423 pre-auth.
-			if userID, ok := auth.GetUserID(r.Context()); !ok || userID == "" {
+			userID, ok := auth.GetUserID(r.Context())
+			if !ok || userID == "" {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -191,8 +294,21 @@ func ArchivedFreezeMiddleware(db *pgxpool.Pool, cfg ArchivedFreezeConfig) func(h
 				slug = NormalizeSlug(p)
 			}
 
-			var status string
-			err := db.QueryRow(r.Context(), `SELECT status::text FROM fests WHERE slug = $1`, slug).Scan(&status)
+			var (
+				festID   string
+				ownerID  string
+				status   string
+				isMember bool
+			)
+			err := db.QueryRow(r.Context(), `
+				SELECT f.id::text, f.owner_id::text, f.status::text,
+				       (f.owner_id = $2::uuid OR EXISTS (
+				           SELECT 1 FROM fest_members fm
+				           WHERE fm.fest_id = f.id AND fm.user_id = $2::uuid
+				       ))
+				FROM fests f
+				WHERE f.slug = $1
+			`, slug, userID).Scan(&festID, &ownerID, &status, &isMember)
 			if err != nil {
 				if errors.Is(err, pgx.ErrNoRows) {
 					next.ServeHTTP(w, r)
@@ -201,10 +317,13 @@ func ArchivedFreezeMiddleware(db *pgxpool.Pool, cfg ArchivedFreezeConfig) func(h
 				utils.ErrorJSON(w, http.StatusServiceUnavailable, "unable to verify fest archive status")
 				return
 			}
-			if status == StatusArchived {
+			// Only return 423 Locked to verified fest members/owner so non-members cannot probe
+			// archived fest slugs via a 423-vs-403/404 oracle (SYS-HIGH-16).
+			if status == StatusArchived && isMember {
 				utils.ErrorJSON(w, http.StatusLocked, "fest is archived and frozen; post-event feedback submissions remain open")
 				return
 			}
+			_, _ = festID, ownerID
 			next.ServeHTTP(w, r)
 		})
 	}

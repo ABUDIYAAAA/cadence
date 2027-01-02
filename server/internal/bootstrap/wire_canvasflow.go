@@ -147,11 +147,9 @@ func NewCanvasFlowService(
 			if info.ParticipationMode == "team" {
 				return nil, fmt.Errorf("cannot auto-register solo CanvasFlow submission into team-mode event %s", info.EventSlug)
 			}
-			status := "confirmed"
-			if info.MaxCapacity != nil && info.ConfirmedCount >= *info.MaxCapacity {
-				status = "waitlisted"
-			}
-			if err := eventsRepo.UpsertSoloRegistrationFromImport(hookCtx, festID, eventID, resolvedUID, email, status, actorUserID); err != nil {
+			// UpsertSoloRegistrationFromImport locks the event FOR UPDATE and atomically enforces
+			// max_capacity + waitlist_enabled (SYS-HIGH-17).
+			if err := eventsRepo.UpsertSoloRegistrationFromImport(hookCtx, festID, eventID, resolvedUID, email, "confirmed", actorUserID); err != nil {
 				return nil, err
 			}
 			return resolvedUID, nil

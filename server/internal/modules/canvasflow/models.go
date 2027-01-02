@@ -64,6 +64,7 @@ var (
 	ErrSignInRequired     = errors.New("sign in is required to fill this form")
 	ErrTeamRequired       = errors.New("an event team is required to fill this form")
 	ErrAlreadyConnected   = errors.New("an active canvasflow connection already exists; disconnect first")
+	ErrFestArchived       = errors.New("fest is archived and frozen; post-event feedback submissions remain open")
 )
 
 type Connection struct {

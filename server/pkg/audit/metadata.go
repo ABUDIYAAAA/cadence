@@ -315,7 +315,7 @@ func DecodeMetadata(event Event) (Metadata, error) {
 			return nil, fmt.Errorf("decode SystemBackupMetadata: %w", err)
 		}
 		return m, nil
-	case ActionFestCreate, ActionFestUpdate, ActionFestDelete, ActionFestLogoQueued:
+	case ActionFestCreate, ActionFestUpdate, ActionFestDelete, ActionFestLogoQueued, ActionFestAutoArchived:
 		var m FestMetadata
 		if err := json.Unmarshal(event.Metadata, &m); err != nil {
 			return nil, fmt.Errorf("decode FestMetadata: %w", err)

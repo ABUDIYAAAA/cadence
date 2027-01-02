@@ -28,7 +28,6 @@ var (
 	ErrInvalidJoinCode       = errors.New("invalid team join code")
 	ErrTeamFull              = errors.New("team has reached its maximum size")
 	ErrTeamLocked            = errors.New("team membership is locked after approval")
-	ErrTeamRejected          = errors.New("cannot modify a rejected team")
 	ErrAlreadyInTeam         = errors.New("user is already a member of this team")
 	ErrMultipleTeamsBlocked  = errors.New("this event does not allow being in more than one team")
 	ErrNotTeamMember         = errors.New("user is not a member of this team")

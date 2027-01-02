@@ -5,7 +5,9 @@ import "time"
 const (
 	StatusTodo       = "todo"
 	StatusInProgress = "in_progress"
+	StatusBlocked    = "blocked"
 	StatusDone       = "done"
+	StatusCancelled  = "cancelled"
 
 	PriorityLow    = "low"
 	PriorityMedium = "medium"

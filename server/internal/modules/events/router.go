@@ -85,6 +85,8 @@ func RegisterRoutes(r chi.Router, h *Handler, authMiddleware func(http.Handler) 
 					r.Post("/cancel", h.HandleCancelRegistration)
 					r.Post("/promote", h.HandlePromoteRegistration)
 					r.Patch("/review", h.HandleReviewRegistration)
+					r.Post("/no-show", h.HandleMarkRegistrationNoShow)
+					r.Post("/revert-no-show", h.HandleRevertRegistrationNoShow)
 				})
 			})
 

@@ -28,6 +28,7 @@ const (
 	RegStatusWaitlisted      = "waitlisted"
 	RegStatusCancelled       = "cancelled"
 	RegStatusRejected        = "rejected"
+	RegStatusNoShow          = "no_show"
 )
 
 type EventPreferences struct {

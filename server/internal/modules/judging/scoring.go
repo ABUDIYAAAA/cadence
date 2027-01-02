@@ -120,7 +120,7 @@ func ComputeDynamicETAs(
 	for i := range entries {
 		st := entries[i].QueueStatus
 		switch st {
-		case QueueStatusCompleted, QueueStatusSkipped:
+		case QueueStatusCompleted, QueueStatusSkipped, QueueStatusDisqualified:
 			entries[i].ETA = nil
 			entries[i].IsOnCall = false
 		case QueueStatusInProgress:

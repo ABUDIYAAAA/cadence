@@ -15,6 +15,7 @@ import (
 	"devclubxnst.com/cadence/internal/modules/fests"
 	"devclubxnst.com/cadence/pkg/utils"
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 )
 
 type Handler struct {
@@ -280,6 +281,30 @@ func (h *Handler) HandleExportGateCSV(w http.ResponseWriter, r *http.Request) {
 	cw.Flush()
 }
 
+func (h *Handler) HandleReverseRecord(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.GetUserID(r.Context())
+	if !ok || userID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	recordID := chi.URLParam(r, "recordId")
+	if _, err := uuid.Parse(recordID); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid record id")
+		return
+	}
+	var req struct {
+		Reason string `json:"reason,omitempty"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&req)
+	}
+	if err := h.service.ReverseRecord(r.Context(), chi.URLParam(r, "slug"), recordID, userID, req.Reason); err != nil {
+		writeError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, map[string]string{"message": "check-in record reversed"})
+}
+
 func writeError(w http.ResponseWriter, err error) {
 	var prereqErr *PrerequisiteNotMetError
 	if errors.As(err, &prereqErr) {
@@ -292,7 +317,7 @@ func writeError(w http.ResponseWriter, err error) {
 	}
 
 	switch {
-	case errors.Is(err, ErrGateNotFound), errors.Is(err, fests.ErrFestNotFound):
+	case errors.Is(err, ErrGateNotFound), errors.Is(err, ErrRecordNotFound), errors.Is(err, fests.ErrFestNotFound):
 		utils.ErrorJSON(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, ErrForbidden), errors.Is(err, fests.ErrForbidden), errors.Is(err, ErrWrongFestTicket):
 		utils.ErrorJSON(w, http.StatusForbidden, err.Error())

@@ -22,8 +22,7 @@ import (
 )
 
 const (
-	MaxEventFileBytes    = 25 << 20 // 25 MiB
-	immutableCacheHeader = "public, max-age=31536000, immutable"
+	MaxEventFileBytes = 25 << 20 // 25 MiB
 )
 
 var (

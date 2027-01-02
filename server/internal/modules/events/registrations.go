@@ -513,7 +513,7 @@ func (r *Repository) cancelRegistrationTx(
 		return nil, nil, false, fmt.Errorf("lock registration for cancel: %w", err)
 	}
 
-	if prevStatus == RegStatusCancelled || prevStatus == RegStatusRejected {
+	if prevStatus == RegStatusCancelled || prevStatus == RegStatusRejected || prevStatus == RegStatusNoShow {
 		return nil, nil, false, ErrCannotCancelStatus
 	}
 
@@ -1347,6 +1347,137 @@ func (h *Handler) HandleReviewRegistration(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	reg, err := h.service.ReviewRegistration(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "eventSlug"), regID, claims.UserID, req)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, toRegistrationResponse(*reg))
+}
+
+func (r *Repository) MarkRegistrationNoShow(ctx context.Context, fest *fests.Fest, ev *Event, regID string) (*Registration, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin no-show tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var status string
+	var attended bool
+	if err := tx.QueryRow(ctx, `
+		SELECT status, attended FROM event_registrations
+		WHERE id = $1::uuid AND event_id = $2::uuid
+		FOR UPDATE
+	`, regID, ev.ID).Scan(&status, &attended); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrRegistrationNotFound
+		}
+		return nil, fmt.Errorf("lock registration for no-show: %w", err)
+	}
+	if attended {
+		return nil, ErrInvalidEventTransition
+	}
+	if status != RegStatusConfirmed {
+		return nil, ErrRegistrationNotFound
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE event_registrations
+		SET status = $3, updated_at = CURRENT_TIMESTAMP
+		WHERE id = $1::uuid AND event_id = $2::uuid
+	`, regID, ev.ID, RegStatusNoShow); err != nil {
+		return nil, fmt.Errorf("mark registration no-show: %w", err)
+	}
+	reg, err := loadRegistrationTx(ctx, tx, regID)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit no-show tx: %w", err)
+	}
+	return reg, nil
+}
+
+func (r *Repository) RevertRegistrationNoShow(ctx context.Context, fest *fests.Fest, ev *Event, regID string) (*Registration, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin revert no-show tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	tag, err := tx.Exec(ctx, `
+		UPDATE event_registrations
+		SET status = $3, updated_at = CURRENT_TIMESTAMP
+		WHERE id = $1::uuid AND event_id = $2::uuid AND status = $4
+	`, regID, ev.ID, RegStatusConfirmed, RegStatusNoShow)
+	if err != nil {
+		return nil, fmt.Errorf("revert registration no-show: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return nil, ErrRegistrationNotFound
+	}
+	reg, err := loadRegistrationTx(ctx, tx, regID)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit revert no-show tx: %w", err)
+	}
+	return reg, nil
+}
+
+func (s *Service) MarkRegistrationNoShow(ctx context.Context, festSlug, eventSlug, regID, actorID string) (*Registration, error) {
+	fest, ev, err := s.authorizeEventManager(ctx, festSlug, eventSlug, actorID, fests.PermFestRegistrationsManage)
+	if err != nil {
+		return nil, err
+	}
+	if ev.Status != StatusPublished && ev.Status != StatusCompleted {
+		return nil, ErrInvalidEventTransition
+	}
+	return s.repo.MarkRegistrationNoShow(ctx, fest, ev, regID)
+}
+
+func (s *Service) RevertRegistrationNoShow(ctx context.Context, festSlug, eventSlug, regID, actorID string) (*Registration, error) {
+	fest, ev, err := s.authorizeEventManager(ctx, festSlug, eventSlug, actorID, fests.PermFestRegistrationsManage)
+	if err != nil {
+		return nil, err
+	}
+	if ev.Status != StatusPublished && ev.Status != StatusCompleted {
+		return nil, ErrInvalidEventTransition
+	}
+	return s.repo.RevertRegistrationNoShow(ctx, fest, ev, regID)
+}
+
+func (h *Handler) HandleMarkRegistrationNoShow(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.GetUserClaims(r.Context())
+	if !ok || claims == nil || claims.UserID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	regID := chi.URLParam(r, "regId")
+	if _, err := uuid.Parse(regID); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid registration id")
+		return
+	}
+	reg, err := h.service.MarkRegistrationNoShow(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "eventSlug"), regID, claims.UserID)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, toRegistrationResponse(*reg))
+}
+
+func (h *Handler) HandleRevertRegistrationNoShow(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.GetUserClaims(r.Context())
+	if !ok || claims == nil || claims.UserID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	regID := chi.URLParam(r, "regId")
+	if _, err := uuid.Parse(regID); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid registration id")
+		return
+	}
+	reg, err := h.service.RevertRegistrationNoShow(r.Context(), chi.URLParam(r, "slug"), chi.URLParam(r, "eventSlug"), regID, claims.UserID)
 	if err != nil {
 		writeServiceError(w, err)
 		return

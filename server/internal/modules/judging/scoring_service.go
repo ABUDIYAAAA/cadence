@@ -554,9 +554,16 @@ func (s *Service) UpdatePanelEntryQueueStatus(ctx context.Context, festSlug, eve
 	}
 	st := strings.ToLower(strings.TrimSpace(req.QueueStatus))
 	switch st {
-	case QueueStatusWaiting, QueueStatusOnCall, QueueStatusInProgress, QueueStatusCompleted, QueueStatusSkipped:
+	case QueueStatusWaiting, QueueStatusOnCall, QueueStatusInProgress, QueueStatusCompleted, QueueStatusSkipped, QueueStatusDisqualified:
 	default:
 		return ErrInvalidQueueStatus
+	}
+	// Disqualifying an entry is restricted to fest.judging.manage (owner / judging manager) or event organiser;
+	// queue coordinators (fest.judging.coordinate) cannot disqualify.
+	if st == QueueStatusDisqualified {
+		if _, _, err := s.authorizeEventJudgingManage(ctx, festSlug, eventSlug, userID); err != nil {
+			return err
+		}
 	}
 	if err := s.repo.UpdatePanelEntryQueueStatus(ctx, roundID, panelID, entryID, st); err != nil {
 		return err

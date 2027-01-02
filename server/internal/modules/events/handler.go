@@ -196,7 +196,6 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		errors.Is(err, ErrTeamNameTaken),
 		errors.Is(err, ErrTeamFull),
 		errors.Is(err, ErrTeamLocked),
-		errors.Is(err, ErrTeamRejected),
 		errors.Is(err, ErrAlreadyInTeam),
 		errors.Is(err, ErrMultipleTeamsBlocked),
 		errors.Is(err, ErrLeaderMustTransfer),

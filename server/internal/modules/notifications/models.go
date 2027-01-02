@@ -204,15 +204,75 @@ type Notification struct {
 }
 
 type Preferences struct {
-	UserID                      string    `json:"-"`
-	TaskAssignedEnabled         bool      `json:"task_assigned_enabled"`
-	TaskDeadlineReminderEnabled bool      `json:"task_deadline_reminder_enabled"`
-	UpdatedAt                   time.Time `json:"updated_at"`
+	UserID                         string    `json:"-"`
+	TaskAssignedEnabled            bool      `json:"task_assigned_enabled"`
+	TaskDeadlineReminderEnabled    bool      `json:"task_deadline_reminder_enabled"`
+	TaskUnassignedEnabled          bool      `json:"task_unassigned_enabled"`
+	TaskCommentMentionEnabled      bool      `json:"task_comment_mention_enabled"`
+	ChatMentionEnabled             bool      `json:"chat_mention_enabled"`
+	EventAnnouncementEnabled       bool      `json:"event_announcement_enabled"`
+	EventRegistrationStatusEnabled bool      `json:"event_registration_status_enabled"`
+	EventAccessGrantedEnabled      bool      `json:"event_access_granted_enabled"`
+	FestAnnouncementEnabled        bool      `json:"fest_announcement_enabled"`
+	ApprovalRequestedEnabled       bool      `json:"approval_requested_enabled"`
+	BudgetReviewedEnabled          bool      `json:"budget_reviewed_enabled"`
+	JudgingEnabled                 bool      `json:"judging_enabled"`
+	CanvasFlowAlertEnabled         bool      `json:"canvasflow_alert_enabled"`
+	UpdatedAt                      time.Time `json:"updated_at"`
+}
+
+// IsEnabled reports whether the user allows receiving notifications of type t.
+func (p *Preferences) IsEnabled(t NotificationType) bool {
+	if p == nil {
+		return true
+	}
+	switch t {
+	case TypeTaskAssigned:
+		return p.TaskAssignedEnabled
+	case TypeTaskDeadlineReminder:
+		return p.TaskDeadlineReminderEnabled
+	case TypeTaskUnassigned:
+		return p.TaskUnassignedEnabled
+	case TypeTaskCommentMention:
+		return p.TaskCommentMentionEnabled
+	case TypeChatMention:
+		return p.ChatMentionEnabled
+	case TypeEventAnnouncement:
+		return p.EventAnnouncementEnabled
+	case TypeEventRegistrationStatus:
+		return p.EventRegistrationStatusEnabled
+	case TypeEventAccessGranted:
+		return p.EventAccessGrantedEnabled
+	case TypeFestAnnouncement:
+		return p.FestAnnouncementEnabled
+	case TypeApprovalRequested:
+		return p.ApprovalRequestedEnabled
+	case TypeBudgetItemReviewed:
+		return p.BudgetReviewedEnabled
+	case TypeJudgingPanelsReleased, TypeJudgingLeaderboardReleased, TypeJudgingSubmissionFormOpen,
+		TypeJudgingPanelAssigned, TypeJudgingScoresUnlocked:
+		return p.JudgingEnabled
+	case TypeCanvasFlowAlert:
+		return p.CanvasFlowAlertEnabled
+	default:
+		return true
+	}
 }
 
 type UpdatePreferencesRequest struct {
-	TaskAssignedEnabled         *bool `json:"task_assigned_enabled,omitempty"`
-	TaskDeadlineReminderEnabled *bool `json:"task_deadline_reminder_enabled,omitempty"`
+	TaskAssignedEnabled            *bool `json:"task_assigned_enabled,omitempty"`
+	TaskDeadlineReminderEnabled    *bool `json:"task_deadline_reminder_enabled,omitempty"`
+	TaskUnassignedEnabled          *bool `json:"task_unassigned_enabled,omitempty"`
+	TaskCommentMentionEnabled      *bool `json:"task_comment_mention_enabled,omitempty"`
+	ChatMentionEnabled             *bool `json:"chat_mention_enabled,omitempty"`
+	EventAnnouncementEnabled       *bool `json:"event_announcement_enabled,omitempty"`
+	EventRegistrationStatusEnabled *bool `json:"event_registration_status_enabled,omitempty"`
+	EventAccessGrantedEnabled      *bool `json:"event_access_granted_enabled,omitempty"`
+	FestAnnouncementEnabled        *bool `json:"fest_announcement_enabled,omitempty"`
+	ApprovalRequestedEnabled       *bool `json:"approval_requested_enabled,omitempty"`
+	BudgetReviewedEnabled          *bool `json:"budget_reviewed_enabled,omitempty"`
+	JudgingEnabled                 *bool `json:"judging_enabled,omitempty"`
+	CanvasFlowAlertEnabled         *bool `json:"canvasflow_alert_enabled,omitempty"`
 }
 
 type NotificationsListResponse struct {

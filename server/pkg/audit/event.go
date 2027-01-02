@@ -132,6 +132,7 @@ const (
 	ActionCheckinGateCodeRegenerated Action = "checkins.gate_code_regenerated"
 	ActionCheckinTicketScanned       Action = "checkins.ticket_scanned"
 	ActionCheckinSelfCheckedIn       Action = "checkins.self_checked_in"
+	ActionCheckinRecordReversed      Action = "checkins.record_reversed"
 
 	// Chat actions (channel administration & moderation)
 	ActionChatChannelCreated Action = "chat.channel_created"

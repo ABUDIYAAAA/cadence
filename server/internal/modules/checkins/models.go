@@ -27,6 +27,7 @@ var (
 	ErrInvalidGateWindow = errors.New("closes_at must be after opens_at")
 	ErrInvalidCodeMode   = errors.New("code_mode must be static or rotating")
 	ErrInvalidTicket     = errors.New("invalid or tampered check-in ticket")
+	ErrRecordNotFound    = errors.New("check-in record not found")
 	ErrWrongFestTicket   = errors.New("ticket does not belong to this fest")
 	ErrInvalidGateCode   = errors.New("invalid or expired check-in code")
 	ErrSelfCheckinOff    = errors.New("self check-in is not enabled for this gate")

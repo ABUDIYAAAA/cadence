@@ -25,8 +25,9 @@ const (
 	QueueStatusWaiting    = "waiting"
 	QueueStatusOnCall     = "on_call"
 	QueueStatusInProgress = "in_progress"
-	QueueStatusCompleted  = "completed"
-	QueueStatusSkipped    = "skipped"
+	QueueStatusCompleted    = "completed"
+	QueueStatusSkipped      = "skipped"
+	QueueStatusDisqualified = "disqualified"
 
 	ScorecardStatusDraft     = "draft"
 	ScorecardStatusSubmitted = "submitted"

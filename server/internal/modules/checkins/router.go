@@ -29,5 +29,6 @@ func RegisterRoutes(r chi.Router, h *Handler, authMiddleware func(http.Handler) 
 		r.Get("/gates/{gateId}/analytics", h.HandleGateAnalytics)
 		r.Get("/gates/{gateId}/records", h.HandleListRecords)
 		r.Get("/gates/{gateId}/export.csv", h.HandleExportGateCSV)
+		r.Post("/records/{recordId}/reverse", h.HandleReverseRecord)
 	})
 }

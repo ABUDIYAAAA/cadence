@@ -257,11 +257,8 @@ func (s *Service) deliverSingle(
 			return nil
 		}
 	}
-	if notifType == TypeTaskAssigned {
-		prefs, err := s.repo.GetPreferences(ctx, userID)
-		if err == nil && !prefs.TaskAssignedEnabled {
-			return nil
-		}
+	if prefs, err := s.repo.GetPreferences(ctx, userID); err == nil && !prefs.IsEnabled(notifType) {
+		return nil
 	}
 	var fID *string
 	if festID != "" {

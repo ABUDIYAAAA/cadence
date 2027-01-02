@@ -52,7 +52,7 @@ func (r *Repository) ListGates(ctx context.Context, festID string) ([]Gate, erro
 		       g.allow_self_checkin, g.is_active, g.code_mode,
 		       g.static_code, g.rotating_secret, g.code_rotation_seconds,
 		       g.opens_at, g.closes_at,
-		       (SELECT COUNT(*)::int FROM checkin_records cr WHERE cr.gate_id = g.id) AS checked_in_count,
+		       (SELECT COUNT(*)::int FROM checkin_records cr WHERE cr.gate_id = g.id AND cr.reversed_at IS NULL) AS checked_in_count,
 		       g.created_by::text, g.created_at, g.updated_at
 		FROM checkin_gates g
 		LEFT JOIN checkin_gates p ON p.id = g.requires_gate_id
@@ -136,7 +136,7 @@ func (r *Repository) GetGateByID(ctx context.Context, festID, gateID string) (*G
 		       g.allow_self_checkin, g.is_active, g.code_mode,
 		       g.static_code, g.rotating_secret, g.code_rotation_seconds,
 		       g.opens_at, g.closes_at,
-		       (SELECT COUNT(*)::int FROM checkin_records cr WHERE cr.gate_id = g.id) AS checked_in_count,
+		       (SELECT COUNT(*)::int FROM checkin_records cr WHERE cr.gate_id = g.id AND cr.reversed_at IS NULL) AS checked_in_count,
 		       g.created_by::text, g.created_at, g.updated_at
 		FROM checkin_gates g
 		LEFT JOIN checkin_gates p ON p.id = g.requires_gate_id
@@ -277,7 +277,7 @@ func (r *Repository) HasPrerequisiteCycle(ctx context.Context, festID, gateID, r
 func (r *Repository) HasCheckedIn(ctx context.Context, gateID, userID string) (bool, error) {
 	var ok bool
 	err := r.db.QueryRow(ctx, `
-		SELECT EXISTS(SELECT 1 FROM checkin_records WHERE gate_id = $1::uuid AND user_id = $2::uuid)
+		SELECT EXISTS(SELECT 1 FROM checkin_records WHERE gate_id = $1::uuid AND user_id = $2::uuid AND reversed_at IS NULL)
 	`, gateID, userID).Scan(&ok)
 	return ok, err
 }
@@ -324,7 +324,7 @@ func (r *Repository) RecordTeamCheckinTx(
 		if gate.RequiresGateID != nil && *gate.RequiresGateID != "" {
 			var ok bool
 			if err := tx.QueryRow(ctx, `
-				SELECT EXISTS(SELECT 1 FROM checkin_records WHERE gate_id = $1::uuid AND user_id = $2::uuid)
+				SELECT EXISTS(SELECT 1 FROM checkin_records WHERE gate_id = $1::uuid AND user_id = $2::uuid AND reversed_at IS NULL)
 			`, *gate.RequiresGateID, m.UserID).Scan(&ok); err != nil {
 				return nil, fmt.Errorf("check team prerequisite gate: %w", err)
 			}
@@ -533,7 +533,7 @@ func (r *Repository) GetFestAnalytics(ctx context.Context, festID string) (*Fest
 	}
 	_ = r.db.QueryRow(ctx, `
 		SELECT COUNT(*)::int, COUNT(DISTINCT user_id)::int
-		FROM checkin_records WHERE fest_id = $1::uuid
+		FROM checkin_records WHERE fest_id = $1::uuid AND reversed_at IS NULL
 	`, festID).Scan(&out.TotalCheckins, &out.UniqueUsers)
 
 	rows, err := r.db.Query(ctx, `
@@ -573,7 +573,7 @@ func (r *Repository) GetGateAnalyticsWithRosters(ctx context.Context, gate *Gate
 	}
 
 	checkedIn := make(map[string]bool)
-	rows, qErr := r.db.Query(ctx, `SELECT DISTINCT user_id::text FROM checkin_records WHERE gate_id = $1::uuid`, gate.ID)
+	rows, qErr := r.db.Query(ctx, `SELECT DISTINCT user_id::text FROM checkin_records WHERE gate_id = $1::uuid AND reversed_at IS NULL`, gate.ID)
 	if qErr == nil {
 		for rows.Next() {
 			var uid string
@@ -620,11 +620,11 @@ func (r *Repository) GetGateAnalytics(ctx context.Context, gate *Gate) (*GateAna
 
 	_ = r.db.QueryRow(ctx, `
 		SELECT COUNT(*)::int, COUNT(DISTINCT user_id)::int, COUNT(DISTINCT team_id)::int
-		FROM checkin_records WHERE gate_id = $1::uuid
+		FROM checkin_records WHERE gate_id = $1::uuid AND reversed_at IS NULL
 	`, gate.ID).Scan(&out.TotalCheckedIn, &out.UniqueUsers, &out.UniqueTeams)
 
 	methodRows, err := r.db.Query(ctx, `
-		SELECT method, COUNT(*)::int FROM checkin_records WHERE gate_id = $1::uuid GROUP BY method
+		SELECT method, COUNT(*)::int FROM checkin_records WHERE gate_id = $1::uuid AND reversed_at IS NULL GROUP BY method
 	`, gate.ID)
 	if err == nil {
 		for methodRows.Next() {
@@ -797,6 +797,90 @@ func (r *Repository) HasConfirmedEventRegistration(ctx context.Context, eventID,
 		return false, fmt.Errorf("check confirmed event registration: %w", err)
 	}
 	return ok, nil
+}
+
+// ReverseRecord marks a check-in record as reversed inside a single transaction.
+// When canManage is false, only the original scanner (scanned_by == actorID) may reverse it.
+// If the gate is linked to an event and the user (or their team) has no other active check-in
+// on any gate for that event, event_registrations.attended is reset to FALSE.
+func (r *Repository) ReverseRecord(ctx context.Context, festID, recordID, actorID string, canManage bool, reason string) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin reverse checkin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var (
+		userID    string
+		gateID    string
+		scannedBy *string
+		teamID    *string
+		eventID   *string
+	)
+	err = tx.QueryRow(ctx, `
+		SELECT cr.user_id::text, cr.gate_id::text, cr.scanned_by::text, cr.team_id::text, g.event_id::text
+		FROM checkin_records cr
+		JOIN checkin_gates g ON g.id = cr.gate_id
+		WHERE cr.fest_id = $1::uuid AND cr.id = $2::uuid AND cr.reversed_at IS NULL
+		FOR UPDATE OF cr
+	`, festID, recordID).Scan(&userID, &gateID, &scannedBy, &teamID, &eventID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrRecordNotFound
+		}
+		return fmt.Errorf("lock checkin record for reversal: %w", err)
+	}
+
+	if !canManage && (scannedBy == nil || *scannedBy != actorID) {
+		return ErrForbidden
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE checkin_records
+		SET reversed_at = CURRENT_TIMESTAMP,
+		    reversed_by = NULLIF($3, '')::uuid,
+		    reversal_reason = NULLIF($4, '')
+		WHERE fest_id = $1::uuid AND id = $2::uuid
+	`, festID, recordID, actorID, strings.TrimSpace(reason)); err != nil {
+		return fmt.Errorf("reverse checkin record: %w", err)
+	}
+
+	if eventID != nil && *eventID != "" {
+		var hasOther bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1
+				FROM checkin_records cr
+				JOIN checkin_gates g ON g.id = cr.gate_id
+				WHERE g.event_id = $1::uuid
+				  AND cr.reversed_at IS NULL
+				  AND (
+				      cr.user_id = $2::uuid
+				      OR ($3::uuid IS NOT NULL AND cr.team_id = $3::uuid)
+				  )
+			)
+		`, *eventID, userID, teamID).Scan(&hasOther); err != nil {
+			return fmt.Errorf("check remaining active checkins: %w", err)
+		}
+		if !hasOther {
+			if _, err := tx.Exec(ctx, `
+				UPDATE event_registrations
+				SET attended = FALSE,
+				    attended_at = NULL,
+				    updated_at = CURRENT_TIMESTAMP
+				WHERE event_id = $1::uuid
+				  AND (
+				      user_id = $2::uuid
+				      OR ($3::uuid IS NOT NULL AND team_id = $3::uuid)
+				      OR team_id IN (SELECT team_id FROM event_team_members WHERE user_id = $2::uuid)
+				  )
+			`, *eventID, userID, teamID); err != nil {
+				return fmt.Errorf("reset event registration attendance: %w", err)
+			}
+		}
+	}
+
+	return tx.Commit(ctx)
 }
 
 // MarkEventRegistrationAttended flags the confirmed solo or team registration as attended

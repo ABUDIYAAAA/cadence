@@ -661,7 +661,7 @@ func (s *Service) authorizeTaskAccess(ctx context.Context, festSlug, taskID, use
 }
 
 func isValidStatus(st string) bool {
-	return st == StatusTodo || st == StatusInProgress || st == StatusDone
+	return st == StatusTodo || st == StatusInProgress || st == StatusBlocked || st == StatusDone || st == StatusCancelled
 }
 
 func isValidPriority(pr string) bool {

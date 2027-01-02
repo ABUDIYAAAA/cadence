@@ -86,6 +86,29 @@ func (s *Service) validateGateEventInFest(ctx context.Context, festID string, ev
 	return nil
 }
 
+func (s *Service) ReverseRecord(ctx context.Context, festSlug, recordID, actorID, reason string) error {
+	fest, access, err := s.festsSvc.GetFestWithAccess(ctx, festSlug, actorID)
+	if err != nil {
+		return err
+	}
+	if access == nil {
+		return ErrForbidden
+	}
+	canManage := access.HasPermission(fests.PermFestCheckinsManage)
+	canScan := access.HasPermission(fests.PermFestCheckinsScan)
+	if !canManage && !canScan {
+		return ErrForbidden
+	}
+	if err := s.repo.ReverseRecord(ctx, fest.ID, recordID, actorID, canManage, reason); err != nil {
+		return err
+	}
+	s.recordAudit(ctx, fest.ID, actorID, pkgAudit.ActionCheckinRecordReversed, pkgAudit.TargetCheckinRecord, recordID,
+		fmt.Sprintf("Reversed check-in record %s", recordID),
+		map[string]any{"record_id": recordID, "reason": strings.TrimSpace(reason)},
+	)
+	return nil
+}
+
 func (s *Service) getMemberID(ctx context.Context, festID, userID string) (string, error) {
 	if s.memberIDReader != nil {
 		return s.memberIDReader(ctx, festID, userID)

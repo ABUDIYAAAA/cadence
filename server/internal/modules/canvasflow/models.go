@@ -90,7 +90,6 @@ type FieldMappings struct {
 	EmailFieldID    string `json:"email_field_id,omitempty"`
 	NameFieldID     string `json:"name_field_id,omitempty"`
 	RoleID          string `json:"role_id,omitempty"`
-	TeamNameFieldID string `json:"team_name_field_id,omitempty"`
 }
 
 type Form struct {

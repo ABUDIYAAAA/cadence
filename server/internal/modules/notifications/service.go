@@ -177,6 +177,9 @@ func (s *Service) SendChatMention(
 	if userID == "" {
 		return nil, nil
 	}
+	if prefs, err := s.repo.GetPreferences(ctx, userID); err == nil && !prefs.IsEnabled(TypeChatMention) {
+		return nil, nil
+	}
 	var fID *string
 	if festID != "" {
 		fID = &festID
@@ -196,47 +199,6 @@ func (s *Service) SendChatMention(
 		body += ": " + meta.Snippet
 	}
 	return s.Send(ctx, userID, fID, TypeChatMention, title, body, meta)
-}
-
-// SendEventAnnouncement notifies a confirmed participant when an event announcement is published.
-func (s *Service) SendEventAnnouncement(
-	ctx context.Context,
-	userID, festID string,
-	meta EventAnnouncementMetadata,
-) (*Notification, error) {
-	if userID == "" {
-		return nil, nil
-	}
-	var fID *string
-	if festID != "" {
-		fID = &festID
-	}
-	title := fmt.Sprintf("New update for %s", meta.EventName)
-	body := meta.Title
-	if meta.Category == "problem_statement" {
-		title = fmt.Sprintf("Problem statement released: %s", meta.EventName)
-	}
-	return s.Send(ctx, userID, fID, TypeEventAnnouncement, title, body, meta)
-}
-
-// SendFestAnnouncement notifies a fest member when a fest-level announcement is published.
-func (s *Service) SendFestAnnouncement(
-	ctx context.Context,
-	userID, festID string,
-	meta FestAnnouncementMetadata,
-) (*Notification, error) {
-	if userID == "" {
-		return nil, nil
-	}
-	var fID *string
-	if festID != "" {
-		fID = &festID
-	}
-	title := fmt.Sprintf("Announcement from %s", meta.FestName)
-	if meta.Category == "emergency" {
-		title = fmt.Sprintf("Urgent: %s", meta.FestName)
-	}
-	return s.Send(ctx, userID, fID, TypeFestAnnouncement, title, meta.Title, meta)
 }
 
 func (s *Service) List(ctx context.Context, userID string, unreadOnly bool, limit, offset int) (*NotificationsListResponse, error) {
@@ -272,170 +234,6 @@ func (s *Service) GetPreferences(ctx context.Context, userID string) (*Preferenc
 
 func (s *Service) UpdatePreferences(ctx context.Context, userID string, req UpdatePreferencesRequest) (*Preferences, error) {
 	return s.repo.UpsertPreferences(ctx, userID, req)
-}
-
-// SendEventRegistrationStatus notifies a user (or team member) when their registration
-// is approved, promoted from the waitlist, waitlisted, or rejected.
-func (s *Service) SendEventRegistrationStatus(
-	ctx context.Context,
-	userID, festID string,
-	meta EventRegistrationStatusMetadata,
-) (*Notification, error) {
-	if userID == "" {
-		return nil, nil
-	}
-	var fID *string
-	if festID != "" {
-		fID = &festID
-	}
-
-	subject := "Your registration"
-	if meta.TeamName != "" {
-		subject = fmt.Sprintf("Team %q", meta.TeamName)
-	}
-
-	var title, body string
-	switch meta.Status {
-	case "approved", "confirmed":
-		title = fmt.Sprintf("%s approved", meta.EventName)
-		body = fmt.Sprintf("%s has been approved for %s.", subject, meta.EventName)
-	case "promoted":
-		title = fmt.Sprintf("Promoted from waitlist: %s", meta.EventName)
-		body = fmt.Sprintf("%s has been moved off the waitlist and confirmed for %s.", subject, meta.EventName)
-	case "waitlisted":
-		title = fmt.Sprintf("Waitlisted: %s", meta.EventName)
-		body = fmt.Sprintf("%s has been placed on the waitlist for %s.", subject, meta.EventName)
-	case "rejected":
-		title = fmt.Sprintf("Registration update: %s", meta.EventName)
-		body = fmt.Sprintf("%s was not approved for %s.", subject, meta.EventName)
-	default:
-		title = fmt.Sprintf("Registration update: %s", meta.EventName)
-		body = fmt.Sprintf("%s status for %s is now %s.", subject, meta.EventName, meta.Status)
-	}
-	if meta.Reason != "" {
-		body = fmt.Sprintf("%s Reason: %s", body, meta.Reason)
-	}
-	return s.Send(ctx, userID, fID, TypeEventRegistrationStatus, title, body, meta)
-}
-
-// SendEventAccessGranted notifies a user when they are added to an event (e.g. a hidden/restricted event).
-func (s *Service) SendEventAccessGranted(
-	ctx context.Context,
-	userID, festID string,
-	meta EventAccessGrantedMetadata,
-) (*Notification, error) {
-	if userID == "" {
-		return nil, nil
-	}
-	var fID *string
-	if festID != "" {
-		fID = &festID
-	}
-	title := fmt.Sprintf("Added to %s", meta.EventName)
-	body := fmt.Sprintf("You have been added to %s.", meta.EventName)
-	if meta.FestName != "" {
-		body = fmt.Sprintf("You have been added to %s in %s.", meta.EventName, meta.FestName)
-	}
-	return s.Send(ctx, userID, fID, TypeEventAccessGranted, title, body, meta)
-}
-
-// SendApprovalRequested notifies the fest owner and fest organisers when an item enters an approval queue.
-func (s *Service) SendApprovalRequested(
-	ctx context.Context,
-	userID, festID string,
-	meta ApprovalRequestedMetadata,
-) (*Notification, error) {
-	if userID == "" {
-		return nil, nil
-	}
-	var fID *string
-	if festID != "" {
-		fID = &festID
-	}
-
-	var title, body string
-	switch meta.Kind {
-	case "event_publish":
-		title = "Event publish approval needed"
-		body = fmt.Sprintf("%q is waiting for approval to be published.", meta.Title)
-	case "event_announcement":
-		title = "Event announcement approval needed"
-		body = fmt.Sprintf("Announcement %q for %s is waiting for approval.", meta.Title, meta.EventName)
-	case "fest_announcement":
-		title = "Fest announcement approval needed"
-		body = fmt.Sprintf("Fest announcement %q is waiting for approval.", meta.Title)
-	case "budget_item":
-		title = "Budget item approval needed"
-		body = fmt.Sprintf("Budget item %q (%.2f) is waiting for approval.", meta.Title, meta.Amount)
-	case "hospitality_budget_item":
-		title = "Hospitality budget approval needed"
-		body = fmt.Sprintf("Guest budget item %q (%.2f) is waiting for approval.", meta.Title, meta.Amount)
-	default:
-		title = "Approval needed"
-		body = fmt.Sprintf("%q is waiting for approval.", meta.Title)
-	}
-	return s.Send(ctx, userID, fID, TypeApprovalRequested, title, body, meta)
-}
-
-// SendJudgingPanelsReleased notifies assigned participants or judges when a round's lineup/panels are released.
-func (s *Service) SendJudgingPanelsReleased(
-	ctx context.Context,
-	userID, festID string,
-	meta JudgingReleaseMetadata,
-) (*Notification, error) {
-	if userID == "" {
-		return nil, nil
-	}
-	var fID *string
-	if festID != "" {
-		fID = &festID
-	}
-	title := fmt.Sprintf("Judging panels released: %s", meta.RoundName)
-	var body string
-	if meta.Role == "judge" {
-		body = fmt.Sprintf("You are assigned to %s (%s) for %s — %s.", meta.PanelName, meta.Venue, meta.EventName, meta.RoundName)
-	} else if meta.PanelName != "" {
-		body = fmt.Sprintf("Your judging slot is ready for %s (%s): %s at %s.", meta.EventName, meta.RoundName, meta.PanelName, meta.Venue)
-	} else {
-		body = fmt.Sprintf("The judging lineup for %s — %s is now live.", meta.EventName, meta.RoundName)
-	}
-	return s.Send(ctx, userID, fID, TypeJudgingPanelsReleased, title, body, meta)
-}
-
-// SendJudgingLeaderboardReleased notifies participants when a round's leaderboard becomes public.
-func (s *Service) SendJudgingLeaderboardReleased(
-	ctx context.Context,
-	userID, festID string,
-	meta JudgingReleaseMetadata,
-) (*Notification, error) {
-	if userID == "" {
-		return nil, nil
-	}
-	var fID *string
-	if festID != "" {
-		fID = &festID
-	}
-	title := fmt.Sprintf("Leaderboard live: %s", meta.EventName)
-	body := fmt.Sprintf("The leaderboard for %s — %s has been published.", meta.EventName, meta.RoundName)
-	return s.Send(ctx, userID, fID, TypeJudgingLeaderboardReleased, title, body, meta)
-}
-
-// SendJudgingSubmissionFormReleased notifies participants when a round's submission form opens.
-func (s *Service) SendJudgingSubmissionFormReleased(
-	ctx context.Context,
-	userID, festID string,
-	meta JudgingReleaseMetadata,
-) (*Notification, error) {
-	if userID == "" {
-		return nil, nil
-	}
-	var fID *string
-	if festID != "" {
-		fID = &festID
-	}
-	title := fmt.Sprintf("Submission form open: %s", meta.RoundName)
-	body := fmt.Sprintf("Submissions are now open for %s — %s.", meta.EventName, meta.RoundName)
-	return s.Send(ctx, userID, fID, TypeJudgingSubmissionFormOpen, title, body, meta)
 }
 
 // RunDeadlineRemindersOnce finds tasks due within 24h and sends idempotent reminders.

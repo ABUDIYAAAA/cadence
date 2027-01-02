@@ -45,6 +45,7 @@ type CreateEventRequest struct {
 	SponsorIDs           []string                 `json:"sponsor_ids,omitempty"`
 	AllowedEmails        []string                 `json:"allowed_emails,omitempty"`
 	AllowedRoleIDs       []string                 `json:"allowed_role_ids,omitempty"`
+	CreateChatChannel    bool                     `json:"create_chat_channel,omitempty"`
 }
 
 type UpdateEventRequest struct {

@@ -61,6 +61,19 @@ func NewRepository(db *pgxpool.Pool, outboxWriter *outbox.Writer, auditor pkgAud
 	}
 }
 
+// EnsureEventChatChannel creates an event-scoped chat channel for eventID if one does not already exist.
+func (r *Repository) EnsureEventChatChannel(ctx context.Context, festID, eventID, slug, name, createdBy string) error {
+	_, err := r.db.Exec(ctx, `
+		INSERT INTO chat_channels (fest_id, event_id, slug, name, description, scope_type, created_by)
+		VALUES ($1::uuid, $2::uuid, $3, $4, $5, 'event', NULLIF($6, '')::uuid)
+		ON CONFLICT (fest_id, slug) DO NOTHING
+	`, festID, eventID, slug, name, "Event discussion channel for "+name, createdBy)
+	if err != nil {
+		return fmt.Errorf("ensure event chat channel: %w", err)
+	}
+	return nil
+}
+
 func (r *Repository) ValidateDepartmentInFest(ctx context.Context, festID, departmentID string) (bool, error) {
 	if _, err := uuid.Parse(departmentID); err != nil {
 		return false, nil

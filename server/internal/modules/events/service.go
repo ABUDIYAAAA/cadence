@@ -262,7 +262,14 @@ func (s *Service) CreateEvent(ctx context.Context, festSlug, userID string, req 
 			return nil, err
 		}
 		ev.Slug = slug
-		return s.repo.CreateEvent(ctx, fest, ev, req.Preferences, req.POCMemberIDs, req.SponsorIDs, allowedEmails, req.AllowedRoleIDs)
+		created, err := s.repo.CreateEvent(ctx, fest, ev, req.Preferences, req.POCMemberIDs, req.SponsorIDs, allowedEmails, req.AllowedRoleIDs)
+		if err != nil {
+			return nil, err
+		}
+		if req.CreateChatChannel {
+			_ = s.repo.EnsureEventChatChannel(ctx, fest.ID, created.ID, created.Slug, created.Name, userID)
+		}
+		return created, nil
 	}
 
 	base := fests.Slugify(name)
@@ -278,6 +285,9 @@ func (s *Service) CreateEvent(ctx context.Context, festSlug, userID string, req 
 		ev.Slug = cand
 		created, err := s.repo.CreateEvent(ctx, fest, ev, req.Preferences, req.POCMemberIDs, req.SponsorIDs, allowedEmails, req.AllowedRoleIDs)
 		if err == nil {
+			if req.CreateChatChannel {
+				_ = s.repo.EnsureEventChatChannel(ctx, fest.ID, created.ID, created.Slug, created.Name, userID)
+			}
 			return created, nil
 		}
 		if !errors.Is(err, ErrEventSlugTaken) {

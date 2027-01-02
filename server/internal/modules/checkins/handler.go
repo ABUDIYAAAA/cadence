@@ -281,6 +281,78 @@ func (h *Handler) HandleExportGateCSV(w http.ResponseWriter, r *http.Request) {
 	cw.Flush()
 }
 
+func (h *Handler) HandleListGateStaff(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.GetUserID(r.Context())
+	if !ok || userID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	gateID := chi.URLParam(r, "gateId")
+	if _, err := uuid.Parse(gateID); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid gate id")
+		return
+	}
+	staff, err := h.service.ListGateStaff(r.Context(), chi.URLParam(r, "slug"), gateID, userID)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, map[string]any{"staff": staff})
+}
+
+func (h *Handler) HandleAssignGateStaff(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.GetUserID(r.Context())
+	if !ok || userID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	gateID := chi.URLParam(r, "gateId")
+	if _, err := uuid.Parse(gateID); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid gate id")
+		return
+	}
+	var req struct {
+		UserID string `json:"user_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	if _, err := uuid.Parse(req.UserID); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid user id")
+		return
+	}
+	staff, err := h.service.AssignGateStaff(r.Context(), chi.URLParam(r, "slug"), gateID, req.UserID, userID)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, map[string]any{"staff": staff})
+}
+
+func (h *Handler) HandleRemoveGateStaff(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.GetUserID(r.Context())
+	if !ok || userID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	gateID := chi.URLParam(r, "gateId")
+	if _, err := uuid.Parse(gateID); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid gate id")
+		return
+	}
+	targetUserID := chi.URLParam(r, "userId")
+	if _, err := uuid.Parse(targetUserID); err != nil {
+		utils.ErrorJSON(w, http.StatusBadRequest, "invalid user id")
+		return
+	}
+	if err := h.service.RemoveGateStaff(r.Context(), chi.URLParam(r, "slug"), gateID, targetUserID, userID); err != nil {
+		writeError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, map[string]string{"message": "gate staff removed"})
+}
+
 func (h *Handler) HandleReverseRecord(w http.ResponseWriter, r *http.Request) {
 	userID, ok := auth.GetUserID(r.Context())
 	if !ok || userID == "" {

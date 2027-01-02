@@ -130,6 +130,21 @@ func (h *Handler) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 	utils.JSON(w, http.StatusOK, entry)
 }
 
+func (h *Handler) HandleListPendingBudgetItems(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.GetUserID(r.Context())
+	if !ok || userID == "" {
+		utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	sourceType := r.URL.Query().Get("source_type")
+	items, err := h.service.ListPendingBudgetItems(r.Context(), chi.URLParam(r, "slug"), userID, sourceType)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	utils.JSON(w, http.StatusOK, map[string]any{"budget_items": items})
+}
+
 func (h *Handler) HandleReverseBudgetApproval(w http.ResponseWriter, r *http.Request) {
 	userID, ok := auth.GetUserID(r.Context())
 	if !ok || userID == "" {

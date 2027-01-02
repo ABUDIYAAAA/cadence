@@ -23,6 +23,9 @@ func RegisterRoutes(r chi.Router, h *Handler, authMiddleware func(http.Handler) 
 		r.Get("/gates/{gateId}/code", h.HandleGetGateCode)
 		r.Post("/gates/{gateId}/regenerate-code", h.HandleRegenerateGateCode)
 		r.Post("/gates/{gateId}/scan", h.HandleScanTicket)
+		r.Get("/gates/{gateId}/staff", h.HandleListGateStaff)
+		r.Post("/gates/{gateId}/staff", h.HandleAssignGateStaff)
+		r.Delete("/gates/{gateId}/staff/{userId}", h.HandleRemoveGateStaff)
 
 		// Analytics & export
 		r.Get("/analytics", h.HandleFestAnalytics)

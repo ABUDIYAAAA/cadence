@@ -799,6 +799,80 @@ func (r *Repository) HasConfirmedEventRegistration(ctx context.Context, eventID,
 	return ok, nil
 }
 
+// GateStaffMember represents a user explicitly assigned to staff a check-in gate.
+type GateStaffMember struct {
+	GateID     string    `json:"gate_id"`
+	UserID     string    `json:"user_id"`
+	UserName   string    `json:"user_name"`
+	UserEmail  string    `json:"user_email"`
+	AssignedBy *string   `json:"assigned_by,omitempty"`
+	AssignedAt time.Time `json:"assigned_at"`
+}
+
+func (r *Repository) ListGateStaff(ctx context.Context, gateID string) ([]GateStaffMember, error) {
+	rows, err := r.db.Query(ctx, `
+		SELECT s.gate_id::text, s.user_id::text, COALESCE(u.name, ''), COALESCE(u.email, ''),
+		       s.assigned_by::text, s.assigned_at
+		FROM checkin_gate_staff s
+		LEFT JOIN users u ON u.id = s.user_id
+		WHERE s.gate_id = $1::uuid
+		ORDER BY s.assigned_at ASC
+	`, gateID)
+	if err != nil {
+		return nil, fmt.Errorf("list gate staff: %w", err)
+	}
+	defer rows.Close()
+	out := make([]GateStaffMember, 0)
+	for rows.Next() {
+		var m GateStaffMember
+		if err := rows.Scan(&m.GateID, &m.UserID, &m.UserName, &m.UserEmail, &m.AssignedBy, &m.AssignedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (r *Repository) AssignGateStaff(ctx context.Context, gateID, userID, assignedBy string) error {
+	_, err := r.db.Exec(ctx, `
+		INSERT INTO checkin_gate_staff (gate_id, user_id, assigned_by)
+		VALUES ($1::uuid, $2::uuid, NULLIF($3, '')::uuid)
+		ON CONFLICT (gate_id, user_id) DO NOTHING
+	`, gateID, userID, assignedBy)
+	if err != nil {
+		return fmt.Errorf("assign gate staff: %w", err)
+	}
+	return nil
+}
+
+func (r *Repository) RemoveGateStaff(ctx context.Context, gateID, userID string) error {
+	_, err := r.db.Exec(ctx, `
+		DELETE FROM checkin_gate_staff
+		WHERE gate_id = $1::uuid AND user_id = $2::uuid
+	`, gateID, userID)
+	if err != nil {
+		return fmt.Errorf("remove gate staff: %w", err)
+	}
+	return nil
+}
+
+// CanUserScanGate returns true if gateID has no explicit staff assignments (open to all scanners)
+// or if userID is explicitly assigned to gateID.
+func (r *Repository) CanUserScanGate(ctx context.Context, gateID, userID string) (bool, error) {
+	var ok bool
+	err := r.db.QueryRow(ctx, `
+		SELECT NOT EXISTS (
+			SELECT 1 FROM checkin_gate_staff WHERE gate_id = $1::uuid
+		) OR EXISTS (
+			SELECT 1 FROM checkin_gate_staff WHERE gate_id = $1::uuid AND user_id = $2::uuid
+		)
+	`, gateID, userID).Scan(&ok)
+	if err != nil {
+		return false, fmt.Errorf("check gate staff assignment: %w", err)
+	}
+	return ok, nil
+}
+
 // ReverseRecord marks a check-in record as reversed inside a single transaction.
 // When canManage is false, only the original scanner (scanned_by == actorID) may reverse it.
 // If the gate is linked to an event and the user (or their team) has no other active check-in

@@ -327,6 +327,103 @@ func (r *Repository) Delete(ctx context.Context, festID, entryID string) error {
 	return tx.Commit(ctx)
 }
 
+// PendingBudgetItem represents a task or hospitality budget item awaiting finance review.
+type PendingBudgetItem struct {
+	SourceType    string    `json:"source_type"` // "task" | "hospitality"
+	ID            string    `json:"id"`
+	ParentID      string    `json:"parent_id"`
+	ParentTitle   string    `json:"parent_title"`
+	Title         string    `json:"title"`
+	EntryType     string    `json:"entry_type"`
+	Amount        float64   `json:"amount"`
+	Reason        string    `json:"reason"`
+	ProofURL      *string   `json:"proof_url,omitempty"`
+	Status        string    `json:"status"`
+	ReviewComment *string   `json:"review_comment,omitempty"`
+	CreatedBy     *string   `json:"created_by,omitempty"`
+	CreatedByName string    `json:"created_by_name,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
+}
+
+func (r *Repository) ListPendingBudgetItems(ctx context.Context, festID, sourceType string) ([]PendingBudgetItem, error) {
+	st := strings.ToLower(strings.TrimSpace(sourceType))
+	var q string
+	switch st {
+	case "task":
+		q = `
+			SELECT 'task' AS source_type, b.id::text, b.task_id::text AS parent_id, COALESCE(t.title, '') AS parent_title,
+			       b.title, b.entry_type, b.amount::float8, b.reason, b.proof_url, b.status,
+			       b.review_comment, b.created_by::text, COALESCE(u.name, '') AS created_by_name,
+			       b.created_at, b.updated_at
+			FROM task_budget_items b
+			JOIN fest_tasks t ON t.id = b.task_id
+			LEFT JOIN users u ON u.id = b.created_by
+			WHERE b.fest_id = $1::uuid AND b.status IN ('pending_approval', 'needs_revision')
+			ORDER BY b.created_at ASC
+		`
+	case "hospitality":
+		q = `
+			SELECT 'hospitality' AS source_type, b.id::text, b.guest_id::text AS parent_id, COALESCE(g.name, '') AS parent_title,
+			       b.title, b.entry_type, b.amount::float8, b.reason, b.proof_url, b.status,
+			       b.review_comment, b.created_by::text, COALESCE(u.name, '') AS created_by_name,
+			       b.created_at, b.updated_at
+			FROM hospitality_budget_items b
+			JOIN hospitality_guests g ON g.id = b.guest_id
+			LEFT JOIN users u ON u.id = b.created_by
+			WHERE b.fest_id = $1::uuid AND b.status IN ('pending_approval', 'needs_revision')
+			ORDER BY b.created_at ASC
+		`
+	default:
+		q = `
+			SELECT source_type, id, parent_id, parent_title, title, entry_type, amount, reason,
+			       proof_url, status, review_comment, created_by, created_by_name, created_at, updated_at
+			FROM (
+				SELECT 'task' AS source_type, b.id::text AS id, b.task_id::text AS parent_id, COALESCE(t.title, '') AS parent_title,
+				       b.title, b.entry_type, b.amount::float8 AS amount, b.reason, b.proof_url, b.status,
+				       b.review_comment, b.created_by::text AS created_by, COALESCE(u.name, '') AS created_by_name,
+				       b.created_at, b.updated_at
+				FROM task_budget_items b
+				JOIN fest_tasks t ON t.id = b.task_id
+				LEFT JOIN users u ON u.id = b.created_by
+				WHERE b.fest_id = $1::uuid AND b.status IN ('pending_approval', 'needs_revision')
+				UNION ALL
+				SELECT 'hospitality' AS source_type, b.id::text AS id, b.guest_id::text AS parent_id, COALESCE(g.name, '') AS parent_title,
+				       b.title, b.entry_type, b.amount::float8 AS amount, b.reason, b.proof_url, b.status,
+				       b.review_comment, b.created_by::text AS created_by, COALESCE(u.name, '') AS created_by_name,
+				       b.created_at, b.updated_at
+				FROM hospitality_budget_items b
+				JOIN hospitality_guests g ON g.id = b.guest_id
+				LEFT JOIN users u ON u.id = b.created_by
+				WHERE b.fest_id = $1::uuid AND b.status IN ('pending_approval', 'needs_revision')
+			) combined
+			ORDER BY created_at ASC
+		`
+	}
+
+	rows, err := r.db.Query(ctx, q, festID)
+	if err != nil {
+		return nil, fmt.Errorf("list pending budget items: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]PendingBudgetItem, 0)
+	for rows.Next() {
+		var item PendingBudgetItem
+		if err := rows.Scan(
+			&item.SourceType, &item.ID, &item.ParentID, &item.ParentTitle,
+			&item.Title, &item.EntryType, &item.Amount, &item.Reason,
+			&item.ProofURL, &item.Status, &item.ReviewComment,
+			&item.CreatedBy, &item.CreatedByName,
+			&item.CreatedAt, &item.UpdatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan pending budget item: %w", err)
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
 // ReverseBudgetResult describes the budget item(s) reverted by ReverseBudgetApprovalTx.
 type ReverseBudgetResult struct {
 	EntryID               string   `json:"entry_id"`

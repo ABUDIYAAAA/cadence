@@ -610,6 +610,7 @@ func NewApplication(ctx context.Context) (*Application, error) {
 			checkins.RegisterRoutes(r, checkinsHandler, authMiddleware)
 			judging.RegisterRoutes(r, judgingHandler, authMiddleware)
 			hospitality.RegisterRoutes(r, hospHandler, authMiddleware)
+			registerHubRoutes(r, dbPool, festsService, checkinsService, authMiddleware)
 		})
 	})
 

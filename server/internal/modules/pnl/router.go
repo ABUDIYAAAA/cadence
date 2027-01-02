@@ -12,6 +12,7 @@ func RegisterRoutes(r chi.Router, h *Handler, authMiddleware func(http.Handler) 
 		r.Use(authMiddleware)
 
 		r.Get("/summary", h.HandleSummary)
+		r.Get("/pending-budget-items", h.HandleListPendingBudgetItems)
 		r.Get("/", h.HandleList)
 		r.Post("/", h.HandleCreate)
 		r.Get("/{entryId}", h.HandleGet)

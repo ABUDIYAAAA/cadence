@@ -453,10 +453,61 @@ func buildGateCodeResponse(gate *Gate, now time.Time) *GateCodeResponse {
 
 // --- Scanning & Self Check-In ---
 
-func (s *Service) ScanTicket(ctx context.Context, festSlug, gateID, scannerUserID, rawTicket string) (*ScanResult, error) {
-	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, scannerUserID, fests.PermFestCheckinsScan)
+func (s *Service) ListGateStaff(ctx context.Context, festSlug, gateID, actorID string) ([]GateStaffMember, error) {
+	fest, access, err := s.festsSvc.GetFestWithAccess(ctx, festSlug, actorID)
 	if err != nil {
 		return nil, err
+	}
+	if access == nil || (!access.HasPermission(fests.PermFestCheckinsManage) && !access.HasPermission(fests.PermFestCheckinsScan)) {
+		return nil, ErrForbidden
+	}
+	if _, err := s.repo.GetGateByID(ctx, fest.ID, gateID); err != nil {
+		return nil, err
+	}
+	return s.repo.ListGateStaff(ctx, gateID)
+}
+
+func (s *Service) AssignGateStaff(ctx context.Context, festSlug, gateID, targetUserID, actorID string) ([]GateStaffMember, error) {
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, actorID, fests.PermFestCheckinsManage)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.repo.GetGateByID(ctx, fest.ID, gateID); err != nil {
+		return nil, err
+	}
+	if _, err := s.getMemberID(ctx, fest.ID, targetUserID); err != nil {
+		return nil, ErrForbidden
+	}
+	if err := s.repo.AssignGateStaff(ctx, gateID, targetUserID, actorID); err != nil {
+		return nil, err
+	}
+	return s.repo.ListGateStaff(ctx, gateID)
+}
+
+func (s *Service) RemoveGateStaff(ctx context.Context, festSlug, gateID, targetUserID, actorID string) error {
+	fest, _, err := s.festsSvc.Authorize(ctx, festSlug, actorID, fests.PermFestCheckinsManage)
+	if err != nil {
+		return err
+	}
+	if _, err := s.repo.GetGateByID(ctx, fest.ID, gateID); err != nil {
+		return err
+	}
+	return s.repo.RemoveGateStaff(ctx, gateID, targetUserID)
+}
+
+func (s *Service) ScanTicket(ctx context.Context, festSlug, gateID, scannerUserID, rawTicket string) (*ScanResult, error) {
+	fest, access, err := s.festsSvc.Authorize(ctx, festSlug, scannerUserID, fests.PermFestCheckinsScan)
+	if err != nil {
+		return nil, err
+	}
+	if access == nil || !access.HasPermission(fests.PermFestCheckinsManage) {
+		allowed, aErr := s.repo.CanUserScanGate(ctx, gateID, scannerUserID)
+		if aErr != nil {
+			return nil, aErr
+		}
+		if !allowed {
+			return nil, ErrForbidden
+		}
 	}
 	payload, err := s.signer.Verify(rawTicket)
 	if err != nil {

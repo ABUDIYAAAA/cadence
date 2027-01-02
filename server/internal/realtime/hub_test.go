@@ -136,9 +136,9 @@ func TestClientSubscribe_RateLimitAndTopicCapSkipAuthorizer(t *testing.T) {
 	}, nil)
 
 	var authCalls int
-	auth := func(ctx context.Context, userID, topic string) error {
+	auth := func(ctx context.Context, userID, topic string) (string, error) {
 		authCalls++
-		return nil
+		return "", nil
 	}
 
 	c := newClient(hub, nil, "user-rl", "dev-1", auth, nil)
@@ -226,5 +226,51 @@ func TestHubRevokeUserTopicsByPrefix_AndRevokeTopicAll(t *testing.T) {
 	hub.publishLocal("chat:ch-1", []byte(`{"m":5}`))
 	if len(cB.send) != 1 {
 		t.Fatalf("expected user-b NOT to receive message after RevokeTopicAll, got %d", len(cB.send))
+	}
+}
+
+func TestHubRevokeUserFest_IsolatesOtherFests(t *testing.T) {
+	hub := NewHub(HubConfig{MaxConns: 100, MaxConnsPerUser: 3}, nil)
+	ctx := context.Background()
+
+	cA := &Client{hub: hub, userID: "user-a", send: make(chan []byte, 16), closed: make(chan struct{}), topics: make(map[string]struct{})}
+	cB := &Client{hub: hub, userID: "user-b", send: make(chan []byte, 16), closed: make(chan struct{}), topics: make(map[string]struct{})}
+	if err := hub.Register(cA); err != nil {
+		t.Fatal(err)
+	}
+	if err := hub.Register(cB); err != nil {
+		t.Fatal(err)
+	}
+
+	// user-a is subscribed to fest-1, fest-2, and personal user: topic.
+	_, _ = hub.SubscribeWithFest(cA, "fest:fest-1", "fest-1")
+	_, _ = hub.SubscribeWithFest(cA, "chat:f1-ch", "fest-1")
+	_, _ = hub.SubscribeWithFest(cA, "event:f1-ev", "fest-1")
+	_, _ = hub.SubscribeWithFest(cA, "fest:fest-2", "fest-2")
+	_, _ = hub.SubscribeWithFest(cA, "chat:f2-ch", "fest-2")
+	_, _ = hub.SubscribeWithFest(cA, "event:f2-ev", "fest-2")
+	_, _ = hub.SubscribeWithFest(cA, "user:user-a", "")
+
+	// user-b is also subscribed to fest-1 chat.
+	_, _ = hub.SubscribeWithFest(cB, "chat:f1-ch", "fest-1")
+
+	// Revoke ONLY fest-1 for user-a.
+	hub.RevokeUserFest(ctx, "user-a", "fest-1")
+
+	hub.publishLocal("fest:fest-1", []byte(`{"f":1}`))
+	hub.publishLocal("chat:f1-ch", []byte(`{"c":1}`))
+	hub.publishLocal("event:f1-ev", []byte(`{"e":1}`))
+	hub.publishLocal("fest:fest-2", []byte(`{"f":2}`))
+	hub.publishLocal("chat:f2-ch", []byte(`{"c":2}`))
+	hub.publishLocal("event:f2-ev", []byte(`{"e":2}`))
+	hub.publishLocal("user:user-a", []byte(`{"u":1}`))
+
+	// user-a must still receive fest-2 (3 topics) + user:user-a (1 topic) = 4 messages, and NONE from fest-1.
+	if len(cA.send) != 4 {
+		t.Fatalf("expected user-a to receive 4 messages (fest-2 + user topic), got %d", len(cA.send))
+	}
+	// user-b must still receive fest-1 chat.
+	if len(cB.send) != 1 {
+		t.Fatalf("expected user-b to still receive fest-1 chat (1 msg), got %d", len(cB.send))
 	}
 }

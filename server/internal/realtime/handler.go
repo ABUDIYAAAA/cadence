@@ -18,8 +18,10 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// TopicAuthorizer validates whether userID may subscribe to topic.
-type TopicAuthorizer func(ctx context.Context, userID, topic string) error
+// TopicAuthorizer validates whether userID may subscribe to topic and returns the
+// owning festID (empty for non-fest topics like user:<id>) so fest-scoped revocations
+// never drop active WebSocket subscriptions in other fests.
+type TopicAuthorizer func(ctx context.Context, userID, topic string) (festID string, err error)
 
 // Handler serves POST /ws/ticket and GET /ws.
 type Handler struct {

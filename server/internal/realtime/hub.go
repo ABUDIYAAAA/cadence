@@ -40,6 +40,7 @@ type Hub struct {
 	clients         map[*Client]struct{}
 	byUser          map[string][]*Client
 	topics          map[string]map[*Client]struct{}
+	topicFest       map[string]string
 	presenceTimers  map[string]*time.Timer
 }
 
@@ -74,6 +75,7 @@ func NewHub(cfg HubConfig, broker Broker) *Hub {
 		clients:        make(map[*Client]struct{}),
 		byUser:         make(map[string][]*Client),
 		topics:         make(map[string]map[*Client]struct{}),
+		topicFest:      make(map[string]string),
 		presenceTimers: make(map[string]*time.Timer),
 	}
 }
@@ -82,6 +84,7 @@ const (
 	controlTopic              = "__control__"
 	controlActionRevoke       = "revoke_topic"
 	controlActionRevokePrefix = "revoke_topic_prefix"
+	controlActionRevokeFest   = "revoke_fest"
 	controlActionRevokeAll    = "revoke_topic_all"
 	controlActionDisconn      = "disconnect_user"
 )
@@ -90,6 +93,7 @@ type controlMessage struct {
 	Action string `json:"action"`
 	UserID string `json:"user_id"`
 	Topic  string `json:"topic,omitempty"`
+	FestID string `json:"fest_id,omitempty"`
 }
 
 // StartBroker starts listening for cross-node Pub/Sub messages until ctx is cancelled.
@@ -113,6 +117,8 @@ func (h *Hub) handleControlMessage(payload []byte) {
 		h.revokeUserTopicLocal(msg.UserID, msg.Topic)
 	case controlActionRevokePrefix:
 		h.revokeUserTopicsByPrefixLocal(msg.UserID, msg.Topic)
+	case controlActionRevokeFest:
+		h.revokeUserFestLocal(msg.UserID, msg.FestID)
 	case controlActionRevokeAll:
 		h.revokeTopicAllLocal(msg.Topic)
 	case controlActionDisconn:
@@ -150,12 +156,57 @@ func (h *Hub) revokeUserTopicLocal(userID, topic string) {
 		}
 		if members != nil && len(members) == 0 {
 			delete(h.topics, topic)
+			delete(h.topicFest, topic)
 		}
 	}
 	h.mu.Unlock()
 
 	if removed && strings.HasPrefix(topic, "fest:") {
 		h.schedulePresenceBroadcast(topic)
+	}
+}
+
+// RevokeUserFest immediately unsubscribes all of userID's active connections from every
+// topic tagged with festID, leaving subscriptions for other fests untouched.
+func (h *Hub) RevokeUserFest(ctx context.Context, userID, festID string) {
+	if userID == "" || festID == "" {
+		return
+	}
+	h.revokeUserFestLocal(userID, festID)
+	if h.broker != nil {
+		if raw, err := json.Marshal(controlMessage{Action: controlActionRevokeFest, UserID: userID, FestID: festID}); err == nil {
+			_ = h.broker.Publish(ctx, controlTopic, raw)
+		}
+	}
+}
+
+func (h *Hub) revokeUserFestLocal(userID, festID string) {
+	var affectedFestTopics []string
+	h.mu.Lock()
+	if userConns := h.byUser[userID]; len(userConns) > 0 {
+		for _, c := range userConns {
+			for topic := range c.topics {
+				if h.topicFest[topic] != festID {
+					continue
+				}
+				delete(c.topics, topic)
+				if members := h.topics[topic]; members != nil {
+					delete(members, c)
+					if len(members) == 0 {
+						delete(h.topics, topic)
+						delete(h.topicFest, topic)
+					}
+				}
+				if strings.HasPrefix(topic, "fest:") {
+					affectedFestTopics = append(affectedFestTopics, topic)
+				}
+			}
+		}
+	}
+	h.mu.Unlock()
+
+	for _, t := range affectedFestTopics {
+		h.schedulePresenceBroadcast(t)
 	}
 }
 
@@ -382,6 +433,12 @@ func (h *Hub) CanSubscribe(c *Client, topic string) (alreadySubscribed bool, all
 
 // Subscribe adds a client to a topic and triggers a debounced presence update for fest topics.
 func (h *Hub) Subscribe(c *Client, topic string) (onlineCount int, err error) {
+	return h.SubscribeWithFest(c, topic, "")
+}
+
+// SubscribeWithFest adds a client to a topic tagged with its owning festID so
+// RevokeUserFest can precisely revoke only that fest's subscriptions.
+func (h *Hub) SubscribeWithFest(c *Client, topic, festID string) (onlineCount int, err error) {
 	h.mu.Lock()
 	if _, exists := h.clients[c]; !exists {
 		h.mu.Unlock()
@@ -399,6 +456,9 @@ func (h *Hub) Subscribe(c *Client, topic string) (onlineCount int, err error) {
 	}
 	members[c] = struct{}{}
 	c.topics[topic] = struct{}{}
+	if festID != "" {
+		h.topicFest[topic] = festID
+	}
 	if strings.HasPrefix(topic, "fest:") {
 		onlineCount = h.uniqueUserCountLocked(topic)
 	}

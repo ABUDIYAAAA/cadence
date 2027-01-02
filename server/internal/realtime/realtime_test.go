@@ -65,11 +65,11 @@ func TestHandler_OriginAndDeviceEnforcementAndPresence(t *testing.T) {
 	defer hub.Shutdown(context.Background())
 
 	tickets := realtime.NewMemoryTicketStore()
-	authorizer := func(_ context.Context, userID, topic string) error {
+	authorizer := func(_ context.Context, userID, topic string) (string, error) {
 		if topic == "fest:allowed" && (userID == "user-1" || userID == "user-2") {
-			return nil
+			return "allowed", nil
 		}
-		return errors.New("forbidden")
+		return "", errors.New("forbidden")
 	}
 
 	h := realtime.NewHandler(hub, tickets, 30*time.Second, "http://localhost:3000", authorizer, nil)

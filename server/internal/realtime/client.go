@@ -205,16 +205,18 @@ func (c *Client) handleInbound(env Envelope) {
 			c.sendError(env.ID, "topic_limit", "maximum topic subscriptions per connection reached")
 			return
 		}
+		var festID string
 		if !already && c.authorizer != nil {
 			authCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			err := c.authorizer(authCtx, c.userID, env.Topic)
+			var err error
+			festID, err = c.authorizer(authCtx, c.userID, env.Topic)
 			cancel()
 			if err != nil {
 				c.sendError(env.ID, "forbidden", "not authorized for topic")
 				return
 			}
 		}
-		onlineCount, err := c.hub.Subscribe(c, env.Topic)
+		onlineCount, err := c.hub.SubscribeWithFest(c, env.Topic, festID)
 		if err != nil {
 			c.sendError(env.ID, "topic_limit", "maximum topic subscriptions per connection reached")
 			return

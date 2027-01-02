@@ -296,46 +296,54 @@ func NewApplication(ctx context.Context) (*Application, error) {
 		WithAudience(festsRepo, eventsRepo).
 		WithOutbox(outboxWriter)
 
-	wsAuthorizer := func(authCtx context.Context, userID, topic string) error {
+	wsAuthorizer := func(authCtx context.Context, userID, topic string) (string, error) {
 		prefix, id, ok := realtime.ParseTopic(topic)
 		if !ok {
-			return fmt.Errorf("invalid topic")
+			return "", fmt.Errorf("invalid topic")
 		}
 		switch prefix {
 		case "user":
 			if id != userID {
-				return fmt.Errorf("forbidden user topic")
+				return "", fmt.Errorf("forbidden user topic")
 			}
-			return nil
+			return "", nil
 		case "fest":
 			if _, err := uuid.Parse(id); err != nil {
-				return fmt.Errorf("invalid fest topic id")
+				return "", fmt.Errorf("invalid fest topic id")
 			}
 			isMember, err := festsRepo.IsMemberUser(authCtx, id, userID)
 			if err != nil || !isMember {
-				return fmt.Errorf("forbidden fest topic")
+				return "", fmt.Errorf("forbidden fest topic")
 			}
-			return nil
+			return id, nil
 		case "event":
 			if _, err := uuid.Parse(id); err != nil {
-				return fmt.Errorf("invalid event topic id")
+				return "", fmt.Errorf("invalid event topic id")
 			}
 			canView, err := eventsService.CanUserViewEvent(authCtx, id, userID)
 			if err != nil || !canView {
-				return fmt.Errorf("forbidden event topic")
+				return "", fmt.Errorf("forbidden event topic")
 			}
-			return nil
+			var festID string
+			if err := dbPool.QueryRow(authCtx, `SELECT fest_id::text FROM events WHERE id = $1::uuid`, id).Scan(&festID); err != nil {
+				return "", fmt.Errorf("resolve event fest id")
+			}
+			return festID, nil
 		case "chat":
 			if _, err := uuid.Parse(id); err != nil {
-				return fmt.Errorf("invalid chat topic id")
+				return "", fmt.Errorf("invalid chat topic id")
 			}
 			canRead, err := chatRepo.CanReadChannel(authCtx, id, userID)
 			if err != nil || !canRead {
-				return fmt.Errorf("forbidden chat topic")
+				return "", fmt.Errorf("forbidden chat topic")
 			}
-			return nil
+			var festID string
+			if err := dbPool.QueryRow(authCtx, `SELECT fest_id::text FROM chat_channels WHERE id = $1::uuid`, id).Scan(&festID); err != nil {
+				return "", fmt.Errorf("resolve chat channel fest id")
+			}
+			return festID, nil
 		default:
-			return fmt.Errorf("unsupported topic prefix")
+			return "", fmt.Errorf("unsupported topic prefix")
 		}
 	}
 
@@ -376,17 +384,20 @@ func NewApplication(ctx context.Context) (*Application, error) {
 	authService.WithUserDisconnectHook(wsHub.DisconnectUser)
 	festsService.WithMemberRemovedHook(func(revokeCtx context.Context, festID, userID string) {
 		chatRepo.InvalidateAllUserPermCache(revokeCtx, userID)
-		wsHub.RevokeUserTopic(revokeCtx, userID, "fest:"+festID)
-		wsHub.RevokeUserTopicsByPrefix(revokeCtx, userID, "chat:")
-		wsHub.RevokeUserTopicsByPrefix(revokeCtx, userID, "event:")
+		wsHub.RevokeUserFest(revokeCtx, userID, festID)
 	})
 	festsService.WithMemberAccessChangedHook(func(revokeCtx context.Context, festID, userID string) {
 		chatRepo.InvalidateAllUserPermCache(revokeCtx, userID)
-		wsHub.RevokeUserTopicsByPrefix(revokeCtx, userID, "chat:")
+		wsHub.RevokeUserFest(revokeCtx, userID, festID)
 	})
 	eventsService.WithAccessChangedHook(func(revokeCtx context.Context, eventID, userID string) {
 		chatRepo.InvalidateAllUserPermCache(revokeCtx, userID)
-		wsHub.RevokeUserTopicsByPrefix(revokeCtx, userID, "chat:")
+		var festID string
+		if err := dbPool.QueryRow(revokeCtx, `SELECT fest_id::text FROM events WHERE id = $1::uuid`, eventID).Scan(&festID); err == nil && festID != "" {
+			wsHub.RevokeUserFest(revokeCtx, userID, festID)
+			return
+		}
+		wsHub.RevokeUserTopic(revokeCtx, userID, "event:"+eventID)
 	})
 	eventsService.WithChannelArchivedHook(func(revokeCtx context.Context, channelID string) {
 		wsHub.RevokeTopicAll(revokeCtx, "chat:"+channelID)

@@ -100,6 +100,21 @@ func (r *Repository) ListByUser(ctx context.Context, userID string, unreadOnly b
 	return out, unreadCount, rows.Err()
 }
 
+// CountUnreadForFest returns the number of unread notifications for userID scoped to festID
+// (including global notifications with NULL fest_id).
+func (r *Repository) CountUnreadForFest(ctx context.Context, userID, festID string) (int, error) {
+	var count int
+	if err := r.db.QueryRow(ctx, `
+		SELECT COUNT(*)::int
+		FROM notifications
+		WHERE user_id = $1::uuid AND read_at IS NULL
+		  AND (fest_id = $2::uuid OR fest_id IS NULL)
+	`, userID, festID).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count unread notifications for fest: %w", err)
+	}
+	return count, nil
+}
+
 func (r *Repository) MarkRead(ctx context.Context, userID, notificationID string) error {
 	ct, err := r.db.Exec(ctx, `
 		UPDATE notifications

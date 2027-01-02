@@ -1,19 +1,44 @@
 package bootstrap
 
 import (
+	"errors"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 
+	auditMod "devclubxnst.com/cadence/internal/modules/audit"
 	"devclubxnst.com/cadence/internal/modules/auth"
+	"devclubxnst.com/cadence/internal/modules/chat"
 	"devclubxnst.com/cadence/internal/modules/checkins"
+	"devclubxnst.com/cadence/internal/modules/events"
 	"devclubxnst.com/cadence/internal/modules/fests"
+	"devclubxnst.com/cadence/internal/modules/hospitality"
+	"devclubxnst.com/cadence/internal/modules/judging"
+	"devclubxnst.com/cadence/internal/modules/notifications"
+	"devclubxnst.com/cadence/internal/modules/tasks"
 	"devclubxnst.com/cadence/pkg/utils"
 )
+
+// hubDeps groups typed module repositories and services used by the fest hub endpoints.
+// Every query stays owned by its module so schema and authorization remain single-source-of-truth.
+type hubDeps struct {
+	festsService    *fests.Service
+	festsRepo       *fests.Repository
+	eventsRepo      *events.Repository
+	tasksRepo       *tasks.Repository
+	judgingRepo     *judging.Repository
+	checkinsRepo    *checkins.Repository
+	checkinsService *checkins.Service
+	hospRepo        *hospitality.Repository
+	notifRepo       *notifications.Repository
+	chatService     *chat.Service
+	auditRepo       *auditMod.Repository
+	logger          *slog.Logger
+}
 
 type dashboardFestSummary struct {
 	ID     string `json:"id"`
@@ -122,11 +147,28 @@ type pendingApprovalsResponse struct {
 	Counts                 pendingApprovalsCounts `json:"counts"`
 }
 
+func (d hubDeps) logAndInternalError(w http.ResponseWriter, endpoint string, err error, attrs ...any) {
+	if d.logger != nil {
+		args := append([]any{slog.String("endpoint", endpoint), slog.Any("error", err)}, attrs...)
+		d.logger.Error("hub endpoint failed", args...)
+	}
+	utils.ErrorJSON(w, http.StatusInternalServerError, "internal server error")
+}
+
+func (d hubDeps) writeFestErr(w http.ResponseWriter, endpoint string, err error, attrs ...any) {
+	switch {
+	case errors.Is(err, fests.ErrFestNotFound):
+		utils.ErrorJSON(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, fests.ErrForbidden):
+		utils.ErrorJSON(w, http.StatusForbidden, fests.ErrForbidden.Error())
+	default:
+		d.logAndInternalError(w, endpoint, err, attrs...)
+	}
+}
+
 func registerHubRoutes(
 	r chi.Router,
-	dbPool *pgxpool.Pool,
-	festsService *fests.Service,
-	checkinsService *checkins.Service,
+	deps hubDeps,
 	authMiddleware func(http.Handler) http.Handler,
 ) {
 	r.Group(func(r chi.Router) {
@@ -141,9 +183,9 @@ func registerHubRoutes(
 				return
 			}
 			slug := chi.URLParam(req, "slug")
-			fest, access, err := festsService.GetFestWithAccess(ctx, slug, userID)
+			fest, access, err := deps.festsService.GetFestWithAccess(ctx, slug, userID)
 			if err != nil {
-				utils.ErrorJSON(w, http.StatusNotFound, err.Error())
+				deps.writeFestErr(w, "me_dashboard", err, slog.String("fest_slug", slug), slog.String("user_id", userID))
 				return
 			}
 			if access == nil || !fests.CanViewFest(fest, access) {
@@ -164,106 +206,93 @@ func registerHubRoutes(
 				JudgingPanels: []dashboardJudgingPanel{},
 			}
 
-			_ = dbPool.QueryRow(ctx, `
-				SELECT COUNT(*)::int
-				FROM notifications
-				WHERE user_id = $1::uuid AND read_at IS NULL
-				  AND (fest_id = $2::uuid OR fest_id IS NULL)
-			`, userID, fest.ID).Scan(&resp.UnreadNotifications)
+			unread, err := deps.notifRepo.CountUnreadForFest(ctx, userID, fest.ID)
+			if err != nil {
+				deps.logAndInternalError(w, "me_dashboard", err, slog.String("fest_id", fest.ID), slog.String("user_id", userID))
+				return
+			}
+			resp.UnreadNotifications = unread
 
-			if checkinsService != nil {
-				if ticket, tErr := checkinsService.GetMyTicket(ctx, fest.Slug, userID); tErr == nil {
+			if deps.checkinsService != nil {
+				ticket, tErr := deps.checkinsService.GetMyTicket(ctx, fest.Slug, userID)
+				if tErr != nil && !errors.Is(tErr, checkins.ErrForbidden) && !errors.Is(tErr, fests.ErrForbidden) {
+					deps.logAndInternalError(w, "me_dashboard", tErr, slog.String("fest_id", fest.ID), slog.String("user_id", userID))
+					return
+				}
+				if tErr == nil {
 					resp.Ticket = ticket
 				}
 			}
 
-			if rows, rErr := dbPool.Query(ctx, `
-				SELECT er.id::text, er.event_id::text, e.slug, e.name,
-				       er.team_id::text, COALESCE(t.name, er.team_name_snapshot),
-				       er.status, er.attended, er.attended_at
-				FROM event_registrations er
-				JOIN events e ON e.id = er.event_id
-				LEFT JOIN event_teams t ON t.id = er.team_id
-				WHERE e.fest_id = $1::uuid
-				  AND (
-				      er.user_id = $2::uuid
-				      OR er.team_id IN (SELECT team_id FROM event_team_members WHERE user_id = $2::uuid)
-				  )
-				ORDER BY er.created_at DESC
-			`, fest.ID, userID); rErr == nil {
-				for rows.Next() {
-					var item dashboardRegistration
-					if sErr := rows.Scan(
-						&item.ID, &item.EventID, &item.EventSlug, &item.EventName,
-						&item.TeamID, &item.TeamName,
-						&item.Status, &item.Attended, &item.AttendedAt,
-					); sErr == nil {
-						resp.Registrations = append(resp.Registrations, item)
-					}
-				}
-				rows.Close()
+			regs, err := deps.eventsRepo.ListUserDashboardRegistrations(ctx, fest.ID, userID)
+			if err != nil {
+				deps.logAndInternalError(w, "me_dashboard", err, slog.String("fest_id", fest.ID), slog.String("user_id", userID))
+				return
+			}
+			for _, item := range regs {
+				resp.Registrations = append(resp.Registrations, dashboardRegistration{
+					ID:         item.ID,
+					EventID:    item.EventID,
+					EventSlug:  item.EventSlug,
+					EventName:  item.EventName,
+					TeamID:     item.TeamID,
+					TeamName:   item.TeamName,
+					Status:     item.Status,
+					Attended:   item.Attended,
+					AttendedAt: item.AttendedAt,
+				})
 			}
 
-			if rows, rErr := dbPool.Query(ctx, `
-				SELECT t.id::text, t.event_id::text, e.slug, e.name,
-				       t.name, t.join_code, (t.leader_id = $2::uuid) AS is_leader, t.is_locked
-				FROM event_teams t
-				JOIN events e ON e.id = t.event_id
-				JOIN event_team_members tm ON tm.team_id = t.id
-				WHERE e.fest_id = $1::uuid AND tm.user_id = $2::uuid
-				ORDER BY t.created_at DESC
-			`, fest.ID, userID); rErr == nil {
-				for rows.Next() {
-					var item dashboardTeam
-					if sErr := rows.Scan(
-						&item.ID, &item.EventID, &item.EventSlug, &item.EventName,
-						&item.Name, &item.JoinCode, &item.IsLeader, &item.IsLocked,
-					); sErr == nil {
-						resp.Teams = append(resp.Teams, item)
-					}
-				}
-				rows.Close()
+			teams, err := deps.eventsRepo.ListUserDashboardTeams(ctx, fest.ID, userID)
+			if err != nil {
+				deps.logAndInternalError(w, "me_dashboard", err, slog.String("fest_id", fest.ID), slog.String("user_id", userID))
+				return
+			}
+			for _, item := range teams {
+				resp.Teams = append(resp.Teams, dashboardTeam{
+					ID:        item.ID,
+					EventID:   item.EventID,
+					EventSlug: item.EventSlug,
+					EventName: item.EventName,
+					Name:      item.Name,
+					JoinCode:  item.JoinCode,
+					IsLeader:  item.IsLeader,
+					IsLocked:  item.IsLocked,
+				})
 			}
 
-			if rows, rErr := dbPool.Query(ctx, `
-				SELECT tk.id::text, tk.title, tk.status, tk.priority, tk.deadline
-				FROM fest_tasks tk
-				JOIN fest_task_assignees ta ON ta.task_id = tk.id
-				JOIN fest_members fm ON fm.id = ta.member_id
-				WHERE tk.fest_id = $1::uuid AND fm.user_id = $2::uuid
-				ORDER BY tk.deadline ASC NULLS LAST, tk.created_at DESC
-			`, fest.ID, userID); rErr == nil {
-				for rows.Next() {
-					var item dashboardTask
-					if sErr := rows.Scan(&item.ID, &item.Title, &item.Status, &item.Priority, &item.Deadline); sErr == nil {
-						resp.AssignedTasks = append(resp.AssignedTasks, item)
-					}
-				}
-				rows.Close()
+			assignedTasks, err := deps.tasksRepo.ListUserDashboardTasks(ctx, fest.ID, userID)
+			if err != nil {
+				deps.logAndInternalError(w, "me_dashboard", err, slog.String("fest_id", fest.ID), slog.String("user_id", userID))
+				return
+			}
+			for _, item := range assignedTasks {
+				resp.AssignedTasks = append(resp.AssignedTasks, dashboardTask{
+					ID:       item.ID,
+					Title:    item.Title,
+					Status:   item.Status,
+					Priority: item.Priority,
+					Deadline: item.Deadline,
+				})
 			}
 
 			if access.HasPermission(fests.PermFestJudgingScore) {
-				if rows, rErr := dbPool.Query(ctx, `
-					SELECT p.id::text, p.name, p.venue, rd.id::text, rd.name,
-					       e.id::text, e.slug, e.name
-					FROM judging_panel_judges pj
-					JOIN judging_panels p ON p.id = pj.panel_id
-					JOIN event_judging_rounds rd ON rd.id = p.round_id
-					JOIN events e ON e.id = rd.event_id
-					WHERE e.fest_id = $1::uuid AND pj.user_id = $2::uuid AND rd.status <> 'draft'
-					ORDER BY rd.round_order ASC, p.name ASC
-				`, fest.ID, userID); rErr == nil {
-					for rows.Next() {
-						var item dashboardJudgingPanel
-						if sErr := rows.Scan(
-							&item.PanelID, &item.PanelName, &item.Venue,
-							&item.RoundID, &item.RoundName,
-							&item.EventID, &item.EventSlug, &item.EventName,
-						); sErr == nil {
-							resp.JudgingPanels = append(resp.JudgingPanels, item)
-						}
-					}
-					rows.Close()
+				panels, err := deps.judgingRepo.ListUserDashboardPanels(ctx, fest.ID, userID)
+				if err != nil {
+					deps.logAndInternalError(w, "me_dashboard", err, slog.String("fest_id", fest.ID), slog.String("user_id", userID))
+					return
+				}
+				for _, item := range panels {
+					resp.JudgingPanels = append(resp.JudgingPanels, dashboardJudgingPanel{
+						PanelID:   item.PanelID,
+						PanelName: item.PanelName,
+						Venue:     item.Venue,
+						RoundID:   item.RoundID,
+						RoundName: item.RoundName,
+						EventID:   item.EventID,
+						EventSlug: item.EventSlug,
+						EventName: item.EventName,
+					})
 				}
 			}
 
@@ -279,12 +308,12 @@ func registerHubRoutes(
 				return
 			}
 			slug := chi.URLParam(req, "slug")
-			fest, access, err := festsService.GetFestWithAccess(ctx, slug, userID)
+			fest, access, err := deps.festsService.GetFestWithAccess(ctx, slug, userID)
 			if err != nil {
-				utils.ErrorJSON(w, http.StatusNotFound, err.Error())
+				deps.writeFestErr(w, "approvals_pending", err, slog.String("fest_slug", slug), slog.String("user_id", userID))
 				return
 			}
-			if access == nil {
+			if access == nil || !fests.CanViewFest(fest, access) {
 				utils.ErrorJSON(w, http.StatusForbidden, fests.ErrForbidden.Error())
 				return
 			}
@@ -306,93 +335,103 @@ func registerHubRoutes(
 			}
 
 			if canEvents {
-				if rows, rErr := dbPool.Query(ctx, `
-					SELECT id::text, name, slug, status, publish_requested_by::text, COALESCE(publish_requested_at, created_at)
-					FROM events
-					WHERE fest_id = $1::uuid AND status = 'pending_approval'
-					ORDER BY COALESCE(publish_requested_at, created_at) ASC
-				`, fest.ID); rErr == nil {
-					for rows.Next() {
-						var it pendingApprovalItem
-						it.Kind = "event_publish"
-						if sErr := rows.Scan(&it.ID, &it.Title, &it.Subtitle, &it.Status, &it.RequestedBy, &it.CreatedAt); sErr == nil {
-							resp.Events = append(resp.Events, it)
-						}
-					}
-					rows.Close()
+				evApprovals, err := deps.eventsRepo.ListPendingEventApprovals(ctx, fest.ID)
+				if err != nil {
+					deps.logAndInternalError(w, "approvals_pending", err, slog.String("fest_id", fest.ID))
+					return
+				}
+				for _, it := range evApprovals {
+					resp.Events = append(resp.Events, pendingApprovalItem{
+						ID:          it.ID,
+						Kind:        "event_publish",
+						Title:       it.Name,
+						Subtitle:    it.Slug,
+						Status:      it.Status,
+						RequestedBy: it.RequestedBy,
+						CreatedAt:   it.CreatedAt,
+					})
 				}
 
-				if rows, rErr := dbPool.Query(ctx, `
-					SELECT a.id::text, a.title, e.name, a.event_id::text, a.status, a.created_by::text, a.created_at
-					FROM event_announcements a
-					JOIN events e ON e.id = a.event_id
-					WHERE e.fest_id = $1::uuid AND a.status = 'pending_approval'
-					ORDER BY a.created_at ASC
-				`, fest.ID); rErr == nil {
-					for rows.Next() {
-						var it pendingApprovalItem
-						it.Kind = "event_announcement"
-						if sErr := rows.Scan(&it.ID, &it.Title, &it.Subtitle, &it.ParentID, &it.Status, &it.RequestedBy, &it.CreatedAt); sErr == nil {
-							resp.EventAnnouncements = append(resp.EventAnnouncements, it)
-						}
-					}
-					rows.Close()
+				evAnnApprovals, err := deps.eventsRepo.ListPendingAnnouncementApprovals(ctx, fest.ID)
+				if err != nil {
+					deps.logAndInternalError(w, "approvals_pending", err, slog.String("fest_id", fest.ID))
+					return
+				}
+				for _, it := range evAnnApprovals {
+					parentID := it.EventID
+					resp.EventAnnouncements = append(resp.EventAnnouncements, pendingApprovalItem{
+						ID:          it.ID,
+						Kind:        "event_announcement",
+						Title:       it.Title,
+						Subtitle:    it.EventName,
+						ParentID:    &parentID,
+						Status:      it.Status,
+						RequestedBy: it.RequestedBy,
+						CreatedAt:   it.CreatedAt,
+					})
 				}
 			}
 
 			if canFestAnn {
-				if rows, rErr := dbPool.Query(ctx, `
-					SELECT id::text, title, category, status, created_by::text, created_at
-					FROM fest_announcements
-					WHERE fest_id = $1::uuid AND status = 'pending_approval'
-					ORDER BY created_at ASC
-				`, fest.ID); rErr == nil {
-					for rows.Next() {
-						var it pendingApprovalItem
-						it.Kind = "fest_announcement"
-						if sErr := rows.Scan(&it.ID, &it.Title, &it.Subtitle, &it.Status, &it.RequestedBy, &it.CreatedAt); sErr == nil {
-							resp.FestAnnouncements = append(resp.FestAnnouncements, it)
-						}
-					}
-					rows.Close()
+				festAnnApprovals, err := deps.festsRepo.ListPendingAnnouncementApprovals(ctx, fest.ID)
+				if err != nil {
+					deps.logAndInternalError(w, "approvals_pending", err, slog.String("fest_id", fest.ID))
+					return
+				}
+				for _, it := range festAnnApprovals {
+					resp.FestAnnouncements = append(resp.FestAnnouncements, pendingApprovalItem{
+						ID:          it.ID,
+						Kind:        "fest_announcement",
+						Title:       it.Title,
+						Subtitle:    it.Category,
+						Status:      it.Status,
+						RequestedBy: it.RequestedBy,
+						CreatedAt:   it.CreatedAt,
+					})
 				}
 			}
 
 			if canPnL {
-				if rows, rErr := dbPool.Query(ctx, `
-					SELECT b.id::text, b.title, COALESCE(t.title, ''), b.task_id::text,
-					       b.amount::float8, b.status, b.created_by::text, b.created_at
-					FROM task_budget_items b
-					JOIN fest_tasks t ON t.id = b.task_id
-					WHERE b.fest_id = $1::uuid AND b.status IN ('pending_approval', 'needs_revision')
-					ORDER BY b.created_at ASC
-				`, fest.ID); rErr == nil {
-					for rows.Next() {
-						var it pendingApprovalItem
-						it.Kind = "task_budget_item"
-						if sErr := rows.Scan(&it.ID, &it.Title, &it.Subtitle, &it.ParentID, &it.Amount, &it.Status, &it.RequestedBy, &it.CreatedAt); sErr == nil {
-							resp.TaskBudgetItems = append(resp.TaskBudgetItems, it)
-						}
-					}
-					rows.Close()
+				taskBudgets, err := deps.tasksRepo.ListPendingBudgetApprovals(ctx, fest.ID)
+				if err != nil {
+					deps.logAndInternalError(w, "approvals_pending", err, slog.String("fest_id", fest.ID))
+					return
+				}
+				for _, it := range taskBudgets {
+					parentID := it.TaskID
+					amt := it.Amount
+					resp.TaskBudgetItems = append(resp.TaskBudgetItems, pendingApprovalItem{
+						ID:          it.ID,
+						Kind:        "task_budget_item",
+						Title:       it.Title,
+						Subtitle:    it.TaskTitle,
+						ParentID:    &parentID,
+						Amount:      &amt,
+						Status:      it.Status,
+						RequestedBy: it.RequestedBy,
+						CreatedAt:   it.CreatedAt,
+					})
 				}
 
-				if rows, rErr := dbPool.Query(ctx, `
-					SELECT b.id::text, b.title, COALESCE(g.name, ''), b.guest_id::text,
-					       b.amount::float8, b.status, b.created_by::text, b.created_at
-					FROM hospitality_budget_items b
-					JOIN hospitality_guests g ON g.id = b.guest_id
-					WHERE b.fest_id = $1::uuid AND b.status IN ('pending_approval', 'needs_revision')
-					ORDER BY b.created_at ASC
-				`, fest.ID); rErr == nil {
-					for rows.Next() {
-						var it pendingApprovalItem
-						it.Kind = "hospitality_budget_item"
-						if sErr := rows.Scan(&it.ID, &it.Title, &it.Subtitle, &it.ParentID, &it.Amount, &it.Status, &it.RequestedBy, &it.CreatedAt); sErr == nil {
-							resp.HospitalityBudgetItems = append(resp.HospitalityBudgetItems, it)
-						}
-					}
-					rows.Close()
+				hospBudgets, err := deps.hospRepo.ListPendingBudgetApprovals(ctx, fest.ID)
+				if err != nil {
+					deps.logAndInternalError(w, "approvals_pending", err, slog.String("fest_id", fest.ID))
+					return
+				}
+				for _, it := range hospBudgets {
+					parentID := it.GuestID
+					amt := it.Amount
+					resp.HospitalityBudgetItems = append(resp.HospitalityBudgetItems, pendingApprovalItem{
+						ID:          it.ID,
+						Kind:        "hospitality_budget_item",
+						Title:       it.Title,
+						Subtitle:    it.GuestName,
+						ParentID:    &parentID,
+						Amount:      &amt,
+						Status:      it.Status,
+						RequestedBy: it.RequestedBy,
+						CreatedAt:   it.CreatedAt,
+					})
 				}
 			}
 
@@ -422,89 +461,68 @@ func registerHubRoutes(
 			}
 			slug := chi.URLParam(req, "slug")
 			eventSlug := strings.ToLower(strings.TrimSpace(chi.URLParam(req, "eventSlug")))
-			fest, access, err := festsService.GetFestWithAccess(ctx, slug, userID)
+			fest, access, err := deps.festsService.GetFestWithAccess(ctx, slug, userID)
 			if err != nil {
-				utils.ErrorJSON(w, http.StatusNotFound, err.Error())
+				deps.writeFestErr(w, "event_readiness", err, slog.String("fest_slug", slug), slog.String("user_id", userID))
 				return
 			}
-			if access == nil {
+			if access == nil || !fests.CanViewFest(fest, access) {
 				utils.ErrorJSON(w, http.StatusForbidden, fests.ErrForbidden.Error())
 				return
 			}
 
-			var (
-				eventID    string
-				eventName  string
-				status     string
-				bannerURL  *string
-				regStart   *time.Time
-				regEnd     *time.Time
-			)
-			if err := dbPool.QueryRow(ctx, `
-				SELECT id::text, name, status, banner_url, reg_start, reg_end
-				FROM events
-				WHERE fest_id = $1::uuid AND slug = $2
-			`, fest.ID, eventSlug).Scan(&eventID, &eventName, &status, &bannerURL, &regStart, &regEnd); err != nil {
-				utils.ErrorJSON(w, http.StatusNotFound, "event not found")
+			snap, err := deps.eventsRepo.GetEventReadinessSnapshot(ctx, fest.ID, eventSlug)
+			if err != nil {
+				if errors.Is(err, events.ErrEventNotFound) {
+					utils.ErrorJSON(w, http.StatusNotFound, "event not found")
+					return
+				}
+				deps.logAndInternalError(w, "event_readiness", err, slog.String("fest_id", fest.ID), slog.String("event_slug", eventSlug))
 				return
 			}
 
 			canRead := access.HasPermission(fests.PermFestEventsRead) || access.HasPermission(fests.PermFestEventsUpdate)
 			if !canRead {
-				var isOrg bool
-				_ = dbPool.QueryRow(ctx, `
-					SELECT EXISTS (
-						SELECT 1 FROM event_organisers eo
-						JOIN fest_members fm ON fm.id = eo.member_id
-						WHERE eo.event_id = $1::uuid AND fm.fest_id = $2::uuid AND fm.user_id = $3::uuid
-					) OR EXISTS (
-						SELECT 1 FROM events e
-						JOIN fest_department_members dm ON dm.department_id = e.department_id AND dm.is_head = TRUE
-						JOIN fest_members fm ON fm.id = dm.member_id
-						WHERE e.id = $1::uuid AND fm.fest_id = $2::uuid AND fm.user_id = $3::uuid
-					)
-				`, eventID, fest.ID, userID).Scan(&isOrg)
+				isOrg, err := deps.eventsRepo.IsEventOrganiser(ctx, fest.ID, snap.EventID, userID)
+				if err != nil {
+					deps.logAndInternalError(w, "event_readiness", err, slog.String("fest_id", fest.ID), slog.String("event_id", snap.EventID))
+					return
+				}
 				if !isOrg {
 					utils.ErrorJSON(w, http.StatusForbidden, fests.ErrForbidden.Error())
 					return
 				}
 			}
 
-			var timelineCount, pocCount, gateCount, roundCount, roundsMissingRubric, overdueTasks int
-			_ = dbPool.QueryRow(ctx, `SELECT COUNT(*)::int FROM event_timeline_items WHERE event_id = $1::uuid`, eventID).Scan(&timelineCount)
-			_ = dbPool.QueryRow(ctx, `SELECT COUNT(*)::int FROM event_pocs WHERE event_id = $1::uuid`, eventID).Scan(&pocCount)
-			_ = dbPool.QueryRow(ctx, `SELECT COUNT(*)::int FROM checkin_gates WHERE event_id = $1::uuid AND is_active = TRUE`, eventID).Scan(&gateCount)
-			_ = dbPool.QueryRow(ctx, `SELECT COUNT(*)::int FROM event_judging_rounds WHERE event_id = $1::uuid`, eventID).Scan(&roundCount)
-			if roundCount > 0 {
-				_ = dbPool.QueryRow(ctx, `
-					SELECT COUNT(*)::int
-					FROM event_judging_rounds rd
-					WHERE rd.event_id = $1::uuid
-					  AND NOT EXISTS (
-					      SELECT 1 FROM judging_rubric_criteria c WHERE c.round_id = rd.id
-					  )
-				`, eventID).Scan(&roundsMissingRubric)
+			gateCount, err := deps.checkinsRepo.CountActiveGatesForEvent(ctx, snap.EventID)
+			if err != nil {
+				deps.logAndInternalError(w, "event_readiness", err, slog.String("event_id", snap.EventID))
+				return
 			}
-			_ = dbPool.QueryRow(ctx, `
-				SELECT COUNT(*)::int
-				FROM fest_tasks
-				WHERE fest_id = $1::uuid
-				  AND linked_type = 'event' AND linked_id = $2::uuid
-				  AND status NOT IN ('done', 'cancelled')
-				  AND deadline IS NOT NULL AND deadline < CURRENT_TIMESTAMP
-			`, fest.ID, eventID).Scan(&overdueTasks)
 
-			bannerSet := bannerURL != nil && strings.TrimSpace(*bannerURL) != ""
-			regConfigured := regStart != nil && regEnd != nil
-			rubricOK := roundCount == 0 || roundsMissingRubric == 0
+			rubricState, err := deps.judgingRepo.GetEventRubricReadiness(ctx, snap.EventID)
+			if err != nil {
+				deps.logAndInternalError(w, "event_readiness", err, slog.String("event_id", snap.EventID))
+				return
+			}
+
+			overdueTasks, err := deps.tasksRepo.CountOverdueTasksForEvent(ctx, fest.ID, snap.EventID)
+			if err != nil {
+				deps.logAndInternalError(w, "event_readiness", err, slog.String("fest_id", fest.ID), slog.String("event_id", snap.EventID))
+				return
+			}
+
+			bannerSet := snap.BannerURL != nil && strings.TrimSpace(*snap.BannerURL) != ""
+			regConfigured := snap.RegStart != nil && snap.RegEnd != nil
+			rubricOK := rubricState.RoundCount == 0 || rubricState.RoundsMissingRubric == 0
 
 			checks := []readinessCheck{
 				{Key: "banner_set", Label: "Event banner uploaded", Required: false, Passed: bannerSet},
-				{Key: "timeline_exists", Label: "At least one timeline item added", Required: false, Passed: timelineCount > 0},
-				{Key: "pocs_assigned", Label: "At least one POC assigned", Required: true, Passed: pocCount > 0},
+				{Key: "timeline_exists", Label: "At least one timeline item added", Required: false, Passed: snap.TimelineCount > 0},
+				{Key: "pocs_assigned", Label: "At least one POC assigned", Required: true, Passed: snap.POCCount > 0},
 				{Key: "registration_window", Label: "Registration start & end configured", Required: false, Passed: regConfigured},
 				{Key: "checkin_gate", Label: "Active check-in gate linked", Required: true, Passed: gateCount > 0},
-				{Key: "judging_rubric", Label: "Judging rubrics configured", Required: roundCount > 0, Passed: rubricOK},
+				{Key: "judging_rubric", Label: "Judging rubrics configured", Required: rubricState.RoundCount > 0, Passed: rubricOK},
 				{Key: "overdue_tasks", Label: "No overdue linked tasks", Required: false, Passed: overdueTasks == 0},
 			}
 
@@ -529,10 +547,10 @@ func registerHubRoutes(
 			}
 
 			utils.JSON(w, http.StatusOK, eventReadinessResponse{
-				EventID:   eventID,
+				EventID:   snap.EventID,
 				EventSlug: eventSlug,
-				EventName: eventName,
-				Status:    status,
+				EventName: snap.EventName,
+				Status:    snap.Status,
 				Health:    health,
 				Score:     (passedCount * 100) / len(checks),
 				Checks:    checks,
@@ -547,10 +565,14 @@ func registerHubRoutes(
 				utils.ErrorJSON(w, http.StatusUnauthorized, "unauthorized")
 				return
 			}
+			userEmail := ""
+			if claims, hasClaims := auth.GetUserClaims(ctx); hasClaims && claims != nil {
+				userEmail = claims.Email
+			}
 			slug := chi.URLParam(req, "slug")
-			fest, access, err := festsService.GetFestWithAccess(ctx, slug, userID)
+			fest, access, err := deps.festsService.GetFestWithAccess(ctx, slug, userID)
 			if err != nil {
-				utils.ErrorJSON(w, http.StatusNotFound, err.Error())
+				deps.writeFestErr(w, "search", err, slog.String("fest_slug", slug), slog.String("user_id", userID))
 				return
 			}
 			if access == nil || !fests.CanViewFest(fest, access) {
@@ -581,107 +603,88 @@ func registerHubRoutes(
 			}
 			results := make([]searchResult, 0)
 
-			// Events (visible to members)
-			if rows, rErr := dbPool.Query(ctx, `
-				SELECT id::text, slug, name, COALESCE(venue, '')
-				FROM events
-				WHERE fest_id = $1::uuid
-				  AND (name ILIKE $2 ESCAPE '\' OR description ILIKE $2 ESCAPE '\' OR venue ILIKE $2 ESCAPE '\')
-				  AND (status = 'published' OR $3::boolean)
-				ORDER BY start_time ASC
-				LIMIT $4
-			`, fest.ID, pattern, access.HasPermission(fests.PermFestEventsUpdate) || access.IsOrganiser, limit); rErr == nil {
-				for rows.Next() {
-					var it searchResult
-					it.Kind = "event"
-					if sErr := rows.Scan(&it.ID, &it.Slug, &it.Title, &it.Subtitle); sErr == nil {
-						results = append(results, it)
-					}
-				}
-				rows.Close()
+			// Events (enforces restricted visibility allowlists/roles, status, and organiser access)
+			canReadAllEvents := access.HasPermission(fests.PermFestEventsRead) || access.HasPermission(fests.PermFestEventsUpdate)
+			eventHits, err := deps.eventsRepo.SearchVisibleEvents(ctx, fest.ID, userID, userEmail, pattern, canReadAllEvents, limit)
+			if err != nil {
+				deps.logAndInternalError(w, "search", err, slog.String("fest_id", fest.ID), slog.String("user_id", userID))
+				return
+			}
+			for _, it := range eventHits {
+				results = append(results, searchResult{
+					Kind:     "event",
+					ID:       it.ID,
+					Slug:     it.Slug,
+					Title:    it.Name,
+					Subtitle: it.Venue,
+				})
 			}
 
 			// Tasks
 			if access.HasPermission(fests.PermFestTasksRead) || access.IsOrganiser {
-				if rows, rErr := dbPool.Query(ctx, `
-					SELECT id::text, title, status
-					FROM fest_tasks
-					WHERE fest_id = $1::uuid
-					  AND (title ILIKE $2 ESCAPE '\' OR description ILIKE $2 ESCAPE '\')
-					ORDER BY updated_at DESC
-					LIMIT $3
-				`, fest.ID, pattern, limit); rErr == nil {
-					for rows.Next() {
-						var it searchResult
-						it.Kind = "task"
-						if sErr := rows.Scan(&it.ID, &it.Title, &it.Subtitle); sErr == nil {
-							results = append(results, it)
-						}
-					}
-					rows.Close()
+				taskHits, err := deps.tasksRepo.SearchTasks(ctx, fest.ID, pattern, limit)
+				if err != nil {
+					deps.logAndInternalError(w, "search", err, slog.String("fest_id", fest.ID), slog.String("user_id", userID))
+					return
+				}
+				for _, it := range taskHits {
+					results = append(results, searchResult{
+						Kind:     "task",
+						ID:       it.ID,
+						Title:    it.Title,
+						Subtitle: it.Status,
+					})
 				}
 			}
 
 			// Hospitality guests
 			if access.HasPermission(fests.PermFestHospitalityManage) {
-				if rows, rErr := dbPool.Query(ctx, `
-					SELECT id::text, name, COALESCE(organization, '')
-					FROM hospitality_guests
-					WHERE fest_id = $1::uuid
-					  AND (name ILIKE $2 ESCAPE '\' OR organization ILIKE $2 ESCAPE '\' OR email ILIKE $2 ESCAPE '\')
-					ORDER BY name ASC
-					LIMIT $3
-				`, fest.ID, pattern, limit); rErr == nil {
-					for rows.Next() {
-						var it searchResult
-						it.Kind = "guest"
-						if sErr := rows.Scan(&it.ID, &it.Title, &it.Subtitle); sErr == nil {
-							results = append(results, it)
-						}
-					}
-					rows.Close()
+				guestHits, err := deps.hospRepo.SearchGuests(ctx, fest.ID, pattern, limit)
+				if err != nil {
+					deps.logAndInternalError(w, "search", err, slog.String("fest_id", fest.ID), slog.String("user_id", userID))
+					return
+				}
+				for _, it := range guestHits {
+					results = append(results, searchResult{
+						Kind:     "guest",
+						ID:       it.ID,
+						Title:    it.Name,
+						Subtitle: it.Organization,
+					})
 				}
 			}
 
 			// Members
 			if access.HasPermission(fests.PermFestMembersRead) || access.IsOrganiser {
-				if rows, rErr := dbPool.Query(ctx, `
-					SELECT fm.id::text, COALESCE(NULLIF(fm.invited_name, ''), u.name, fm.email), fm.email
-					FROM fest_members fm
-					LEFT JOIN users u ON u.id = fm.user_id
-					WHERE fm.fest_id = $1::uuid
-					  AND (fm.email ILIKE $2 ESCAPE '\' OR COALESCE(fm.invited_name, '') ILIKE $2 ESCAPE '\' OR COALESCE(u.name, '') ILIKE $2 ESCAPE '\')
-					ORDER BY fm.email ASC
-					LIMIT $3
-				`, fest.ID, pattern, limit); rErr == nil {
-					for rows.Next() {
-						var it searchResult
-						it.Kind = "member"
-						if sErr := rows.Scan(&it.ID, &it.Title, &it.Subtitle); sErr == nil {
-							results = append(results, it)
-						}
-					}
-					rows.Close()
+				memberHits, err := deps.festsRepo.SearchMembers(ctx, fest.ID, pattern, limit)
+				if err != nil {
+					deps.logAndInternalError(w, "search", err, slog.String("fest_id", fest.ID), slog.String("user_id", userID))
+					return
+				}
+				for _, it := range memberHits {
+					results = append(results, searchResult{
+						Kind:     "member",
+						ID:       it.ID,
+						Title:    it.Name,
+						Subtitle: it.Email,
+					})
 				}
 			}
 
-			// Chat channels
-			if rows, rErr := dbPool.Query(ctx, `
-				SELECT id::text, slug, name, COALESCE(description, '')
-				FROM chat_channels
-				WHERE fest_id = $1::uuid
-				  AND (name ILIKE $2 ESCAPE '\' OR description ILIKE $2 ESCAPE '\')
-				ORDER BY name ASC
-				LIMIT $3
-			`, fest.ID, pattern, limit); rErr == nil {
-				for rows.Next() {
-					var it searchResult
-					it.Kind = "channel"
-					if sErr := rows.Scan(&it.ID, &it.Slug, &it.Title, &it.Subtitle); sErr == nil {
-						results = append(results, it)
-					}
-				}
-				rows.Close()
+			// Chat channels (filtered through chat.ResolveAccess so private channels are never leaked)
+			channelHits, err := deps.chatService.SearchReadableChannels(ctx, fest, access, userID, pattern, limit)
+			if err != nil {
+				deps.logAndInternalError(w, "search", err, slog.String("fest_id", fest.ID), slog.String("user_id", userID))
+				return
+			}
+			for _, it := range channelHits {
+				results = append(results, searchResult{
+					Kind:     "channel",
+					ID:       it.ID,
+					Slug:     it.Slug,
+					Title:    it.Name,
+					Subtitle: it.Description,
+				})
 			}
 
 			utils.JSON(w, http.StatusOK, map[string]any{
@@ -691,7 +694,7 @@ func registerHubRoutes(
 			})
 		})
 
-		// Unified Fest Activity Feed (backed by audit_logs)
+		// Unified Fest Activity Feed (backed by audit.Repository)
 		r.Get("/fests/{slug}/activity", func(w http.ResponseWriter, req *http.Request) {
 			ctx := req.Context()
 			userID, ok := auth.GetUserID(ctx)
@@ -700,9 +703,9 @@ func registerHubRoutes(
 				return
 			}
 			slug := chi.URLParam(req, "slug")
-			fest, _, err := festsService.Authorize(ctx, slug, userID, fests.PermFestAuditRead)
+			fest, _, err := deps.festsService.Authorize(ctx, slug, userID, fests.PermFestAuditRead)
 			if err != nil {
-				utils.ErrorJSON(w, http.StatusForbidden, fests.ErrForbidden.Error())
+				deps.writeFestErr(w, "activity", err, slog.String("fest_slug", slug), slog.String("user_id", userID))
 				return
 			}
 
@@ -719,6 +722,15 @@ func registerHubRoutes(
 				}
 			}
 
+			entries, _, err := deps.auditRepo.ListByFest(ctx, fest.ID, auditMod.FestLogFilter{
+				Limit:  limit,
+				Offset: offset,
+			})
+			if err != nil {
+				deps.logAndInternalError(w, "activity", err, slog.String("fest_id", fest.ID))
+				return
+			}
+
 			type activityItem struct {
 				ID          string    `json:"id"`
 				Action      string    `json:"action"`
@@ -728,21 +740,17 @@ func registerHubRoutes(
 				ActorEmail  *string   `json:"actor_email,omitempty"`
 				CreatedAt   time.Time `json:"created_at"`
 			}
-			items := make([]activityItem, 0)
-			if rows, rErr := dbPool.Query(ctx, `
-				SELECT id::text, action, target_type, target_id, description, actor_email, created_at
-				FROM audit_logs
-				WHERE fest_id = $1::uuid
-				ORDER BY created_at DESC
-				LIMIT $2 OFFSET $3
-			`, fest.ID, limit, offset); rErr == nil {
-				for rows.Next() {
-					var it activityItem
-					if sErr := rows.Scan(&it.ID, &it.Action, &it.TargetType, &it.TargetID, &it.Description, &it.ActorEmail, &it.CreatedAt); sErr == nil {
-						items = append(items, it)
-					}
-				}
-				rows.Close()
+			items := make([]activityItem, 0, len(entries))
+			for _, e := range entries {
+				items = append(items, activityItem{
+					ID:          e.ID,
+					Action:      e.Action,
+					TargetType:  e.TargetType,
+					TargetID:    e.TargetID,
+					Description: e.Description,
+					ActorEmail:  e.ActorEmail,
+					CreatedAt:   e.CreatedAt,
+				})
 			}
 
 			utils.JSON(w, http.StatusOK, map[string]any{

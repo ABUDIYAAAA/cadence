@@ -83,6 +83,17 @@ func (r *Repository) ListGates(ctx context.Context, festID string) ([]Gate, erro
 	return out, rows.Err()
 }
 
+// CountActiveGatesForEvent returns the number of active check-in gates linked to eventID.
+func (r *Repository) CountActiveGatesForEvent(ctx context.Context, eventID string) (int, error) {
+	var count int
+	if err := r.db.QueryRow(ctx, `
+		SELECT COUNT(*)::int FROM checkin_gates WHERE event_id = $1::uuid AND is_active = TRUE
+	`, eventID).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count active checkin gates for event: %w", err)
+	}
+	return count, nil
+}
+
 // ListAvailableSelfCheckinGates returns ONLY active gates where allow_self_checkin = TRUE.
 // Staff-only gates and secret codes are never exposed to participants.
 func (r *Repository) ListAvailableSelfCheckinGates(ctx context.Context, festID, userID string) ([]AvailableGate, error) {
